@@ -75,6 +75,13 @@ jobs:
         id: native_index
         run: node scripts/test-native-index-only-interruptions.mjs
 
+      - name: Locate isolated evidence
+        if: always() && github.event_name == 'workflow_dispatch'
+        id: index_evidence
+        shell: bash
+        # upload-artifact rejects '..' segments, including sibling paths.
+        run: echo "parent=$(dirname "$GITHUB_WORKSPACE")" >> "$GITHUB_OUTPUT"
+
       - name: Upload isolated index-only results
         if: always() && github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
@@ -84,8 +91,8 @@ jobs:
           # its .convex credentials, or its local database.
           path: |
             index-only-e2e.log
-            ../driveos-index-only-e2e-*/evidence/summary.json
-            ../driveos-index-only-e2e-*/evidence/backend-diagnostics.log
+            ${{ steps.index_evidence.outputs.parent }}/driveos-index-only-e2e-*/evidence/summary.json
+            ${{ steps.index_evidence.outputs.parent }}/driveos-index-only-e2e-*/evidence/backend-diagnostics.log
             ${{ steps.native_index.outputs.evidence }}/runner-summary.json
             ${{ steps.native_index.outputs.evidence }}/SIGINT/summary.json
             ${{ steps.native_index.outputs.evidence }}/SIGINT/backend-diagnostics.log

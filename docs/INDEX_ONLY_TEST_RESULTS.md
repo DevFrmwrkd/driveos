@@ -3,8 +3,9 @@
 Verified on Windows on 30 November 2026 with Node 24.19.0, npm 11.17.0 and
 Convex 1.40.0. No hosted deployment or production document mutation/deletion was
 performed. No installer release or agent rescan was dispatched.
-These are the local Windows results; subsequent Linux/macOS run links and
-outcomes are recorded in PR 69's validation section.
+The local Windows results are below. Native Linux and macOS validation on the
+same date used Node 22.23.5 and npm 10.9.9; final workflow run links and outcomes
+are recorded in PR 69's validation section.
 
 ## Results
 
@@ -20,6 +21,16 @@ outcomes are recorded in PR 69's validation section.
 | Isolated release Convex TypeScript check | Passed. |
 | Production root backend baseline comparison | **53/53** paths, environments and source-plus-source-map hashes matched the 1.2.4 baseline. |
 | `git diff --check` | Passed. |
+
+Native Linux and macOS each passed **364 regressions**, including all 13 release
+profile tests and all 11 lifecycle tests. The five Windows-only named-pipe and
+long-path tests were skipped on Unix; all five passed in the Windows suite.
+Both platforms also passed the Convex/desktop typechecks, dashboard/desktop
+bundle builds, all six actual seven-to-five-index transition checks, and two
+actual Convex interruptions using native SIGINT/SIGTERM. Those interruptions
+returned 130/143, saved failed evidence, stopped their owned backend group,
+released both ports, preserved an unrelated listener, and passed redaction
+checks. No Unix interruption test was skipped.
 
 CI retains the existing three-platform Node 22 matrix and checks out the
 historical Git objects needed by the offline preparer. Manual dispatch runs only
