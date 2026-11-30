@@ -15,13 +15,22 @@ const systemDrive = process.env.SystemDrive || "C:";
 assert.match(systemDrive, /^[a-z]:$/i);
 const temporaryRoot = [os.tmpdir(), process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Temp")]
   .filter(Boolean).map(directory => path.resolve(directory)).find(directory =>
-    path.parse(directory).root.toLowerCase() === `${systemDrive}\\`.toLowerCase() && fs.statSync(directory).isDirectory());
+    path.parse(directory).root.toLowerCase() === `${systemDrive}\\`.toLowerCase() && fs.existsSync(directory) && fs.statSync(directory).isDirectory());
 assert.ok(temporaryRoot, "A system-volume temporary directory is required; hosted runner workspaces may use ReFS.");
 const volume = spawnSync("fsutil.exe", ["fsinfo", "volumeinfo", systemDrive], { encoding: "utf8", windowsHide: true });
 assert.equal(volume.status, 0, "Cannot verify the system volume filesystem for the mandatory native check.");
 assert.match(volume.stdout, /File System Name\s*:\s*NTFS/i, "The mandatory native case-sensitive fixture requires NTFS.");
-const app = fs.mkdtempSync(path.join(temporaryRoot, "driveos-native-catalog-"));
-const evidence = path.join(app, "test-artifacts");
+// Convex 1.40 resolves component-package symlinks before computing relative
+// bundle paths. Its app and installed modules must share a volume. Only the
+// physical native test directory requires the system volume's NTFS semantics.
+const appTemporaryRoot = [process.env.RUNNER_TEMP, os.tmpdir(), path.dirname(repository)]
+  .filter(Boolean).map(directory => path.resolve(directory)).find(directory =>
+    path.parse(directory).root.toLowerCase() === path.parse(repository).root.toLowerCase() &&
+    fs.existsSync(directory) && fs.statSync(directory).isDirectory());
+assert.ok(appTemporaryRoot, "The anonymous app must share a volume with its component dependencies.");
+const app = fs.mkdtempSync(path.join(appTemporaryRoot, "driveos-native-catalog-app-"));
+const nativeArea = fs.mkdtempSync(path.join(temporaryRoot, "driveos-native-catalog-"));
+const evidence = path.join(nativeArea, "test-artifacts");
 fs.mkdirSync(evidence);
 const backendUrl = "http://127.0.0.1:3210", siteUrl = "http://127.0.0.1:3211";
 const cli = path.join(repository, "node_modules", "convex", "bin", "main.js");
@@ -59,6 +68,18 @@ async function waitFor(read, ready, label, timeoutMs = 180_000) {
 let backend;
 let backendOutput = "";
 let result = { status: "failed", mandatoryNative: true, app, evidence };
+const privateValues = [];
+function safeBackendTail() {
+  let text = backendOutput;
+  // Include credentials even when initialization failed before the config was
+  // read by the normal path. Never expose the private file itself as an artifact.
+  try {
+    const config = JSON.parse(fs.readFileSync(path.join(app, ".convex", "local", "default", "config.json"), "utf8"));
+    privateValues.push(config.adminKey, config.instanceSecret);
+  } catch {}
+  for (const value of privateValues) if (typeof value === "string" && value.length) text = text.split(value).join("<redacted>");
+  return text.slice(-12_000);
+}
 try {
   await requireFreePort(3210); await requireFreePort(3211);
   fs.cpSync(path.join(repository, "convex"), path.join(app, "convex"), { recursive: true });
@@ -92,6 +113,7 @@ try {
   const keys = await generateKeyPair("RS256", { extractable: true });
   const privateKey = (await exportPKCS8(keys.privateKey)).trimEnd().replace(/\n/g, " ");
   const publicKey = await exportJWK(keys.publicKey);
+  privateValues.push(privateKey);
   const response = await fetch(`${backendUrl}/api/update_environment_variables`, { method: "POST", redirect: "error",
     signal: AbortSignal.timeout(20_000), headers: { Authorization: `Convex ${config.adminKey}`, "Content-Type": "application/json" },
     body: JSON.stringify({ changes: [
@@ -134,10 +156,11 @@ try {
 } finally {
   if (backend && backend.exitCode === null && backend.signalCode === null) {
     // Only the process tree spawned above is stopped; never kill by port/name.
-    const stopped = spawnSync("taskkill.exe", ["/PID", String(backend.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-    if (stopped.status !== 0) { result.cleanupError = "Could not stop the owned backend process tree."; process.exitCode = 1; }
+    const stopped = spawnSync("taskkill.exe", ["/PID", String(backend.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore", timeout: 20_000 });
+    if (stopped.status !== 0) { result.status = "failed"; result.cleanupError = "Could not stop the owned backend process tree."; process.exitCode = 1; }
   }
   save("runner-summary.json", result);
+  fs.writeFileSync(path.join(evidence, "backend-diagnostics.log"), safeBackendTail(), { mode: 0o600 });
   if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, `evidence=${evidence}\n`);
   process.stdout.write(`Mandatory native fixture results: ${path.join(evidence, "runner-summary.json")}\n`);
 }
