@@ -23,8 +23,9 @@ cleanup, retention change, or catalog migration is included.
   nested watcher paths agree. Before adopting a differently spelled root, the
   agent checks device, inode, and birth time. Distinct case-sensitive Windows
   folders or unavailable identities cannot redirect a scan or watcher.
-  Forgetting a root removes every configured Windows
-  spelling so the next scheduled scan cannot silently recreate the catalog.
+  Forgetting a root removes its literal spelling and physically proven Windows
+  aliases so the next scheduled scan cannot silently recreate the catalog.
+  Distinct or unavailable aliases remain untouched.
 - Existing exact receipt paths, file IDs, deletion revisions, full-hash
   invalidation, cleanup reservations, and unchanged-upload behavior are preserved.
 - Removed only `files.by_project` and `files.by_tenant`: seven custom file indexes
@@ -32,20 +33,45 @@ cleanup, retention change, or catalog migration is included.
   tenant prefix of `by_tenant_active`, including deleted rows where required.
   `by_drive_catalog_owner` remains for ownership checks.
 
+## Follow-up review fixes
+
+- Forgetting uses a read-only authenticated `resolveDrive` lookup before an
+  alias can select a catalog. The agent validates physical identity, then sends
+  the stored literal volume ID and expected drive ID. Unverified backend alias
+  deletion and replacement-ID races are refused. Configuration is saved after
+  validation and an acknowledged removal/absence. Authentication, ownership,
+  malformed identity, and redirect failures preserve it. Older/offline backends
+  retain safe literal-root fallback, with a warning when remote removal cannot
+  be confirmed.
+- Nested watcher paths retain the scanner's lexical junction names. Actual
+  child casing is resolved by streaming directory entries; ambiguous case
+  matches, physical redirection, and outside-root junction targets are rejected.
+- An unchanged valid Windows namespace prefix is accepted without alias folding.
+  Differing namespace prefixes remain distinct. Drive-letter and UNC namespace
+  watchers use a verified ordinary filesystem transport path and map events back
+  to the exact namespace catalog prefix before cache/receipt reconciliation.
+
+All three reviewed failures were reproduced against the initial PR commit
+`247c739`: a distinct directory's configured root was removed, a real junction's
+watch path changed from `Link` to `Target`, and an unchanged valid namespace root
+was rejected. The corrected fixtures assert those specific results rather than
+accepting arbitrary loader errors.
+
 ## Automated checks
 
 | Check | Result |
 | --- | --- |
-| Shared classification and protection tests | 15 passed |
-| Agent regression tests | 128 passed |
-| Backend and dashboard regression scripts | 172 passed |
-| Total regression tests (`npm test`) | 315 passed |
+| Shared classification, protection, and namespace tests | 20 passed |
+| Agent regression tests | 150 passed |
+| Backend and dashboard regression scripts | 175 passed |
+| Total regression tests (`npm test`) | 345 passed |
 | Convex and desktop TypeScript checks | Passed |
 | Production dashboard build, including TypeScript | Passed |
 | Desktop main/preload and agent bundles | Passed |
 | Git whitespace check | Passed |
 | Live HTTP catalog identity checks | 9 passed |
-| Real Windows scanner/watcher checks | 5 passed |
+| Real Windows scanner/watcher/removal checks | 9 passed |
+| Native case-sensitive-folder scenario | 1 skipped: Windows denied the fixture flag |
 | Existing full local application flow | 20 passed |
 
 The updated 25-test watch/catalog suite was also run against the original
@@ -57,7 +83,13 @@ New tests cover colliding tenant and machine paths, repeated batch paths,
 unchanged replays, explicit project/drive spoofing, empty drive IDs, ambiguous
 records, bounded reads before writes, Windows/UNC root identity, mixed catalog
 ownership, old/new protocol compatibility, nested watcher containment, scheduled
-root removal, all retained list indexes, and paginated legacy backfill.
+root removal, all retained list indexes, and paginated legacy backfill. Follow-up
+tests cover distinct physical identities, literal backend removal, replacement
+ID races, old/offline backend CLI compatibility, junction names, and namespace
+watch transport. Actual compiled CLI tests scan synthetic RAW and final files,
+verify protected classification flags and red risk, then reconcile an exact
+namespace deletion receipt from the acknowledged scan cache. A real chokidar
+transport test handles a root longer than 260 characters and literal brackets.
 
 ## Real end-to-end evidence
 
@@ -77,12 +109,21 @@ headers. The checks exercise a preexisting uppercase root, ordinary alias scans,
 forced full metadata replay, dashboard scan jobs, a differently cased nested
 watcher, deletion/recreation, stale receipt rejection, and forgetting an alias.
 After forgetting, another `scan-now` emits no registration or file upload and
-the catalog stays absent. Protected files retain their checksums.
+the catalog stays absent. Unverified alias removal is refused. A real junction
+watcher deletes/recreates the scanner's `Link` record while leaving the `Target`
+record unchanged. Namespace scanning, forced replay, and real watcher
+deletion/recreation preserve the original ID and exact prefix for a
+332-character child path. Protected files retain their checksums. All nine
+available physical checks passed; the native case-sensitive-folder case is
+explicitly skipped for the host limitation described below.
 
-A local browser signed into the physical fixture and clicked Dashboard, Drives,
-the drive detail, and Search. It showed one drive and exactly two files with the
-stored uppercase prefix, automatic RAW/CACHE classifications, and scan history.
-The sign-out completed and browser warning/error logs were empty.
+The optimized dashboard build was served locally after a manual server start.
+A browser signed into the successful physical fixture and clicked Dashboard,
+Drives, the namespace drive detail, and Search. It showed two drives and exactly
+three files: the separate lexical `Link`/`Target` records and the long namespace
+record, with automatic classifications and scan history. The sign-out completed
+and browser warning/error logs were empty. The fixture machine token was revoked
+after this verification.
 
 The index transition was also exercised on the real disposable database. The
 original seven-index schema was loaded, six file documents were captured, and
@@ -130,6 +171,15 @@ Windows execution is verified locally. Linux and macOS execution and installer
 packaging were not repeated for this branch. Draft commits use `[skip ci]` to
 avoid hosted Actions until review. Before merging, a commit without that marker
 is needed to run the required hosted checks under the existing workflow.
+
+Windows denied enabling case sensitivity on the newly owned disposable test
+directory. That native case-distinct-folder scenario is explicitly skipped;
+injected distinct directory identities, the backend removal guard, and actual
+CLI failure/compatibility tests cover the safety decisions. No host security
+policy was changed. No existing SMB share targets the fixture, so UNC transport
+mapping is covered by runtime tests rather than a live share. Volume-GUID watch
+roots require filesystem resolution to an ordinary drive/UNC directory with
+matching physical identity; an unavailable mapping is rejected without guessing.
 
 New agents advertise catalog-root support in a registration header, preserving
 compatibility with older backends that reject unknown body fields. Old agents

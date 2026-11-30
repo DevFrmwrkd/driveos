@@ -93,6 +93,7 @@ function fixture() {
       ...(modern ? { catalogReceiptProtocol: 1, scanSessionId: session._id } : {}) });
   };
   ctx.runQuery = async (ref, args) => {
+    if (String(ref) === "drives.resolveDrive") return drives.resolveDrive.handler(ctx, args);
     if (String(ref) === "agentAuth.verifyMachineToken") {
       const machineId = args.tokenHash === "synthetic-hash:A" ? machineA : args.tokenHash === "synthetic-hash:B" ? machineB : null;
       return machineId ? { tenantId, machineId } : null;
@@ -334,13 +335,64 @@ test("root matching cannot redirect a scan and refuses malformed Windows roots",
   assert.equal(f.rows("drives").length, 0);
 });
 
-test("agent drive removal resolves equivalent Windows roots without affecting another machine", async () => {
+test("verified agent drive removal resolves Windows aliases without affecting another machine", async () => {
   const f = fixture(), a = await f.register(f.machineA), b = await f.register(f.machineB);
   await f.upload(f.machineA, a.driveId); await f.upload(f.machineB, b.driveId, true);
-  const result = await drives.removeByVolumeId.handler(f.ctx, f.registration(f.machineA, { volumeId: "win32:c:/STUDIO/" }));
+  const alias = { volumeId: "win32:c:/STUDIO/", machineId: f.machineB, tenantId: "tenants:spoof" };
+  const resolveResponse = await f.request("resolveDrive", alias);
+  assert.equal(resolveResponse.status, 200);
+  const resolved = await resolveResponse.json();
+  assert.deepEqual(resolved.drive, { driveId: a.driveId, volumeId: "win32:C:\\Studio", mountPath: "C:\\Studio" });
+  const result = await drives.removeByVolumeId.handler(f.ctx, { tenantId: f.tenantId, machineId: f.machineA,
+    volumeId: resolved.drive.volumeId, expectedDriveId: resolved.drive.driveId });
   assert.deepEqual(result, { removed: true });
   assert.deepEqual(f.rows("drives").map(row => row._id), [b.driveId]);
   assert.equal(f.scheduled[0].args.driveId, a.driveId); assert.equal(f.scheduled[0].args.machineId, f.machineA);
+});
+
+test("unverified Windows aliases cannot remove another physical folder's catalog", async () => {
+  const f = fixture(), a = await f.register(f.machineA);
+  await f.upload(f.machineA, a.driveId);
+  const before = { drives: structuredClone(f.rows("drives")), files: structuredClone(f.rows("files")), audit: structuredClone(f.rows("auditLogs")) };
+  const alias = { volumeId: "win32:c:/STUDIO", machineId: f.machineA, tenantId: f.tenantId };
+  assert.deepEqual(await drives.removeByVolumeId.handler(f.ctx, alias), { removed: false, reason: "catalog_root_verification_required" });
+  // Supplying an ID alone is not proof that a differently spelled path is safe.
+  assert.deepEqual(await drives.removeByVolumeId.handler(f.ctx, { ...alias, expectedDriveId: a.driveId }),
+    { removed: false, reason: "catalog_root_verification_required" });
+  const resolved = await drives.resolveDrive.handler(f.ctx, alias);
+  assert.deepEqual(resolved, { drive: { driveId: a.driveId, volumeId: "win32:C:\\Studio", mountPath: "C:\\Studio" } });
+  assert.deepEqual(f.rows("drives"), before.drives); assert.deepEqual(f.rows("files"), before.files);
+  assert.deepEqual(f.rows("auditLogs"), before.audit); assert.equal(f.scheduled.length, 0);
+  assert.equal((await drives.removeByVolumeId.handler(f.ctx, { ...alias, volumeId: resolved.drive.volumeId })).removed, true);
+});
+
+test("resolved removal cannot delete a replacement catalog or a foreign machine's drive", async () => {
+  const f = fixture(), a = await f.register(f.machineA), b = await f.register(f.machineB);
+  const resolved = await drives.resolveDrive.handler(f.ctx, { tenantId: f.tenantId, machineId: f.machineA, volumeId: "win32:C:\\Studio" });
+  await f.db.delete(a.driveId);
+  const replacement = await f.register(f.machineA);
+  f.catalog(replacement.driveId);
+  const before = structuredClone(f.rows("files"));
+  for (const expectedDriveId of [resolved.drive.driveId, b.driveId]) {
+    assert.deepEqual(await drives.removeByVolumeId.handler(f.ctx, { tenantId: f.tenantId, machineId: f.machineA,
+      volumeId: resolved.drive.volumeId, expectedDriveId }), { removed: false, reason: "drive_identity_changed" });
+  }
+  assert.equal(f.rows("drives").length, 2); assert.deepEqual(f.rows("files"), before); assert.equal(f.scheduled.length, 0);
+});
+
+test("read-only drive resolution is token-scoped and preserves ambiguous catalogs", async () => {
+  const f = fixture(), b = await f.register(f.machineB);
+  const body = { volumeId: "win32:C:\\Studio", machineId: f.machineB, tenantId: "tenants:spoof" };
+  const absent = await f.request("resolveDrive", body);
+  assert.deepEqual(await absent.json(), { success: true, drive: null });
+  const a = await f.register(f.machineA);
+  f.catalog(a.driveId, { machineId: f.machineB });
+  const conflict = await f.request("resolveDrive", body);
+  assert.deepEqual(await conflict.json(), { success: true, drive: null, reason: "legacy_catalog_ownership_conflict" });
+  const unauthenticated = await f.request("resolveDrive", body, "invalid");
+  assert.equal(unauthenticated.status, 401);
+  assert.equal(f.rows("drives").length, 2); assert.equal(f.rows("files").length, 1);
+  assert.ok(f.rows("drives").some(drive => drive._id === b.driveId)); assert.equal(f.scheduled.length, 0);
 });
 
 test("published agents retain exact-root compatibility but cannot reuse a differently spelled catalog prefix", async () => {

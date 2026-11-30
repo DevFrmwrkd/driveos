@@ -37,7 +37,10 @@ export function windowsVolumeRoot(volumeId: string): string | null {
 // equivalent root spelling produces new full paths under the same drive ID.
 export function registeredCatalogRoot(requestedRoot: string, mountPath: unknown, platform: string): string {
   if (mountPath === undefined) return requestedRoot; // older backends
-  if (typeof mountPath !== "string" || !mountPath) throw new Error("Drive registration returned an invalid catalog root.");
+  if (typeof mountPath !== "string" || !mountPath || mountPath.includes("\0")) throw new Error("Drive registration returned an invalid catalog root.");
+  // An unchanged prefix needs no alias folding. In particular, valid extended
+  // Windows namespace paths are intentionally outside windowsCatalogRoot.
+  if (requestedRoot === mountPath) return mountPath;
   const same = platform === "win32"
     ? windowsCatalogRoot(requestedRoot) !== null && windowsCatalogRoot(requestedRoot) === windowsCatalogRoot(mountPath)
     : requestedRoot === mountPath;

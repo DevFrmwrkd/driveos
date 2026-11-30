@@ -19,6 +19,7 @@ import { WatchQueue, WatchRootGuard, UnresolvedRemovals, catalogReceipts, catalo
 import { requireCatalogReplay } from "./catalogReplay.js";
 import { BackendRedirectError, postBackendJson } from "./backendHttp.js";
 import { registeredWatchRoot, verifiedCatalogRoot, withoutScanRoot } from "./catalogRoots.js";
+import { watchTransport } from "./watchTransport.js";
 
 dotenv.config({ path: path.resolve(process.cwd(), "apps/web/.env.local") });
 dotenv.config({ path: path.resolve(process.cwd(), ".env.local") });
@@ -337,7 +338,7 @@ function resolveConvexHttpUrl(convexUrl: string) {
 
 // Transport failures remain distinct from server-requested rate-limit delays.
 class BackendSyncError extends Error {
-  constructor(message: string) {
+  constructor(message: string, readonly status?: number, readonly transportFailure = false) {
     super(message);
     this.name = "BackendSyncError";
   }
@@ -370,7 +371,7 @@ async function syncToConvex(endpoint: string, payload: any) {
     const message = err?.message || "Network request failed";
     console.warn(`[Convex Sync Stopped] ${endpoint} failed: ${message}`);
     recordSyncFailure(endpoint, message);
-    throw new BackendSyncError(message);
+    throw new BackendSyncError(message, undefined, !(err instanceof BackendRedirectError));
   }
 
   let body: any = {};
@@ -389,7 +390,7 @@ async function syncToConvex(endpoint: string, payload: any) {
     const message = body.error || `HTTP Error: ${response.status} ${response.statusText}`;
     console.warn(`[Convex Sync Stopped] ${endpoint} failed: ${message}`);
     recordSyncFailure(endpoint, message);
-    throw new BackendSyncError(message);
+    throw new BackendSyncError(message, response.status);
   }
 
   return body;
@@ -1527,27 +1528,55 @@ program
     const root = path.resolve(options.path);
     const config = loadConfig();
 
-    // Drop from scan roots so the scheduler stops re-adding/re-scanning it.
-    const before = config.scanRoots.length;
-    config.scanRoots = withoutScanRoot(config.scanRoots, root);
-    const dropped = before - config.scanRoots.length;
+    const literalVolumeId = `${process.platform}:${root}`;
+    let selected: any;
+    let legacyOrOffline = false;
+    try {
+      selected = await syncToConvex("resolveDrive", { volumeId: literalVolumeId, machineId: config.machineName });
+    } catch (error) {
+      if (!(error instanceof BackendSyncError) || (error.status !== 404 && !error.transportFailure)) throw error;
+      // Older backends only remove exact volume strings. Never guess a stored
+      // alias without resolving and physically verifying its directory first.
+      legacyOrOffline = true;
+    }
+    if (!legacyOrOffline) {
+      if (selected.success !== true || !("drive" in selected)) throw new Error("Backend did not resolve the drive identity. Nothing was untracked.");
+      if (selected.reason) throw new Error(`Drive identity needs review (${selected.reason}). Nothing was untracked.`);
+      if (selected.drive !== null) {
+        if (!selected.drive || typeof selected.drive.driveId !== "string" || !selected.drive.driveId ||
+          typeof selected.drive.volumeId !== "string" || !selected.drive.volumeId ||
+          typeof selected.drive.mountPath !== "string" || !selected.drive.mountPath)
+          throw new Error("Backend returned an invalid drive identity. Nothing was untracked.");
+        verifiedCatalogRoot(root, selected.drive.mountPath);
+      }
+    }
+    const nextRoots = withoutScanRoot(config.scanRoots, root);
+    let res: any = { success: true, removed: false };
+    let unavailable = false;
+    if (legacyOrOffline || selected.drive !== null) {
+      try {
+        res = await syncToConvex("removeDrive", { machineId: config.machineName,
+          volumeId: legacyOrOffline ? literalVolumeId : selected.drive.volumeId,
+          ...(!legacyOrOffline ? { expectedDriveId: selected.drive.driveId } : {}) });
+      } catch (error) {
+        if (!(error instanceof BackendSyncError) || (error.status !== 404 && !error.transportFailure)) throw error;
+        unavailable = true;
+      }
+      if (!unavailable && (res.success !== true || res.reason))
+        throw new Error(`Drive catalog was not removed (${res.reason || "unacknowledged response"}). Nothing was untracked.`);
+    }
+    const dropped = config.scanRoots.length - nextRoots.length;
+    config.scanRoots = nextRoots;
     saveConfig(config);
     if (dropped > 0) console.log(`[Forget Drive] Removed ${root} from scan roots.`);
-    else console.warn(`[Forget Drive] ${root} was not in scan roots (removing catalog anyway).`);
+    else console.warn(`[Forget Drive] No matching tracked root was removed for ${root}.`);
 
-    // Remove the catalog from the backend, matched by the same volumeId
-    // performScan registers the drive with. Local untrack already succeeded, so
-    // an offline backend is a soft warning rather than a failure.
-    const res = await syncToConvex("removeDrive", {
-      volumeId: `${process.platform}:${root}`,
-      machineId: config.machineName,
-    });
-    if ((res as any).offline) {
-      console.warn("[Forget Drive] Untracked locally, but the backend was offline. The catalog will clear on the next successful sync or when you remove it from the dashboard.");
-    } else if ((res as any).removed) {
+    if (unavailable) {
+      console.warn("[Forget Drive] Untracked verified local roots, but the backend was unavailable. Remove any remaining catalog from the dashboard when it reconnects.");
+    } else if (res.removed) {
       console.log(`[Success] Stopped tracking ${root}. Removed ${(res as any).filesRemoved ?? 0} file record(s) from DriveOS. Files on disk are untouched.`);
     } else {
-      console.log(`[Success] Stopped tracking ${root} locally. No catalog existed in the backend for it.`);
+      console.log(`[Forget Drive] No matching catalog was removed. If it is still listed, remove it from the dashboard.`);
     }
   });
 
@@ -1829,7 +1858,9 @@ program
     watchDir = registeredWatchRoot(catalogRoot, watchDir, registeredRoot);
     catalogRoot = registeredRoot;
     if (!initialRootGuard.available()) throw new Error("Watched root changed during registration. Reconnect the drive before watching.");
-    const rootGuard = new WatchRootGuard([watchDir, catalogRoot]);
+    const transport = watchTransport(watchDir);
+    const rootGuard = new WatchRootGuard([watchDir, catalogRoot, transport.watchRoot]);
+    let watcherFailed = false;
     const catalogScope = { driveId, machineId };
     const queue = new WatchQueue<FileMetadata>(catalogScope);
     const unresolved = new UnresolvedRemovals();
@@ -1896,6 +1927,7 @@ program
     let flushing: Promise<void> | undefined;
     let retryAfter = 0;
     function processQueue(): Promise<void> {
+      if (watcherFailed) return Promise.resolve();
       if (flushing) return flushing;
       flushing = flushQueue().catch(error => {
         console.warn(`[Watcher Sync] Queue remains held after local failure: ${error.message}`);
@@ -1953,6 +1985,7 @@ program
           if (snapshot) queue.refreshFromSnapshot(deletion, snapshot);
         }
         function assertCanSync() {
+          if (watcherFailed) throw new Error("Filesystem watcher failed; queued changes remain held.");
           if (loadState().paused) throw new Error("Watcher paused; queued changes remain held.");
           if (!rootGuard.available()) throw new Error("Watched root became unavailable or changed.");
         }
@@ -2128,15 +2161,31 @@ program
 
     console.log(`[Watcher Started] Watching ${watchDir}`);
     console.log(`[Watcher Started] Upload interval: ${Math.round(intervalMs / 60000)} minute(s); debounce: ${Math.round(debounceMs / 1000)} second(s)`);
-    chokidar
-      .watch(watchDir, {
+    const filesystemWatcher = chokidar.watch(transport.watchRoot, {
         ignored: (candidate) => shouldIgnoreDirectory(path.basename(candidate)),
         persistent: true,
         ignoreInitial: true,
-      })
-      .on("add", filePath => schedule(filePath, true))
-      .on("change", filePath => schedule(filePath))
-      .on("unlink", removed);
+        disableGlobbing: true,
+      });
+    function catalogEvent(filePath: string, apply: (catalogPath: string) => void) {
+      if (watcherFailed) return;
+      try { apply(transport.catalogPath(filePath)); }
+      catch (error: any) { console.warn(`[Watcher Safety] Ignoring invalid notification: ${error.message}`); }
+    }
+    filesystemWatcher
+      .on("add", filePath => catalogEvent(filePath, value => schedule(value, true)))
+      .on("change", filePath => catalogEvent(filePath, schedule))
+      .on("unlink", filePath => catalogEvent(filePath, removed))
+      .on("ready", () => { if (!watcherFailed) console.log(`[Watcher Ready] Watching ${watchDir}`); })
+      .on("error", error => {
+        watcherFailed = true;
+        process.exitCode = 1;
+        clearInterval(interval);
+        for (const timer of pending.values()) clearTimeout(timer);
+        pending.clear();
+        console.error(`[Watcher Error] Filesystem notifications stopped: ${error.message}`);
+        void filesystemWatcher.close();
+      });
   });
 
 program

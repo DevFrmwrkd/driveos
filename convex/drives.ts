@@ -1,5 +1,5 @@
 import { ConvexError, v } from "convex/values";
-import { internalMutation, mutation, query } from "./_generated/server";
+import { internalMutation, internalQuery, mutation, query } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { requireMember, requireRole, inTenant } from "./access";
 import { insertApprovedJob } from "./jobUtils";
@@ -209,15 +209,33 @@ export const remove = mutation({
   },
 });
 
-// Agent removal uses the same canonical token-machine identity as registration.
-export const removeByVolumeId = internalMutation({
+// Read-only lookup lets updated agents verify an alias against the stored root
+// on the actual filesystem before selecting a catalog for removal.
+export const resolveDrive = internalQuery({
   args: { volumeId: v.string(), machineId: v.optional(v.string()), tenantId: v.optional(v.string()) },
   handler: async (ctx, args) => {
     const tenantId = args.tenantId || "";
     const machine = await authenticatedMachine(ctx, tenantId, args.machineId);
     const selected = await ownedDrive(ctx, tenantId, String(machine._id), args.volumeId, false);
     const drive = selected.drive;
+    return { drive: drive ? { driveId: String(drive._id), volumeId: drive.volumeId, mountPath: drive.mountPath } : null,
+      ...(selected.safe ? {} : { reason: "legacy_catalog_ownership_conflict" }) };
+  },
+});
+
+// Unverified old clients may only remove the literal volume they requested.
+// Updated agents resolve and verify aliases, then submit this exact volume ID.
+export const removeByVolumeId = internalMutation({
+  args: { volumeId: v.string(), expectedDriveId: v.optional(v.string()), machineId: v.optional(v.string()), tenantId: v.optional(v.string()) },
+  handler: async (ctx, args) => {
+    const tenantId = args.tenantId || "";
+    const machine = await authenticatedMachine(ctx, tenantId, args.machineId);
+    const selected = await ownedDrive(ctx, tenantId, String(machine._id), args.volumeId, false);
+    const drive = selected.drive;
     if (!drive) return { removed: false, ...(selected.safe ? {} : { reason: "legacy_catalog_ownership_conflict" }) };
+    if (drive.volumeId !== args.volumeId) return { removed: false, reason: "catalog_root_verification_required" };
+    if (args.expectedDriveId !== undefined && String(drive._id) !== args.expectedDriveId)
+      return { removed: false, reason: "drive_identity_changed" };
 
     await deleteDriveCatalog(ctx, drive._id, tenantId, String(machine._id), drive.label, String(machine._id));
     return { removed: true };

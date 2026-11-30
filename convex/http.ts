@@ -108,6 +108,11 @@ post("registerDrive", async (ctx, body, machine, request) => {
   };
 });
 
+post("resolveDrive", async (ctx, body, machine) => {
+  const result = await ctx.runQuery(internal.drives.resolveDrive, { ...scoped(body, machine), machineId: machine.machineId });
+  return { success: true, ...result };
+});
+
 post("removeDrive", async (ctx, body, machine) => {
   const result = await ctx.runMutation(internal.drives.removeByVolumeId, { ...scoped(body, machine), machineId: machine.machineId });
   return { success: true, ...result };
