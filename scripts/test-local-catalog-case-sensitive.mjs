@@ -120,10 +120,16 @@ async function waitFor(read, ready, label) {
 try {
   // Windows runner D: can be ReFS. Verify the actual owned target is NTFS;
   // never enable a global feature or modify an existing user directory.
-  const volume = spawnSync("fsutil.exe", ["fsinfo", "volumeinfo", path.parse(fixture).root],
+  const volumeRoot = path.parse(fixture).root;
+  assert.match(volumeRoot, /^[a-z]:\\$/i, "The native fixture must use a local drive-letter volume.");
+  // Use the volume designator (C:) accepted by the runner preflight rather
+  // than the trailing-slash root from path.parse(). Keep this second,
+  // actual-target NTFS check equivalent to that successful preflight.
+  const volumeArgument = volumeRoot.slice(0, 2);
+  const volume = spawnSync("fsutil.exe", ["fsinfo", "volumeinfo", volumeArgument],
     { encoding: "utf8", windowsHide: true, timeout: 15_000 });
   filesystem = volume.stdout?.match(/File System Name\s*:\s*(\S+)/i)?.[1];
-  save("filesystem.json", { status: volume.status, filesystem, root: path.parse(fixture).root, error: volume.error?.message,
+  save("filesystem.json", { status: volume.status, filesystem, root: volumeRoot, volumeArgument, error: volume.error?.message,
     ...(volume.status !== 0 ? { diagnostic: volume.stdout, stderr: volume.stderr } : {}) });
   assert.equal(volume.status, 0, "Cannot verify the native test volume; use an administrator-owned NTFS fixture.");
   assert.equal(filesystem?.toUpperCase(), "NTFS", "Native case sensitivity requires an NTFS fixture (for example C: temp, not a ReFS workspace).");

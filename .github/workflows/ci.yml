@@ -81,6 +81,8 @@ jobs:
             ${{ steps.native_catalog.outputs.evidence }}/runner-summary.json
             ${{ steps.native_catalog.outputs.evidence }}/backend-diagnostics.log
             ${{ steps.native_catalog.outputs.evidence }}/catalog-case-sensitive-*/summary.json
+            ${{ steps.native_catalog.outputs.evidence }}/catalog-case-sensitive-*/filesystem.json
+            ${{ steps.native_catalog.outputs.evidence }}/catalog-case-sensitive-*/case-sensitive-capability.json
             ${{ steps.native_catalog.outputs.evidence }}/native-case-sensitive.log
           if-no-files-found: error
 
