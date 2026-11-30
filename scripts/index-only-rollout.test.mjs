@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { after, before, test } from "node:test";
 import ts from "typescript";
 import { prepareIndexOnlyBackend } from "./prepare-index-only-backend.mjs";
@@ -310,6 +310,46 @@ test("the preparation CLI rejects deployment flags before creating an artifact",
     "--output", output, "--deploy"], { cwd: repository, encoding: "utf8" });
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /Usage|argument|prepare/i);
+  assert.equal(fs.existsSync(output), false);
+});
+
+function assertCliCandidate(checkout, outputDirectory) {
+  const result = spawnSync(process.execPath, [path.join(checkout, "scripts/prepare-index-only-backend.mjs"),
+    "--output", outputDirectory], { cwd: temporaryRoot, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  const reported = JSON.parse(result.stdout);
+  assert.equal(reported.outputDirectory, path.resolve(outputDirectory));
+  assert.equal(reported.baseCommit, pinnedBaseline);
+  assert.equal(reported.deploymentReady, false);
+  assert.equal(reported.backendBaselineVerified, false);
+  assert.deepEqual(reported.changedFiles, [...changedBackendFiles].sort());
+  const release = JSON.parse(fs.readFileSync(path.join(outputDirectory, "index-only-release.json"), "utf8"));
+  const expected = JSON.parse(fs.readFileSync(path.join(artifact, "index-only-release.json"), "utf8"));
+  assert.deepEqual(release, expected);
+  for (const source of release.sources)
+    assert.deepEqual(fs.readFileSync(path.join(outputDirectory, source.path)), fs.readFileSync(path.join(artifact, source.path)), source.path);
+  assert.equal(runtime(outputDirectory).indexes.get("files").size, 5);
+}
+
+test("the direct preparation CLI creates the verified five-index release", () => {
+  assertCliCandidate(repository, path.join(temporaryRoot, "cli-direct"));
+});
+
+test("the preparation CLI works through a junction or directory symlink", () => {
+  const checkout = path.join(temporaryRoot, "checkout-alias");
+  fs.symlinkSync(repository, checkout, process.platform === "win32" ? "junction" : "dir");
+  assertCliCandidate(checkout, path.join(temporaryRoot, "cli-aliased"));
+});
+
+test("importing the preparer preserves API usage without invoking its CLI", () => {
+  const entry = path.join(temporaryRoot, "import-preparer.mjs"), output = path.join(temporaryRoot, "import-output");
+  const moduleUrl = pathToFileURL(path.join(repository, "scripts/prepare-index-only-backend.mjs")).href;
+  fs.writeFileSync(entry, `import { prepareIndexOnlyBackend } from ${JSON.stringify(moduleUrl)};\n` +
+    'if (typeof prepareIndexOnlyBackend !== "function") throw new Error("Missing preparation API");\nconsole.log("API import succeeded");\n');
+  const result = spawnSync(process.execPath, [entry, "--output", output], { cwd: temporaryRoot, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "API import succeeded");
   assert.equal(fs.existsSync(output), false);
 });
 

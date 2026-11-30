@@ -113,7 +113,15 @@ export function prepareIndexOnlyBackend({ outputDirectory, repository = sourceRe
   return { ...release, outputDirectory: output };
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function invokedAsMain() {
+  if (!process.argv[1]) return false;
+  // Node resolves the module URL through symlinks/junctions, while argv may
+  // retain the caller's alias. Compare the same canonical paths on both sides.
+  try { return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return false; }
+}
+
+if (invokedAsMain()) {
   try {
     const args = process.argv.slice(2);
     if (args.length !== 2 || args[0] !== "--output") throw new Error("Usage: node scripts/prepare-index-only-backend.mjs --output <new-directory>");

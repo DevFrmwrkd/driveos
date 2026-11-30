@@ -58,9 +58,21 @@ Run the prepared-handler regressions from the source checkout:
 
 ```sh
 node --test scripts/index-only-rollout.test.mjs
+node --test scripts/index-only-lifecycle.test.mjs
 npm test
 node scripts/test-local-index-only.mjs
 ```
+
+The CLI supports invoking the checkout through a Windows junction or Unix
+directory symlink. It compares canonical entrypoint paths while keeping normal
+module imports free of CLI side effects.
+
+The localhost harness handles SIGINT/SIGTERM before starting its backend.
+Interruption aborts pending clients and polling, stops only the process tree or
+group it created, verifies listener release, and saves redacted failed evidence
+before exiting with status 130/143. Normal completion and repeated signals join
+the same cleanup. The lifecycle regression uses real owned loopback listeners;
+Windows injects catchable signal events, while Unix delivers native OS signals.
 
 ## Deployment readiness
 

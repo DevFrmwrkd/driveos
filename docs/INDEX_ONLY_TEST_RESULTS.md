@@ -8,9 +8,11 @@ performed. No workflow, installer release, or agent rescan was dispatched.
 
 | Check | Result |
 | --- | --- |
-| Full `npm test` | **355 passed:** 20 shared, 150 agent, 185 backend/UI/script regressions. No skips. |
-| New prepared-release regressions | **10 passed**, included in the 355 total. |
+| Full `npm test` | **369 passed:** 20 shared, 150 agent, 199 backend/UI/script regressions. No skips. |
+| Prepared-release regressions | **13 passed**, included in the 369 total. |
+| Interruption/cleanup regressions | **11 passed**, included in the 369 total. |
 | Actual anonymous local seven-to-five-index transition | **6 checks passed** on ports 3230/3231. |
+| Actual Convex harness interruption after backend readiness | **2 checks passed:** SIGINT/SIGTERM handler paths, failed evidence, exit 130/143, owned-tree shutdown, both ports released, credentials redacted. Windows used injected catchable signal events. |
 | Main Convex TypeScript check | Passed. |
 | Fresh isolated release installation | `npm ci --ignore-scripts --workspaces=false` passed against the pinned lockfile. |
 | Isolated release Convex TypeScript check | Passed. |
@@ -48,9 +50,36 @@ three-file overlay:
    This mutation runs only in the disposable fixture, not in preparation or production.
 
 The unchanged synthetic business-document digest across the index transition was
-`0366906487a50da85d8de353c708e6acd476a64da5b2a41510fab6b3b1b2f8f9`.
+`48de3f765525d53a65a8f6fc7fb4528454e9492d1a2cd528788cdb0fb519bfef`.
 The owned local backend process tree was stopped successfully. The test performs
 zero managed-file operations and zero hosted calls.
+
+## Review fixes and interruption coverage
+
+The preparation CLI now canonicalizes both entry paths, so invoking it through a
+Windows junction or Unix directory symlink creates the same complete artifact
+instead of silently exiting. Subprocess tests compare the CLI manifest, source
+bytes and five-index schema with the verified API artifact. Direct CLI execution
+and importing the preparer from another executable module are also covered.
+
+The harness installs shared signal handling before its first await or spawn.
+Signals abort pending HTTP clients/polls and prevent delayed startup or overlay
+writes. A single cleanup promise handles normal finally, repeated signals and
+interruption during existing cleanup. Failed summaries and diagnostics are
+redacted, and the signal-specific failure status is preserved after shutdown.
+
+Eleven real-child regressions cover SIGINT/SIGTERM, startup before/after child
+creation, cancelled pending work, repeated signals, concurrent cleanup, normal
+completion, interruption during normal cleanup, stop throwing/returning false,
+and evidence-save failure. They verify listener release, one stop/save attempt,
+nonzero failure statuses and survival of a separate unrelated listener.
+
+The actual Convex harness was also interrupted after its first successful
+token-authenticated upload, once for each signal handler. Both runs saved failed
+evidence, returned 130/143, stopped their owned backend tree and released ports
+3230/3231. Raw local credentials were absent from stdout, stderr and saved
+diagnostics. These Windows tests inject catchable signal events; native Unix
+signal delivery remains part of the deferred Linux/macOS validation.
 
 ## Scope and baseline verification
 
