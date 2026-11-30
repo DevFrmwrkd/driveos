@@ -32,6 +32,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # The prepare-only index release is built from a pinned historical
+          # baseline. Keep those Git objects available to its offline tests.
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:

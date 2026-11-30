@@ -1,0 +1,87 @@
+// Disposable anonymous LOCAL fixture only. Never copied into repository convex/.
+import { internalMutation, internalQuery } from "./_generated/server";
+import { v } from "convex/values";
+const GUARD = __INDEX_ONLY_FIXTURE_GUARD__;
+async function scope(ctx: any, guard: string) {
+  if (guard !== GUARD) throw new Error("Wrong index-only fixture guard");
+  const tenants = await ctx.db.query("tenants").take(20);
+  if (!tenants.length || tenants.some((row: any) => !row.name.startsWith(GUARD))) throw new Error("Expected isolated synthetic tenants");
+  return tenants;
+}
+export const seed = internalMutation({ args: { guard: v.string(), tokenHash: v.string() }, handler: async (ctx, args) => {
+  if (args.guard !== GUARD || (await ctx.db.query("tenants").take(1)).length) throw new Error("Expected empty guarded local fixture");
+  const now = Date.now(), root = "C:\\DriveOSIndexOnlySynthetic";
+  const tenant = async (name: string) => String(await ctx.db.insert("tenants", { name: `${GUARD}-${name}`, slug: `${GUARD}-${name}`, createdAt: now }));
+  const own = await tenant("own"), foreign = await tenant("foreign"), deletedOnly = await tenant("deleted"), empty = await tenant("empty");
+  const user = async (tenantId: string, role: string, name: string) => {
+    const email = `${name}@index-only.driveos.test`;
+    const memberId = String(await ctx.db.insert("teamMembers", { tenantId, name, email, role, createdAt: now }));
+    const userId = String(await ctx.db.insert("users", { tenantId, email, teamMemberId: memberId }));
+    return { memberId, userId };
+  };
+  const owner = await user(own, "admin", "owner"), outsider = await user(foreign, "admin", "outsider");
+  const deletedUser = await user(deletedOnly, "admin", "deleted-only"), emptyUser = await user(empty, "admin", "empty");
+  const viewer = await user(own, "viewer", "viewer");
+  const machine = async (tenantId: string, ownerId: string, label: string, authTokenHash?: string) => String(await ctx.db.insert("machines", {
+    tenantId, name: `${GUARD}-${label}`, ownerId, platform: "win32", agentVersion: "index-only-e2e", status: "online", lastSeenAt: now, createdAt: now,
+    ...(authTokenHash ? { authTokenHash } : {}),
+  }));
+  const machineId = await machine(own, owner.memberId, "machine", args.tokenHash), foreignMachine = await machine(foreign, outsider.memberId, "foreign-machine");
+  const drive = async (tenantId: string, machineId: string, ownerId: string, label: string) => String(await ctx.db.insert("drives", {
+    tenantId, machineId, ownerId, label, volumeId: `win32:${root}-${label}`, mountPath: root,
+    identityVersion: 1, capacityBytes: 1e9, freeBytes: 5e8, usedBytes: 5e8, filesystem: "NTFS", tier: "hot", status: "online", lastSeenAt: now, firstSeenAt: now,
+  }));
+  const driveId = await drive(own, machineId, owner.memberId, "own"), foreignDrive = await drive(foreign, foreignMachine, outsider.memberId, "foreign");
+  const project = async (tenantId: string, ownerId: string, driveId: string, machineId: string, name: string) => String(await ctx.db.insert("projects", {
+    tenantId, ownerId, driveId, machineId, name, slug: name, client: "Synthetic local fixture", status: "active", tier: "hot", createdAt: now,
+    storageHealthScore: 100, totalBytes: 0, duplicateBytes: 0, safeCleanupBytes: 0, riskyBytes: 0,
+  }));
+  const projectId = await project(own, owner.memberId, driveId, machineId, "own-project"), foreignProject = await project(foreign, outsider.memberId, foreignDrive, foreignMachine, "foreign-project");
+  const base: any = { tenantId: own, machineId, driveId, projectId, source: "local", extension: "mov", sizeBytes: 2 * 1024 * 1024 + 17,
+    createdAtFile: now - 1000, modifiedAtFile: now - 1000, lastSeenAt: now, quickHash: "index-only-quick", fullHash: "a".repeat(64),
+    classification: "DOCUMENT", riskLevel: "red", storageTier: "hot", isGenerated: false, isRaw: false, isFinal: false, isProjectFile: false,
+    observationRevision: 7, metadata: { fixture: GUARD } };
+  const file = async (name: string, extra: any = {}) => String(await ctx.db.insert("files", { ...base, name, path: `${root}\\${name}`, ...extra }));
+  const deleted = await file("deleted.mov", { deletedAt: now });
+  const first = await file("first.mov"), second = await file("second.mov", { classification: "PROXY", riskLevel: "green", isGenerated: true }), third = await file("third.mov");
+  const foreignFile = await file("foreign.mov", { tenantId: foreign, machineId: foreignMachine, driveId: foreignDrive, projectId: foreignProject });
+  await file("deleted-only.mov", { tenantId: deletedOnly, machineId: undefined, driveId: undefined, projectId: undefined, deletedAt: now });
+  const legacyIds = [];
+  for (const [name, deletedAt] of [["legacy-active.mov", undefined], ["legacy-deleted.mov", now], ["legacy-deleted-zero.mov", 0]] as const)
+    legacyIds.push(await file(name, { tenantId: undefined, machineId: undefined, driveId: undefined, projectId: undefined, ...(deletedAt === undefined ? {} : { deletedAt }) }));
+  const jobId = String(await ctx.db.insert("cleanupJobs", { tenantId: own, machineId, requestedBy: owner.memberId, action: "generate_manifest", status: "completed",
+    affectedFileIds: [first], affectedBytes: base.sizeBytes, createdAt: now, updatedAt: now, result: { fixture: GUARD } }));
+  await ctx.db.insert("quarantineItems", { tenantId: own, machineId, cleanupJobId: jobId, fileId: first, originalPath: `${root}\\first.mov`, quarantinePath: `${root}\\synthetic-quarantine.mov`,
+    sizeBytes: base.sizeBytes, movedAt: now, rollbackUntil: now + 86400000, restoredAt: now, status: "restored" });
+  await ctx.db.insert("duplicateClusters", { tenantId: own, type: "exact", hashKey: base.fullHash, fileIds: [first, third], projectIds: [projectId],
+    totalBytes: base.sizeBytes * 2, wastedBytes: base.sizeBytes, fileCount: 2, recommendedKeepFileId: first, riskLevel: "red", explanation: "Synthetic", status: "ignored", createdAt: now, updatedAt: now });
+  await ctx.db.insert("recommendations", { tenantId: own, type: "remove_duplicate", title: "Synthetic", explanation: "Synthetic", projectId, driveId,
+    affectedFileIds: [third], affectedBytes: base.sizeBytes, riskLevel: "red", confidence: 1, status: "ignored", createdAt: now, updatedAt: now });
+  await ctx.db.insert("archiveManifests", { tenantId: own, projectId, driveId, createdBy: owner.memberId, createdAt: now, fileCount: 3, totalBytes: base.sizeBytes * 3,
+    manifestPath: `${root}\\synthetic-manifest.json`, checksum: "synthetic", status: "generated", verificationResult: { fileIds: [first, second, third] } });
+  await ctx.db.insert("auditLogs", { tenantId: own, action: "synthetic_index_only_fixture", entityType: "file", entityId: first, message: "Synthetic local fixture", createdAt: now });
+  const upload = { path: `${root}\\first.mov`, name: "first.mov", extension: base.extension, sizeBytes: base.sizeBytes, createdAtFile: base.createdAtFile,
+    modifiedAtFile: base.modifiedAtFile, quickHash: base.quickHash, fullHash: base.fullHash, classification: base.classification, riskLevel: base.riskLevel,
+    isGenerated: base.isGenerated, isRaw: false, isFinal: false, isProjectFile: false, projectId };
+  return { guard: GUARD, own, foreign, deletedOnly, empty, owner, outsider, deletedUser, emptyUser, viewer, machineId, driveId, projectId,
+    foreignDrive, foreignProject, foreignFile, ownActiveIds: [first, second, third], deleted, legacyIds, root, upload };
+} });
+export const snapshot = internalQuery({ args: { guard: v.string() }, handler: async (ctx, args) => {
+  await scope(ctx, args.guard);
+  const result: any = {};
+  for (const table of ["files", "drives", "machines", "projects", "scanSessions", "analysisState", "cleanupJobs", "quarantineItems", "duplicateClusters", "recommendations", "archiveManifests", "auditLogs", "tenants", "workspaceSettings", "cloudFiles"]) {
+    const rows = await ctx.db.query(table as any).take(101);
+    if (rows.length > 100) throw new Error("Synthetic fixture exceeded its row bound");
+    result[table] = rows;
+  }
+  return result;
+} });
+export const resetAnalysis = internalMutation({ args: { guard: v.string() }, handler: async (ctx, args) => {
+  await scope(ctx, args.guard);
+  const states = await ctx.db.query("analysisState").take(20);
+  for (const state of states) {
+    if (state.scheduled) throw new Error("Wait for the synthetic analysis worker to finish");
+    await ctx.db.patch(state._id, { lastRunAt: 0 });
+  }
+  return { reset: states.length };
+} });

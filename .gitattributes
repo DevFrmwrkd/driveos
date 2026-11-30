@@ -1,0 +1,3 @@
+# Keep hashed patch bytes identical across platforms. Unified-diff blank context
+# lines contain a required space; they are patch syntax, not source whitespace.
+rollouts/catalog-index-only/index-only.patch text eol=lf -whitespace
