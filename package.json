@@ -19,12 +19,13 @@
     "test:local:auth": "node scripts/test-local-auth.mjs",
     "test:local:catalog-identity": "node scripts/test-local-catalog-identity.mjs",
     "test:local:catalog-roots": "node scripts/test-local-catalog-roots.mjs",
+    "test:local:index-only": "node scripts/test-local-index-only.mjs",
     "test:local:recovery": "npm run build --workspace=packages/shared && npm run build --workspace=apps/agent && node scripts/test-local-recovery.mjs",
     "test:local:watch": "npm run build --workspace=packages/shared && npm run build --workspace=apps/agent && node scripts/test-local-watch.mjs",
     "test:local:watch-review": "npm run build --workspace=packages/shared && npm run build --workspace=apps/agent && node scripts/test-local-watch-review.mjs",
     "test:local:analysis-race": "node scripts/test-local-analysis-race.mjs",
     "test:local:scan-analysis": "npm run build --workspace=packages/shared && npm run build --workspace=apps/agent && node scripts/test-local-scan-analysis.mjs",
-    "test": "npm run build --workspace=packages/shared && npm test --workspace=packages/shared && npm test --workspace=apps/agent && node --test scripts/auth-membership.test.mjs scripts/job-leases.test.mjs scripts/demo-seed.test.mjs scripts/purge-queue.test.mjs scripts/keep-copy-safety.test.mjs scripts/duplicate-restore.test.mjs scripts/catalog-analysis.test.mjs scripts/catalog-indexes.test.mjs scripts/watch-catalog.test.mjs scripts/drive-identity.test.mjs scripts/desktop-agent.test.mjs scripts/scan-analysis-ui.test.mjs scripts/modal-controls.test.mjs"
+    "test": "npm run build --workspace=packages/shared && npm test --workspace=packages/shared && npm test --workspace=apps/agent && node --test scripts/auth-membership.test.mjs scripts/job-leases.test.mjs scripts/demo-seed.test.mjs scripts/purge-queue.test.mjs scripts/keep-copy-safety.test.mjs scripts/duplicate-restore.test.mjs scripts/catalog-analysis.test.mjs scripts/catalog-indexes.test.mjs scripts/index-only-rollout.test.mjs scripts/index-only-lifecycle.test.mjs scripts/watch-catalog.test.mjs scripts/drive-identity.test.mjs scripts/desktop-agent.test.mjs scripts/scan-analysis-ui.test.mjs scripts/modal-controls.test.mjs"
   },
   "devDependencies": {
     "concurrently": "^8.2.2",

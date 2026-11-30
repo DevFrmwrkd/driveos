@@ -1,6 +1,9 @@
 name: Regression Checks
 
 on:
+  # Manual validation runs only the remaining Unix platforms and includes
+  # disposable localhost schema-transition and native interruption checks.
+  workflow_dispatch:
   pull_request:
     branches:
       - main
@@ -23,15 +26,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          - windows-latest
-          - macos-latest
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest","macos-latest"]' || '["ubuntu-latest","windows-latest","macos-latest"]') }}
 
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # The prepare-only index release is built from a pinned historical
+          # baseline. Keep those Git objects available to its offline tests.
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -61,6 +64,45 @@ jobs:
 
       - name: Build desktop bundle
         run: npm run build --workspace=apps/desktop
+
+      - name: Local seven-to-five-index transition
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: node scripts/test-local-index-only.mjs | tee index-only-e2e.log
+
+      - name: Native SIGINT and SIGTERM against the actual local harness
+        if: github.event_name == 'workflow_dispatch'
+        id: native_index
+        run: node scripts/test-native-index-only-interruptions.mjs
+
+      - name: Locate isolated evidence
+        if: always() && github.event_name == 'workflow_dispatch'
+        id: index_evidence
+        shell: bash
+        # upload-artifact rejects '..' segments, including sibling paths.
+        run: echo "parent=$(dirname "$GITHUB_WORKSPACE")" >> "$GITHUB_OUTPUT"
+
+      - name: Upload isolated index-only results
+        if: always() && github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: index-only-${{ runner.os }}-results
+          # Explicit redacted evidence only; never upload the anonymous app,
+          # its .convex credentials, or its local database.
+          path: |
+            index-only-e2e.log
+            ${{ steps.index_evidence.outputs.parent }}/driveos-index-only-e2e-*/evidence/summary.json
+            ${{ steps.index_evidence.outputs.parent }}/driveos-index-only-e2e-*/evidence/backend-diagnostics.log
+            ${{ steps.native_index.outputs.evidence }}/runner-summary.json
+            ${{ steps.native_index.outputs.evidence }}/SIGINT/summary.json
+            ${{ steps.native_index.outputs.evidence }}/SIGINT/backend-diagnostics.log
+            ${{ steps.native_index.outputs.evidence }}/SIGINT/harness.log
+            ${{ steps.native_index.outputs.evidence }}/SIGTERM/summary.json
+            ${{ steps.native_index.outputs.evidence }}/SIGTERM/backend-diagnostics.log
+            ${{ steps.native_index.outputs.evidence }}/SIGTERM/harness.log
+            ${{ steps.native_index.outputs.evidence }}/*-failure.log
+          if-no-files-found: error
+          retention-days: 7
 
       # The local developer PC cannot enable this NTFS flag. The hosted Windows
       # runner must execute it natively, rather than treating denial as a skip.

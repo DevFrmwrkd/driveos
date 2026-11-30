@@ -1,0 +1,48 @@
+diff --git a/convex/scans.ts b/convex/scans.ts
+index 6bfa699c2a58d61203c5b0df67882c85c8633f06..76d066ed0cb5b07341f9e1e34277462d21af6404 100644
+--- a/convex/scans.ts
++++ b/convex/scans.ts
+@@ -110,7 +110,8 @@ export const requestAnalysis = mutation({
+     if (owner.active) return { scheduled: false, message: "Analysis is already queued or running." };
+     if (state && state.lastRunAt + MANUAL_ANALYSIS_COOLDOWN_MS > Date.now())
+       return { scheduled: false, message: "Analysis was run recently. Try again in five minutes." };
+-    const file = await ctx.db.query("files").withIndex("by_tenant", q => q.eq("tenantId", tenantId)).first();
++    // Tenant-only prefix intentionally includes soft-deleted catalog rows.
++    const file = await ctx.db.query("files").withIndex("by_tenant_active", q => q.eq("tenantId", tenantId)).first();
+     if (!file) return { scheduled: false, message: "Scan a drive before running analysis." };
+     if (!state) {
+       const value = { tenantId, dirtyCount: 0, scheduled: false, lastRunAt: 0 };
+diff --git a/convex/schema.ts b/convex/schema.ts
+index 9053b7578e516a20e32ad88c949eace90b857ca2..f04f7bcbd72540237b88cf3c8f4f482c208b200c 100644
+--- a/convex/schema.ts
++++ b/convex/schema.ts
+@@ -188,12 +188,10 @@ export default defineSchema({
+     // Keep this index list minimal: `files` is by far the biggest table and
+     // every index multiplies its storage and write cost. Only indexes with an
+     // actual query site exist — resist adding "might need it" indexes here.
+-    .index("by_project", ["projectId"])
+     .index("by_project_active", ["projectId", "deletedAt"])
+     .index("by_drive_path", ["driveId", "path"])
+     .index("by_drive_catalog_owner", ["driveId", "tenantId", "machineId"])
+     .index("by_drive_active", ["driveId", "deletedAt"])
+-    .index("by_tenant", ["tenantId"])
+     .index("by_tenant_active", ["tenantId", "deletedAt"]),
+ 
+   projects: defineTable({
+diff --git a/convex/tenants.ts b/convex/tenants.ts
+index c20cfe7a7aa1ff82cb575397d3f1671b3231788e..8691eca01296afa274c0c1461126896006a83ddd 100644
+--- a/convex/tenants.ts
++++ b/convex/tenants.ts
+@@ -84,9 +84,11 @@ export const ensureDefaultTenant = internalMutation({
+ export const backfillTablePage = internalMutation({
+   args: { table: v.string(), tenantId: v.string(), batch: v.number() },
+   handler: async (ctx, args) => {
++    // The files index's tenant prefix includes active and soft-deleted rows.
++    const tenantIndex = args.table === "files" ? "by_tenant_active" : "by_tenant";
+     const rows = await ctx.db
+       .query(args.table as any)
+-      .withIndex("by_tenant", (q: any) => q.eq("tenantId", undefined))
++      .withIndex(tenantIndex, (q: any) => q.eq("tenantId", undefined))
+       .take(args.batch);
+     for (const row of rows) {
+       await ctx.db.patch(row._id, { tenantId: args.tenantId } as any);

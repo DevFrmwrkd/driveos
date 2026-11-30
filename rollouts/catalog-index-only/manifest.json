@@ -1,0 +1,40 @@
+{
+  "formatVersion": 1,
+  "name": "catalog-index-only",
+  "baseCommit": "58f43a1580ad713c3222defa28a09070ce42b3bc",
+  "baselineStatus": "1.2.4 backend baseline: read-only bundle comparison performed 2026-11-30; fresh verification required before deployment",
+  "deploymentReady": false,
+  "extractionPaths": [
+    "convex",
+    "packages/shared",
+    "package.json",
+    "package-lock.json",
+    "apps/agent/package.json",
+    "apps/desktop/package.json",
+    "apps/web/package.json"
+  ],
+  "patchSha256": "b2d2c5133e6c074041be416b87b67f85c0addfbcc0855dcb81ee77f3941cce76",
+  "changedFiles": [
+    {
+      "path": "convex/schema.ts",
+      "beforeSha256": "721c56b6aa7009ba17233240a0c9944fdc2eedea865121ec9d15fdf512daf290",
+      "afterSha256": "bdfbb4a528d09a06c3261cc2d5422344cfa9ab5e6062fb16861d5d2b680aa7f6"
+    },
+    {
+      "path": "convex/scans.ts",
+      "beforeSha256": "6223e2cb89988ff3cc8b44a31c2e6e32d174a63b714e0c53981f9922fa5597a0",
+      "afterSha256": "2971d9e6cf19117a317ea0bb3f973b2b35ec7db1cc920b9e69c7d8ff4eba7b60"
+    },
+    {
+      "path": "convex/tenants.ts",
+      "beforeSha256": "cc141559b1eb59ac7546675eb508388ecdaf40c461ef705af01e243643de3dcf",
+      "afterSha256": "ecbd531bcdf6a8234129ae02eea37fb99bcaf06fc1d683b80ef4503efe158e17"
+    }
+  ],
+  "removedIndexes": [
+    "files.by_project",
+    "files.by_tenant"
+  ],
+  "retainedFileIndexes": 5,
+  "overlayDescription": "Only two files index removals and their tenant-prefix query replacements; excludes later restore and identity changes"
+}
