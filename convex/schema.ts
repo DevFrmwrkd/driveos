@@ -193,12 +193,10 @@ export default defineSchema({
     // Keep this index list minimal: `files` is by far the biggest table and
     // every index multiplies its storage and write cost. Only indexes with an
     // actual query site exist — resist adding "might need it" indexes here.
-    .index("by_project", ["projectId"])
     .index("by_project_active", ["projectId", "deletedAt"])
     .index("by_drive_path", ["driveId", "path"])
     .index("by_drive_catalog_owner", ["driveId", "tenantId", "machineId"])
     .index("by_drive_active", ["driveId", "deletedAt"])
-    .index("by_tenant", ["tenantId"])
     .index("by_tenant_active", ["tenantId", "deletedAt"]),
 
   projects: defineTable({

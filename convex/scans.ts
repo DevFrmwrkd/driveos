@@ -160,7 +160,8 @@ export const requestAnalysis = mutation({
     if (owner.active) return { scheduled: false, message: "Analysis is already queued or running." };
     if (state && state.lastRunAt + MANUAL_ANALYSIS_COOLDOWN_MS > Date.now())
       return { scheduled: false, message: "Analysis was run recently. Try again in five minutes." };
-    const file = await ctx.db.query("files").withIndex("by_tenant", q => q.eq("tenantId", tenantId)).first();
+    // Tenant-only prefix intentionally includes soft-deleted catalog rows.
+    const file = await ctx.db.query("files").withIndex("by_tenant_active", q => q.eq("tenantId", tenantId)).first();
     if (!file) return { scheduled: false, message: "Scan a drive before running analysis." };
     if (!state) {
       const value = { tenantId, dirtyCount: 0, scheduled: false, lastRunAt: 0 };

@@ -2,6 +2,49 @@
 // DriveOS Shared Types & Helpers
 // ============================================================
 
+// Compare path-derived Windows drive identities without rewriting stored paths
+// or receipts. POSIX paths and opaque device IDs remain case-sensitive.
+export function windowsCatalogRoot(value: string): string | null {
+  if (!value || value.includes("\0")) return null;
+  const path = value.replace(/\\/g, "/");
+  let root: string;
+  let remainder: string;
+  if (/^[a-z]:\//i.test(path)) {
+    root = path.slice(0, 2).toLowerCase();
+    remainder = path.slice(3);
+  } else if (path.startsWith("//") && !path.startsWith("///")) {
+    const [server, share, ...parts] = path.slice(2).split("/");
+    if (!server || !share || [server, share].some(part => part === "." || part === ".." || part === "?")) return null;
+    root = `//${server.toLowerCase()}/${share.toLowerCase()}`;
+    remainder = parts.join("/");
+  } else return null;
+  const parts: string[] = [];
+  for (const part of remainder.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (!parts.length) return null;
+      parts.pop();
+    } else parts.push(part.toLowerCase());
+  }
+  return `${root}/${parts.join("/")}`;
+}
+
+export function windowsVolumeRoot(volumeId: string): string | null {
+  return volumeId.startsWith("win32:") ? windowsCatalogRoot(volumeId.slice("win32:".length)) : null;
+}
+
+// A reused drive must also reuse its original catalog prefix. Otherwise an
+// equivalent root spelling produces new full paths under the same drive ID.
+export function registeredCatalogRoot(requestedRoot: string, mountPath: unknown, platform: string): string {
+  if (mountPath === undefined) return requestedRoot; // older backends
+  if (typeof mountPath !== "string" || !mountPath) throw new Error("Drive registration returned an invalid catalog root.");
+  const same = platform === "win32"
+    ? windowsCatalogRoot(requestedRoot) !== null && windowsCatalogRoot(requestedRoot) === windowsCatalogRoot(mountPath)
+    : requestedRoot === mountPath;
+  if (!same) throw new Error("Drive registration returned a different catalog root. Reconnect the drive before scanning.");
+  return mountPath;
+}
+
 export type Role = "admin" | "producer" | "editor" | "assistant_editor" | "viewer";
 export type DriveTier = "hot" | "warm" | "cloud" | "cold" | "unknown";
 export type DriveStatus = "online" | "offline" | "uninit" | "cloud";

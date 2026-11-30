@@ -18,6 +18,7 @@ import { isRegenerablePath, verifyKeepCopy, type KeepCopyProof } from "./keepCop
 import { WatchQueue, WatchRootGuard, UnresolvedRemovals, catalogReceipts, catalogSnapshotFromCache, cachedParentIdentities, directoryIdentity, receiptMatchesScope, selectCatalogSnapshot, type CatalogReceipt, type CatalogSnapshot, type DirectoryIdentity } from "./watchQueue.js";
 import { requireCatalogReplay } from "./catalogReplay.js";
 import { BackendRedirectError, postBackendJson } from "./backendHttp.js";
+import { registeredWatchRoot, verifiedCatalogRoot, withoutScanRoot } from "./catalogRoots.js";
 
 dotenv.config({ path: path.resolve(process.cwd(), "apps/web/.env.local") });
 dotenv.config({ path: path.resolve(process.cwd(), ".env.local") });
@@ -363,7 +364,8 @@ async function syncToConvex(endpoint: string, payload: any) {
   let response: Response;
   let text: string;
   try {
-    ({ response, text } = await postBackendJson(url, payload, config.authToken));
+    ({ response, text } = await postBackendJson(url, payload, config.authToken,
+      endpoint === "registerDrive" ? { catalogRootProtocol: 1 } : {}));
   } catch (err: any) {
     const message = err?.message || "Network request failed";
     console.warn(`[Convex Sync Stopped] ${endpoint} failed: ${message}`);
@@ -1047,6 +1049,7 @@ async function performScan(scanDir: string, config: DriveOSConfig, options: Scan
     tier: cloudProvider ? "cloud" : "hot",
   });
   const driveId = driveRes.driveId;
+  scanDir = verifiedCatalogRoot(scanDir, driveRes.mountPath);
   const canBootstrapDeltaBaseline = driveRes.hasCatalog === true;
 
   // The backend just created this drive row, so it holds no catalog for it
@@ -1526,7 +1529,7 @@ program
 
     // Drop from scan roots so the scheduler stops re-adding/re-scanning it.
     const before = config.scanRoots.length;
-    config.scanRoots = config.scanRoots.filter((r) => path.resolve(r) !== root);
+    config.scanRoots = withoutScanRoot(config.scanRoots, root);
     const dropped = before - config.scanRoots.length;
     saveConfig(config);
     if (dropped > 0) console.log(`[Forget Drive] Removed ${root} from scan roots.`);
@@ -1772,7 +1775,7 @@ program
   .option("--debounce-seconds <seconds>", "Wait for files to settle before queueing metadata", "8")
   .option("--allow-cloud-root", "Allow watching a cloud-synced folder as metadata-only")
   .action(async (options) => {
-    const watchDir = path.resolve(options.path);
+    let watchDir = path.resolve(options.path);
     const config = loadConfig();
     validateRuntimeConfig(config);
     const hashCache = loadHashCache();
@@ -1796,8 +1799,8 @@ program
         return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
       })
       .sort((a, b) => b.length - a.length);
-    const catalogRoot = containingRoots[0] || watchDir;
-    const rootGuard = new WatchRootGuard([watchDir, catalogRoot]);
+    let catalogRoot = containingRoots[0] || watchDir;
+    const initialRootGuard = new WatchRootGuard([watchDir, catalogRoot]);
     const uploaded = new Map<string, CatalogSnapshot>();
     const cacheKeys = new Map<string, Set<string>>();
     const parentIdentityFor = cachedParentIdentities();
@@ -1822,6 +1825,11 @@ program
       tier: cloudProvider ? "cloud" : "hot",
     });
     const driveId = driveRes.driveId;
+    const registeredRoot = verifiedCatalogRoot(catalogRoot, driveRes.mountPath);
+    watchDir = registeredWatchRoot(catalogRoot, watchDir, registeredRoot);
+    catalogRoot = registeredRoot;
+    if (!initialRootGuard.available()) throw new Error("Watched root changed during registration. Reconnect the drive before watching.");
+    const rootGuard = new WatchRootGuard([watchDir, catalogRoot]);
     const catalogScope = { driveId, machineId };
     const queue = new WatchQueue<FileMetadata>(catalogScope);
     const unresolved = new UnresolvedRemovals();

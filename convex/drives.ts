@@ -3,12 +3,14 @@ import { internalMutation, mutation, query } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { requireMember, requireRole, inTenant } from "./access";
 import { insertApprovedJob } from "./jobUtils";
+import { windowsCatalogRoot, windowsVolumeRoot } from "../packages/shared/src/index";
 
 // Max file rows deleted per transaction when removing a drive's catalog. Convex
 // caps reads/writes per mutation (~a few thousand); a drive can hold millions of
 // files, so deletion is paged and self-reschedules until the catalog is empty.
 const DRIVE_FILE_DELETE_BATCH = 500;
 const DRIVE_IDENTITY_VERSION = 1;
+const MAX_ROOT_IDENTITY_CANDIDATES = 200;
 
 async function authenticatedMachine(ctx: any, tenantId: string, machineId: string | undefined) {
   const id = machineId ? ctx.db.normalizeId("machines", machineId) : null;
@@ -39,6 +41,31 @@ async function catalogOwnership(ctx: any, driveId: any, tenantId: string, machin
 }
 
 async function ownedDrive(ctx: any, tenantId: string, machineId: string, volumeId: string, allowEmptyUnassigned: boolean) {
+  const windowsRoot = windowsVolumeRoot(volumeId);
+  if (windowsRoot) {
+    // Existing IDs keep their original spelling. A bounded indexed drive-row
+    // lookup finds old case/slash aliases without replaying or scanning files.
+    const matches = [];
+    for (const owner of [machineId, undefined]) {
+      const candidates = await ctx.db.query("drives").withIndex("by_tenant_machine_volume_identity", (q: any) =>
+        q.eq("tenantId", tenantId).eq("machineId", owner)).take(MAX_ROOT_IDENTITY_CANDIDATES + 1);
+      if (candidates.length > MAX_ROOT_IDENTITY_CANDIDATES)
+        return { drive: null, safe: false, hasCatalog: false, canonicalConflict: true };
+      for (const candidate of candidates) {
+        if (windowsVolumeRoot(candidate.volumeId) !== windowsRoot) continue;
+        if ((candidate.identityVersion !== undefined && candidate.identityVersion !== DRIVE_IDENTITY_VERSION) ||
+          windowsCatalogRoot(candidate.mountPath) !== windowsRoot)
+          return { drive: null, safe: false, hasCatalog: false, canonicalConflict: true };
+        const ownership = await catalogOwnership(ctx, candidate._id, tenantId, machineId);
+        if (!ownership.safe || (!candidate.machineId && !ownership.hasCatalog && !allowEmptyUnassigned))
+          return { drive: null, safe: false, hasCatalog: ownership.hasCatalog, canonicalConflict: true };
+        matches.push({ drive: candidate, ...ownership, canonicalConflict: false });
+      }
+    }
+    // Never choose arbitrarily between existing aliases or create a third ID.
+    if (matches.length > 1) return { drive: null, safe: false, hasCatalog: true, canonicalConflict: true };
+    return matches[0] ?? { drive: null, safe: true, hasCatalog: false, canonicalConflict: false };
+  }
   const canonical = await driveIdentity(ctx, tenantId, machineId, volumeId, DRIVE_IDENTITY_VERSION);
   if (canonical) {
     const ownership = await catalogOwnership(ctx, canonical._id, tenantId, machineId);
@@ -219,17 +246,27 @@ export const register = internalMutation({
     usedBytes: v.number(),
     filesystem: v.optional(v.string()),
     mountPath: v.string(),
+    catalogRootProtocol: v.optional(v.literal(1)),
     location: v.optional(v.string()),
     tier: v.string(), // "hot" | "warm" | "cloud" | "cold" | "unknown"
     tenantId: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
+    if (args.catalogRootProtocol !== undefined && args.catalogRootProtocol !== 1)
+      throw new ConvexError("Unsupported catalog root protocol. Update the DriveOS agent.");
     const tenantId = args.tenantId || "";
     const machine = await authenticatedMachine(ctx, tenantId, args.machineId);
     const machineId = String(machine._id);
+    const windowsRoot = windowsVolumeRoot(args.volumeId);
+    if (windowsRoot && windowsCatalogRoot(args.mountPath) !== windowsRoot)
+      throw new ConvexError("Drive root identity does not match its mount path.");
     const selected = await ownedDrive(ctx, tenantId, machineId, args.volumeId, true);
     if (selected.canonicalConflict) throw new ConvexError("Drive catalog ownership conflict. Ask an administrator to review this drive.");
     const existing = selected.drive;
+    // Published agents ignore the returned mountPath. Reusing the ID for a
+    // differently spelled root would let them insert a second set of paths.
+    if (existing && windowsRoot && args.mountPath !== existing.mountPath && args.catalogRootProtocol !== 1)
+      throw new ConvexError("Update the DriveOS agent or use the drive's original root spelling before scanning this alias.");
 
     const timestamp = Date.now();
 
@@ -238,6 +275,7 @@ export const register = internalMutation({
     const resolvedLocation = args.location || machine.location;
 
     if (existing) {
+      const mountPath = windowsRoot ? existing.mountPath : args.mountPath;
       await ctx.db.patch(existing._id, {
         label: args.label,
         machineId,
@@ -247,7 +285,7 @@ export const register = internalMutation({
         freeBytes: args.freeBytes,
         usedBytes: args.usedBytes,
         filesystem: args.filesystem,
-        mountPath: args.mountPath,
+        mountPath,
         location: resolvedLocation || existing.location,
         tier: args.tier,
         status: "online",
@@ -267,7 +305,7 @@ export const register = internalMutation({
 
       // Preserve a clean legacy catalog's ID and hash-cache baseline. An empty
       // catalog needs replay even when a legacy drive row already existed.
-      return { driveId: existing._id, isNew: !selected.hasCatalog, hasCatalog: selected.hasCatalog };
+      return { driveId: existing._id, isNew: !selected.hasCatalog, hasCatalog: selected.hasCatalog, mountPath };
     } else {
       const driveId = await ctx.db.insert("drives", {
         tenantId,
@@ -300,7 +338,7 @@ export const register = internalMutation({
         createdAt: timestamp,
       });
 
-      return { driveId, isNew: true, hasCatalog: false };
+      return { driveId, isNew: true, hasCatalog: false, mountPath: args.mountPath };
     }
   },
 });

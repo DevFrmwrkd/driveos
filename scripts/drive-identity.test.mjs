@@ -31,6 +31,7 @@ function load(filename) {
 const drives = load(path.join(repository, "convex/drives.ts"));
 const files = load(path.join(repository, "convex/files.ts"));
 const http = load(path.join(repository, "convex/http.ts")).default;
+const { registeredCatalogRoot, windowsCatalogRoot } = load(path.join(repository, "packages/shared/src/index.ts"));
 
 function fixture() {
   let sequence = 0;
@@ -107,10 +108,10 @@ function fixture() {
     if (name === "files.uploadBatch") return files.uploadBatch.handler(ctx, args);
     throw new Error(`Unexpected test mutation ${name}`);
   };
-  const request = async (route, body, token = "A") => {
+  const request = async (route, body, token = "A", headers = {}) => {
     const target = http.routes.find(item => item.path === `/api/${route}`); assert.ok(target);
     return target.handler(ctx, new Request(`https://synthetic.invalid/api/${route}`, { method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify(body) }));
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, ...headers }, body: JSON.stringify(body) }));
   };
   return { ctx, db, tenantId, machineA, machineB, add, registration, legacy, catalog, register, upload, request, scheduled, reads,
     rows: table => tables.get(table) ?? [] };
@@ -134,7 +135,7 @@ test("clean legacy catalogs preserve IDs and cache baselines, including provably
     const f = fixture(), old = f.legacy({ machineId: machineId ? f.machineA : undefined });
     const file = f.catalog(old._id), before = structuredClone(file);
     const result = await f.register(f.machineA);
-    assert.deepEqual(result, { driveId: old._id, isNew: false, hasCatalog: true });
+    assert.deepEqual(result, { driveId: old._id, isNew: false, hasCatalog: true, mountPath: old.mountPath });
     assert.equal(old.identityVersion, 1); assert.equal(old.machineId, f.machineA);
     assert.deepEqual(f.rows("files")[0], before);
     assert.ok(f.reads.some(read => read.index === "by_drive_catalog_owner"));
@@ -144,7 +145,7 @@ test("clean legacy catalogs preserve IDs and cache baselines, including provably
 
 test("empty legacy catalog preserves its drive ID but requests replay instead of trusting stale cache", async () => {
   const f = fixture(), old = f.legacy();
-  assert.deepEqual(await f.register(f.machineA), { driveId: old._id, isNew: true, hasCatalog: false });
+  assert.deepEqual(await f.register(f.machineA), { driveId: old._id, isNew: true, hasCatalog: false, mountPath: old.mountPath });
   await f.upload(f.machineA, old._id);
   assert.equal((await f.register(f.machineA)).isNew, false);
 });
@@ -155,8 +156,8 @@ test("foreign and unassigned ownership beyond the first catalog row prevents leg
     for (let i = 0; i < 210; i++) f.catalog(old._id, { path: `C:\\Studio\\own-${i}.dat` });
     f.catalog(old._id, { ...ownership, path: "C:\\Studio\\last.dat" });
     const before = structuredClone(old), allFiles = structuredClone(f.rows("files"));
-    const result = await f.register(f.machineA);
-    assert.notEqual(result.driveId, old._id); assert.equal(result.isNew, true);
+    await assert.rejects(f.register(f.machineA), /Drive catalog ownership conflict/);
+    assert.equal(f.rows("drives").length, 1);
     assert.deepEqual(old, before); assert.deepEqual(f.rows("files"), allFiles);
   }
 });
@@ -240,4 +241,164 @@ test("new scoped purges reschedule with identical ownership and old scheduled pu
   assert.equal(f.rows("files")[0].machineId, f.machineB);
   await drives.purgeDriveFiles.handler(f.ctx, { driveId: old._id, deleted: 0 });
   assert.equal(f.rows("files").length, 0);
+});
+
+test("Windows root case and slash variants reuse the drive, catalog prefix and file receipt IDs on replay", async () => {
+  const f = fixture(), originalRoot = "D:\\StuDio\\Project";
+  const scan = async root => {
+    const response = await f.request("registerDrive", f.registration(f.machineA, { volumeId: `win32:${root}`, mountPath: root }), "A",
+      { "X-DriveOS-Catalog-Root-Protocol": "1" });
+    assert.equal(response.status, 200);
+    const registration = await response.json();
+    const catalogRoot = registeredCatalogRoot(root, registration.mountPath, "win32");
+    const filePath = path.win32.join(catalogRoot, "Preview.dat");
+    const session = f.add("scanSessions", { tenantId: f.tenantId, machineId: f.machineA, driveId: registration.driveId, rootPath: catalogRoot, status: "running" });
+    const result = await files.uploadBatch.handler(f.ctx, { tenantId: f.tenantId, machineId: f.machineA, driveId: registration.driveId,
+      scanSessionId: session._id, catalogReceiptProtocol: 1, files: [{ path: filePath, name: "Preview.dat", extension: "dat", sizeBytes: 2 * 1024 * 1024,
+        createdAtFile: 1, modifiedAtFile: 20, quickHash: "quick", fullHash: "a".repeat(64), classification: "CACHE", riskLevel: "green",
+        isGenerated: true, isRaw: false, isFinal: false, isProjectFile: false }] });
+    return { registration, receipt: result.receipts[0], result };
+  };
+  const initial = await scan(originalRoot), before = structuredClone(f.rows("files"));
+  for (const root of ["d:/studio/project", "D:/STUDIO/PROJECT/", "d:\\studio\\.\\project", "D:\\STUDIO\\Unused\\..\\PROJECT"]) {
+    const replay = await scan(root);
+    assert.equal(replay.registration.driveId, initial.registration.driveId);
+    assert.equal(replay.registration.mountPath, originalRoot);
+    assert.equal(replay.registration.hasCatalog, true); assert.equal(replay.registration.isNew, false);
+    assert.equal(replay.receipt.fileId, initial.receipt.fileId);
+    assert.deepEqual(replay.receipt, initial.receipt);
+    assert.deepEqual(f.rows("files"), before);
+  }
+  assert.equal(f.rows("drives").length, 1);
+  assert.equal(f.rows("drives")[0].volumeId, `win32:${originalRoot}`);
+  assert.ok(!f.reads.some(read => read.table === "files" && !["by_drive_catalog_owner", "by_drive_path"].includes(read.index)));
+});
+
+test("Windows legacy root aliases adopt clean IDs without changing their original mount or volume spelling", async () => {
+  for (const assigned of [true, false]) {
+    const f = fixture(), old = f.legacy({ machineId: assigned ? f.machineA : undefined });
+    const file = f.catalog(old._id), before = structuredClone(file);
+    const result = await f.register(f.machineA, { volumeId: "win32:c:/STUDIO/", mountPath: "c:/STUDIO/", catalogRootProtocol: 1 });
+    assert.equal(result.driveId, old._id); assert.equal(result.mountPath, "C:\\Studio");
+    assert.equal(old.volumeId, "win32:C:\\Studio"); assert.equal(old.mountPath, "C:\\Studio");
+    assert.equal(result.isNew, false); assert.deepEqual(file, before);
+  }
+});
+
+test("UNC root aliases match within a machine while distinct Windows roots and POSIX casing remain distinct", async () => {
+  const f = fixture();
+  const a = await f.register(f.machineA, { volumeId: "win32:\\\\Server\\Share\\Studio", mountPath: "\\\\Server\\Share\\Studio" });
+  const alias = await f.register(f.machineA, { volumeId: "win32://server/share/STUDIO/", mountPath: "//server/share/STUDIO/", catalogRootProtocol: 1 });
+  assert.equal(alias.driveId, a.driveId); assert.equal(alias.mountPath, "\\\\Server\\Share\\Studio");
+  const otherShare = await f.register(f.machineA, { volumeId: "win32://server/Other/Studio", mountPath: "//server/Other/Studio" });
+  assert.notEqual(otherShare.driveId, a.driveId);
+  const upper = await f.register(f.machineA, { volumeId: "linux:/media/Studio", mountPath: "/media/Studio" });
+  const lower = await f.register(f.machineA, { volumeId: "linux:/media/studio", mountPath: "/media/studio" });
+  assert.notEqual(upper.driveId, lower.driveId);
+  assert.equal(registeredCatalogRoot("/media/Studio", upper.mountPath, "linux"), "/media/Studio");
+  assert.throws(() => registeredCatalogRoot("/media/studio", upper.mountPath, "linux"), /different catalog root/);
+});
+
+test("Windows root aliases retain token machine and tenant isolation", async () => {
+  const f = fixture(), original = await f.register(f.machineA);
+  const alias = { volumeId: "win32:c:/STUDIO", mountPath: "c:/STUDIO", catalogRootProtocol: 1 };
+  const otherMachine = await f.register(f.machineB, alias);
+  const foreignTenant = "tenants:other", foreignMachine = f.add("machines", { tenantId: foreignTenant });
+  const otherTenant = await drives.register.handler(f.ctx, f.registration(foreignMachine._id, { ...alias, tenantId: foreignTenant }));
+  assert.equal(new Set([original.driveId, otherMachine.driveId, otherTenant.driveId]).size, 3);
+  assert.equal((await f.register(f.machineA, alias)).driveId, original.driveId);
+});
+
+test("ambiguous Windows aliases and candidate overflow fail before creating or updating identities", async () => {
+  const f = fixture(), first = f.legacy(), second = f.legacy({ volumeId: "win32:c:/studio", mountPath: "c:/studio" });
+  f.catalog(first._id); f.catalog(second._id);
+  const before = structuredClone(f.rows("drives"));
+  await assert.rejects(f.register(f.machineA), /Drive catalog ownership conflict/);
+  assert.deepEqual(f.rows("drives"), before); assert.equal(f.rows("auditLogs").length, 0);
+  const capped = fixture();
+  for (let i = 0; i < 201; i++) capped.legacy({ volumeId: `win32:D:\\Other-${i}`, mountPath: `D:\\Other-${i}` });
+  await assert.rejects(capped.register(capped.machineA), /Drive catalog ownership conflict/);
+  assert.equal(capped.rows("drives").length, 201); assert.equal(capped.rows("auditLogs").length, 0);
+  assert.ok(!capped.reads.some(read => read.table === "files"));
+});
+
+test("root matching cannot redirect a scan and refuses malformed Windows roots", async () => {
+  const f = fixture();
+  await assert.rejects(f.register(f.machineA, { mountPath: "C:\\Other" }), /Drive root identity does not match/);
+  assert.throws(() => registeredCatalogRoot("C:\\Studio", "C:\\Other", "win32"), /different catalog root/);
+  assert.throws(() => registeredCatalogRoot("C:\\Studio", null, "win32"), /invalid catalog root/);
+  assert.equal(registeredCatalogRoot("C:\\Studio", undefined, "win32"), "C:\\Studio");
+  assert.equal(windowsCatalogRoot("C:\\..\\Studio"), null);
+  assert.equal(windowsCatalogRoot("C:Studio"), null);
+  assert.equal(windowsCatalogRoot("\\\\?\\C:\\Studio"), null);
+  assert.equal(f.rows("drives").length, 0);
+});
+
+test("agent drive removal resolves equivalent Windows roots without affecting another machine", async () => {
+  const f = fixture(), a = await f.register(f.machineA), b = await f.register(f.machineB);
+  await f.upload(f.machineA, a.driveId); await f.upload(f.machineB, b.driveId, true);
+  const result = await drives.removeByVolumeId.handler(f.ctx, f.registration(f.machineA, { volumeId: "win32:c:/STUDIO/" }));
+  assert.deepEqual(result, { removed: true });
+  assert.deepEqual(f.rows("drives").map(row => row._id), [b.driveId]);
+  assert.equal(f.scheduled[0].args.driveId, a.driveId); assert.equal(f.scheduled[0].args.machineId, f.machineA);
+});
+
+test("published agents retain exact-root compatibility but cannot reuse a differently spelled catalog prefix", async () => {
+  const f = fixture(), original = await f.register(f.machineA);
+  await f.upload(f.machineA, original.driveId);
+  assert.equal((await f.register(f.machineA)).driveId, original.driveId);
+  const aliases = [
+    { volumeId: "win32:c:/STUDIO/", mountPath: "c:/STUDIO/" },
+    { volumeId: "win32:C:\\Studio", mountPath: "c:\\studio" },
+  ];
+  for (const alias of aliases) {
+    const beforeDrives = structuredClone(f.rows("drives")), beforeFiles = structuredClone(f.rows("files"));
+    const beforeAudit = structuredClone(f.rows("auditLogs"));
+    const response = await f.request("registerDrive", f.registration(f.machineA, alias));
+    assert.equal(response.status, 500); assert.match((await response.json()).error, /Update the DriveOS agent or use the drive's original root spelling/);
+    assert.deepEqual(f.rows("drives"), beforeDrives);
+    assert.deepEqual(f.rows("files"), beforeFiles); assert.deepEqual(f.rows("auditLogs"), beforeAudit);
+    const updated = await f.request("registerDrive", f.registration(f.machineA, { ...alias, catalogRootProtocol: 1 }));
+    assert.equal(updated.status, 200);
+    const accepted = await updated.json();
+    assert.equal(accepted.driveId, original.driveId); assert.equal(accepted.mountPath, original.mountPath);
+  }
+});
+
+test("unsupported catalog root protocols are rejected without registration writes", async () => {
+  const f = fixture();
+  for (const catalogRootProtocol of [0, 2, -1, "1"]) {
+    await assert.rejects(f.register(f.machineA, { catalogRootProtocol }), /Unsupported catalog root protocol/);
+    assert.equal(f.rows("drives").length, 0); assert.equal(f.rows("auditLogs").length, 0);
+  }
+  assert.equal(drives.register.args.catalogRootProtocol.kind, "literal");
+  assert.equal(drives.register.args.catalogRootProtocol.value, 1);
+});
+
+test("HTTP root capabilities accept header-only and compatible body flags and reject unsupported or conflicting declarations", async () => {
+  const f = fixture(), original = await f.register(f.machineA);
+  await f.upload(f.machineA, original.driveId);
+  const alias = { volumeId: "win32:c:/STUDIO/", mountPath: "c:/STUDIO/" };
+  for (const [headers, bodyFlag] of [
+    [{ "X-DriveOS-Catalog-Root-Protocol": "1" }, undefined],
+    [{}, 1],
+    [{ "X-DriveOS-Catalog-Root-Protocol": "1" }, 1],
+  ]) {
+    const response = await f.request("registerDrive", f.registration(f.machineA, { ...alias, ...(bodyFlag === undefined ? {} : { catalogRootProtocol: bodyFlag }) }), "A", headers);
+    assert.equal(response.status, 200);
+    const accepted = await response.json();
+    assert.equal(accepted.driveId, original.driveId); assert.equal(accepted.mountPath, original.mountPath);
+  }
+  for (const [headers, bodyFlag] of [
+    [{ "X-DriveOS-Catalog-Root-Protocol": "2" }, undefined],
+    [{ "X-DriveOS-Catalog-Root-Protocol": "1, 1" }, undefined],
+    [{ "X-DriveOS-Catalog-Root-Protocol": "1" }, 2],
+    [{ "X-DriveOS-Catalog-Root-Protocol": "2" }, 1],
+    [{}, "1"],
+  ]) {
+    const beforeDrives = structuredClone(f.rows("drives")), beforeAudit = structuredClone(f.rows("auditLogs"));
+    const response = await f.request("registerDrive", f.registration(f.machineA, { ...alias, ...(bodyFlag === undefined ? {} : { catalogRootProtocol: bodyFlag }) }), "A", headers);
+    assert.equal(response.status, 400); assert.match((await response.json()).error, /Unsupported or conflicting catalog root protocol/);
+    assert.deepEqual(f.rows("drives"), beforeDrives); assert.deepEqual(f.rows("auditLogs"), beforeAudit);
+  }
 });
