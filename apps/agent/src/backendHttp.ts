@@ -27,7 +27,7 @@ export async function postBackendJson(
   url: string,
   payload: unknown,
   authToken?: string,
-  options: { timeoutMs?: number; discardBody?: boolean } = {},
+  options: { timeoutMs?: number; discardBody?: boolean; catalogRootProtocol?: 1 } = {},
 ): Promise<{ response: Response; text: string }> {
   const timeoutMs = options.timeoutMs ?? 60_000;
   const controller = new AbortController();
@@ -39,6 +39,7 @@ export async function postBackendJson(
   try {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (authToken) headers.Authorization = `Bearer ${authToken}`;
+    if (options.catalogRootProtocol === 1) headers["X-DriveOS-Catalog-Root-Protocol"] = "1";
     const response = await fetch(url, {
       method: "POST", headers, body: JSON.stringify(payload),
       signal: controller.signal, redirect: "manual",

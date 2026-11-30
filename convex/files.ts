@@ -1,9 +1,12 @@
 import { ConvexError, v } from "convex/values";
 import { internalMutation, internalQuery, query } from "./_generated/server";
+import type { Id } from "./_generated/dataModel";
 import { requireMember, inTenant } from "./access";
 import { catalogFingerprintMatches, catalogKnownFingerprintMatches, catalogPathWithin, catalogReceipt, MAX_CATALOG_RECEIPTS } from "./catalogObservations";
 
 const MIN_GENERIC_CATALOG_FILE_SIZE_BYTES = 1024 * 1024;
+const MAX_LEGACY_PATH_CANDIDATES = 100;
+const MAX_LEGACY_BATCH_LOOKUP_ROWS = 1000;
 
 async function catalogScope(ctx: any, args: any, requireSession = true) {
   const tenantId = args.tenantId || "";
@@ -12,7 +15,7 @@ async function catalogScope(ctx: any, args: any, requireSession = true) {
   if (!machine || !tenantId || machine.tenantId !== tenantId) throw new ConvexError("Unknown catalog machine.");
   const driveId = args.driveId ? ctx.db.normalizeId("drives", args.driveId) : null;
   const drive = driveId ? await ctx.db.get(driveId) : null;
-  if ((requireSession || args.driveId) && (!drive || drive.tenantId !== tenantId || drive.machineId !== args.machineId))
+  if ((requireSession || args.driveId !== undefined) && (!drive || drive.tenantId !== tenantId || drive.machineId !== args.machineId))
     throw new ConvexError("Unknown machine drive.");
   if (!requireSession) return { tenantId, drive, session: null };
   const sessionId = ctx.db.normalizeId("scanSessions", args.scanSessionId);
@@ -150,6 +153,44 @@ export const uploadBatch = internalMutation({
     const scope = await catalogScope(ctx, args, receiptProtocol);
     const receipts = [];
 
+    // A caller-supplied project is an ownership key, not a path guess. Reject
+    // foreign or malformed IDs before this batch can attach files to them.
+    for (const projectId of new Set(args.files.flatMap(f => f.projectId === undefined ? [] : [f.projectId]))) {
+      const id = ctx.db.normalizeId("projects", projectId);
+      const project = id ? await ctx.db.get(id) : null;
+      if (!project || project.tenantId !== tenantId) throw new ConvexError("Unknown catalog project.");
+    }
+
+    // No-drive paths share an index key across tenants and machines. Inspect
+    // bounded raw buckets before any file writes; filtering before take/first
+    // would let foreign collisions consume an unbounded number of reads.
+    // Reserve one point read per input so repeated paths can refresh staged
+    // writes by ID below, without retaining stale document snapshots.
+    // Oversized legacy documents can still hit Convex's transaction byte
+    // limit, which aborts atomically and requires operator review as well.
+    const legacyFileIds = new Map<string, Id<"files"> | null>();
+    if (!args.driveId) {
+      let remainingRows = MAX_LEGACY_BATCH_LOOKUP_ROWS - args.files.length;
+      const paths = new Set(args.files
+        .filter(f => f.sizeBytes >= MIN_GENERIC_CATALOG_FILE_SIZE_BYTES || f.isProjectFile)
+        .map(f => f.path));
+      for (const path of paths) {
+        const limit = Math.min(MAX_LEGACY_PATH_CANDIDATES, remainingRows);
+        const candidates = await ctx.db.query("files")
+          .withIndex("by_drive_path", q => q.eq("driveId", driveIdObj ?? args.driveId).eq("path", path))
+          .take(limit + 1);
+        if (candidates.length > limit) throw new ConvexError(
+          "Legacy catalog lookup exceeds its bounded read limit. Update the DriveOS agent or ask an administrator to review this catalog.");
+        remainingRows -= candidates.length;
+        if (candidates.some(row => row.tenantId === tenantId && row.source === "local" && !row.machineId))
+          throw new ConvexError("Unassigned legacy catalog records exist for this path. Ask an administrator to review this catalog.");
+        const own = candidates.filter(row => row.tenantId === tenantId && row.machineId === args.machineId && row.source === "local");
+        if (own.length > 1) throw new ConvexError(
+          "Multiple legacy catalog records belong to this machine path. Ask an administrator to review this catalog.");
+        legacyFileIds.set(path, own[0]?._id ?? null);
+      }
+    }
+
     let newFilesCount = 0;
     let changedFilesCount = 0;
     let ignoredSmallFilesCount = 0;
@@ -196,15 +237,13 @@ export const uploadBatch = internalMutation({
         }
       }
 
-      // Existing-file lookup via the (driveId, path) index — a point lookup
-      // regardless of catalog size. For machine-only files (no driveId) the path
-      // could collide across tenants, so reject a match from another tenant.
-      const existingRaw = await ctx.db
-        .query("files")
-        .withIndex("by_drive_path", (q) => q.eq("driveId", driveIdObj ?? args.driveId).eq("path", f.path))
-        .first();
-      const existing = existingRaw && existingRaw.tenantId === tenantId ? existingRaw : null;
-      if (existing && (existing.source !== "local" || (existing.machineId && existing.machineId !== args.machineId)))
+      // Drive IDs are already owned by the token machine; conflicting rows
+      // under that ID fail closed. Legacy paths were fully checked above.
+      const legacyId = legacyFileIds.get(f.path);
+      const existing = args.driveId
+        ? await ctx.db.query("files").withIndex("by_drive_path", q => q.eq("driveId", driveIdObj ?? args.driveId).eq("path", f.path)).first()
+        : legacyId ? await ctx.db.get(legacyId) : null;
+      if (existing && (existing.tenantId !== tenantId || existing.source !== "local" || (existing.machineId && existing.machineId !== args.machineId)))
         throw new ConvexError("File does not belong to this catalog machine.");
 
       if (existing) {
@@ -300,6 +339,7 @@ export const uploadBatch = internalMutation({
           observationRevision: 1,
         };
         const fileId = await ctx.db.insert("files", inserted);
+        if (!args.driveId) legacyFileIds.set(f.path, fileId);
         if (receiptProtocol) receipts.push(catalogReceipt({ ...inserted, _id: fileId }));
       }
     }

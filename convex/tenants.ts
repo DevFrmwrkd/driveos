@@ -84,9 +84,11 @@ export const ensureDefaultTenant = internalMutation({
 export const backfillTablePage = internalMutation({
   args: { table: v.string(), tenantId: v.string(), batch: v.number() },
   handler: async (ctx, args) => {
+    // The files index's tenant prefix includes active and soft-deleted rows.
+    const tenantIndex = args.table === "files" ? "by_tenant_active" : "by_tenant";
     const rows = await ctx.db
       .query(args.table as any)
-      .withIndex("by_tenant", (q: any) => q.eq("tenantId", undefined))
+      .withIndex(tenantIndex, (q: any) => q.eq("tenantId", undefined))
       .take(args.batch);
     for (const row of rows) {
       await ctx.db.patch(row._id, { tenantId: args.tenantId } as any);

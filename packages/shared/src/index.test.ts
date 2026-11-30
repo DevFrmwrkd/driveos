@@ -1,4 +1,45 @@
-import { classifyFile, calculateFileRisk, calculateProjectHealth } from "./index";
+import { classifyFile, calculateFileRisk, calculateProjectHealth, registeredCatalogRoot, windowsCatalogRoot } from "./index";
+
+describe("Catalog root registration", () => {
+  test("unchanged Windows namespace roots preserve the exact catalog prefix", () => {
+    for (const root of [
+      String.raw`\\?\D:\Media`,
+      String.raw`\\?\UNC\studio\media\Show`,
+      String.raw`\\?\Volume{2c7d35be-c5bb-4bf0-a3fa-21aa17a5f741}\Media`,
+    ]) {
+      // These valid namespace forms intentionally stay outside alias folding.
+      expect(windowsCatalogRoot(root)).toBeNull();
+      expect(registeredCatalogRoot(root, root, "win32")).toBe(root);
+    }
+  });
+
+  test("namespace spelling changes cannot silently select a different prefix", () => {
+    const root = String.raw`\\?\D:\Media`;
+    for (const returned of [String.raw`\\?\D:\Other`, String.raw`\\?\d:\media`, String.raw`D:\Media`]) {
+      expect(() => registeredCatalogRoot(root, returned, "win32")).toThrow("different catalog root");
+    }
+  });
+
+  test("invalid returned roots are rejected before exact-prefix adoption", () => {
+    for (const returned of [null, 7, {}, "", "D:\\Media\0invalid"]) {
+      expect(() => registeredCatalogRoot(String.raw`\\?\D:\Media`, returned, "win32")).toThrow("invalid catalog root");
+    }
+  });
+
+  test("empty and NUL-containing exact roots cannot bypass registration validation", () => {
+    for (const platform of ["win32", "linux"]) for (const root of ["", "D:\\Media\0invalid"]) {
+      expect(() => registeredCatalogRoot(root, root, platform)).toThrow("invalid catalog root");
+    }
+  });
+
+  test("ordinary Windows aliases, POSIX roots and old backends keep their behavior", () => {
+    expect(registeredCatalogRoot("d:/studio/", String.raw`D:\Studio`, "win32")).toBe(String.raw`D:\Studio`);
+    expect(registeredCatalogRoot("/Studio", "/Studio", "linux")).toBe("/Studio");
+    expect(() => registeredCatalogRoot("/Studio", "/studio", "linux")).toThrow("different catalog root");
+    const namespaceRoot = String.raw`\\?\D:\Media`;
+    expect(registeredCatalogRoot(namespaceRoot, undefined, "win32")).toBe(namespaceRoot);
+  });
+});
 
 describe("DriveOS shared library classification rules", () => {
   test("Classify raw camera footage files", () => {

@@ -78,6 +78,32 @@ test("JSON requests retain authentication, consume error bodies, and reuse ordin
   assert.ok(new Set(received.map(item => item.socket)).size < received.length, "Normal calls retain connection pooling");
 });
 
+test("catalog root capability stays in a header so older strict registration bodies remain compatible", async t => {
+  const received: { route?: string; protocol?: string | string[]; payload: unknown }[] = [];
+  const registration = { volumeId: "win32:D:\\Studio", mountPath: "D:\\Studio", label: "Studio", machineId: "synthetic-machine" };
+  const baselineFields = new Set(Object.keys(registration));
+  const service = await backend(t, (request, response) => {
+    let body = "";
+    request.on("data", data => { body += data; });
+    request.on("end", () => {
+      const payload = JSON.parse(body);
+      received.push({ route: request.url, protocol: request.headers["x-driveos-catalog-root-protocol"], payload });
+      // Model the old backend's strict body contract: extra arguments fail.
+      const accepted = Object.keys(payload).every(field => baselineFields.has(field));
+      response.writeHead(accepted ? 200 : 400, { "Content-Type": "application/json" });
+      response.end(JSON.stringify(accepted ? { driveId: "synthetic-drive", isNew: false, hasCatalog: true } : { error: "Unknown body argument" }));
+    });
+  });
+  const registered = await postBackendJson(`${service.url}/api/registerDrive`, registration, "synthetic-test-token", { catalogRootProtocol: 1 });
+  assert.equal(registered.response.status, 200);
+  assert.equal(JSON.parse(registered.text).mountPath, undefined);
+  await postBackendJson(`${service.url}/api/registerMachine`, {}, "synthetic-test-token");
+  assert.deepEqual(received, [
+    { route: "/api/registerDrive", protocol: "1", payload: registration },
+    { route: "/api/registerMachine", protocol: undefined, payload: {} },
+  ]);
+});
+
 for (const status of [200, 401, 503]) {
   test(`status-only connection checks cancel an unfinished HTTP ${status} body`, async t => {
     const service = await backend(t, (request, response) => {

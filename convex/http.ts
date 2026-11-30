@@ -33,7 +33,7 @@ function clientIp(request: Request) {
   return request.headers.get("cf-connecting-ip") || "unknown";
 }
 
-function post(path: string, handler: (ctx: any, body: any, machine?: any) => Promise<unknown | Response>) {
+function post(path: string, handler: (ctx: any, body: any, machine: any, request: Request) => Promise<unknown | Response>) {
   http.route({
     path: `/api/${path}`,
     method: "POST",
@@ -67,7 +67,7 @@ function post(path: string, handler: (ctx: any, body: any, machine?: any) => Pro
       }
       try {
         const body = await request.json();
-        const result = await handler(ctx, body, machine);
+        const result = await handler(ctx, body, machine, request);
         // Route handlers use Response for non-200 outcomes such as the upload
         // circuit breaker. Wrapping a Response in json() turns it into "{}"
         // with status 200 and silently defeats the safety limit.
@@ -88,14 +88,29 @@ post("registerMachine", async (ctx, body, machine) => {
   return { success: true, machineId };
 });
 
-post("registerDrive", async (ctx, body, machine) => {
-  const result = await ctx.runMutation(internal.drives.register, { ...scoped(body, machine), machineId: machine.machineId });
+post("registerDrive", async (ctx, body, machine, request) => {
+  // A capability header keeps new agents compatible with older backends whose
+  // strict mutation validators reject unknown body arguments. Accept the body
+  // flag as well for explicit clients already using this protocol.
+  const headerProtocol = request.headers.get("X-DriveOS-Catalog-Root-Protocol");
+  const bodyProtocol = body.catalogRootProtocol;
+  if ((headerProtocol !== null && headerProtocol !== "1") || (bodyProtocol !== undefined && bodyProtocol !== 1))
+    return json({ error: "Unsupported or conflicting catalog root protocol. Update the DriveOS agent." }, 400);
+  const catalogRootProtocol = headerProtocol === "1" || bodyProtocol === 1 ? 1 : undefined;
+  const result = await ctx.runMutation(internal.drives.register, { ...scoped(body, machine), machineId: machine.machineId,
+    ...(catalogRootProtocol === 1 ? { catalogRootProtocol } : {}) });
   return {
     success: true,
     driveId: result.driveId,
     isNew: result.isNew,
     hasCatalog: result.hasCatalog,
+    mountPath: result.mountPath,
   };
+});
+
+post("resolveDrive", async (ctx, body, machine) => {
+  const result = await ctx.runQuery(internal.drives.resolveDrive, { ...scoped(body, machine), machineId: machine.machineId });
+  return { success: true, ...result };
 });
 
 post("removeDrive", async (ctx, body, machine) => {

@@ -186,6 +186,193 @@ test("normal unchanged uploads write nothing, while identical recreation fences 
   assert.ok(readded.catalogVersion > next.catalogVersion);
 });
 
+test("machine-only replays isolate tenant, machine and source before selecting a path", async () => {
+  const f = fixture();
+  const foreignMachine = f.add("machines", { tenantId: "tenants:foreign" });
+  const siblingMachine = f.add("machines", { tenantId: f.scope.tenantId });
+  const upload = (machineId, tenantId, metadata = [f.meta()]) => f.upload(metadata,
+    { driveId: undefined, catalogReceiptProtocol: undefined, machineId, tenantId });
+  // These rows precede our local row at exactly the same no-drive path.
+  await upload(foreignMachine._id, foreignMachine.tenantId);
+  await upload(siblingMachine._id, f.scope.tenantId);
+  const cloud = f.add("files", { ...f.meta(), tenantId: f.scope.tenantId, machineId: f.scope.machineId, source: "cloud" });
+  const unassigned = f.add("files", { ...f.meta(), tenantId: "tenants:unrelated", source: "local" });
+  assert.equal((await upload(f.scope.machineId, f.scope.tenantId)).newFiles, 1);
+  const own = f.rows("files").find(row => row.machineId === f.scope.machineId && row.source === "local");
+  const before = structuredClone(f.rows("files")), writes = f.writes.length;
+  for (let replay = 0; replay < 3; replay++) {
+    for (const [machineId, tenantId] of [[f.scope.machineId, f.scope.tenantId], [foreignMachine._id, foreignMachine.tenantId], [siblingMachine._id, f.scope.tenantId]]) {
+      const result = await upload(machineId, tenantId);
+      assert.equal(result.newFiles, 0); assert.equal(result.changedFiles, 0);
+    }
+  }
+  assert.deepEqual(f.rows("files"), before);
+  assert.equal(f.writes.length, writes);
+  const changed = f.meta({ modifiedAtFile: 21, quickHash: "changed", fullHash: undefined });
+  assert.equal((await upload(f.scope.machineId, f.scope.tenantId, [changed])).changedFiles, 1);
+  assert.equal(own._id, before.find(row => row.machineId === f.scope.machineId && row.source === "local")._id);
+  assert.equal(own.observationRevision, 2);
+  assert.equal(own.fullHash, undefined);
+  assert.deepEqual(cloud, before.find(row => row._id === cloud._id));
+  assert.deepEqual(unassigned, before.find(row => row._id === unassigned._id));
+  assert.equal(f.rows("files").length, before.length);
+});
+
+test("oversized legacy path collisions fail before inserting or changing any file", async () => {
+  for (const ownFirst of [false, true]) {
+    const f = fixture();
+    const own = () => f.add("files", { ...f.meta(), tenantId: f.scope.tenantId, machineId: f.scope.machineId, source: "local" });
+    if (ownFirst) own();
+    for (let i = 0; i < 101; i++) f.add("files", {
+      ...f.meta(), tenantId: "tenants:foreign", machineId: "machines:foreign", source: "local",
+    });
+    if (!ownFirst) own(); // A match beyond the bound must never look absent.
+    const before = structuredClone(f.rows("files"));
+    await assert.rejects(f.upload([f.meta({ path: "/new-before-collision.dat" }), f.meta({ modifiedAtFile: 21 })],
+      { driveId: undefined, catalogReceiptProtocol: undefined }), /Legacy catalog lookup exceeds its bounded read limit/);
+    assert.deepEqual(f.rows("files"), before);
+    assert.equal(f.writes.length, 0); assert.equal(f.rows("analysisState").length, 0);
+  }
+});
+
+test("an empty drive ID cannot split the omitted-drive identity during legacy replays", async () => {
+  const f = fixture();
+  const upload = driveId => f.upload([f.meta()], { driveId, catalogReceiptProtocol: undefined });
+  await assert.rejects(upload(""), /Unknown machine drive/);
+  assert.equal(f.rows("files").length, 0); assert.equal(f.writes.length, 0);
+  assert.equal((await upload(undefined)).newFiles, 1);
+  const before = structuredClone(f.rows("files")), writes = f.writes.length;
+  for (let replay = 0; replay < 3; replay++) {
+    await assert.rejects(upload(""), /Unknown machine drive/);
+    const unchanged = await upload(undefined);
+    assert.equal(unchanged.newFiles, 0); assert.equal(unchanged.changedFiles, 0);
+  }
+  assert.deepEqual(f.rows("files"), before); assert.equal(f.writes.length, writes);
+});
+
+test("an empty drive ID cannot bypass an oversized omitted-drive collision bucket", async () => {
+  const f = fixture();
+  for (let i = 0; i < 101; i++) f.add("files", { ...f.meta(), tenantId: "tenants:foreign", machineId: "machines:foreign", source: "local" });
+  const before = structuredClone(f.rows("files"));
+  await assert.rejects(f.upload([f.meta()], { driveId: "", catalogReceiptProtocol: undefined }), /Unknown machine drive/);
+  await assert.rejects(f.upload([f.meta()], { driveId: undefined, catalogReceiptProtocol: undefined }), /Legacy catalog lookup exceeds its bounded read limit/);
+  assert.deepEqual(f.rows("files"), before); assert.equal(f.writes.length, 0);
+});
+
+test("ambiguous legacy machine records are preserved for review without partial batch writes", async () => {
+  const f = fixture();
+  for (const deletedAt of [undefined, 123]) f.add("files", {
+    ...f.meta(), tenantId: f.scope.tenantId, machineId: f.scope.machineId, source: "local", deletedAt,
+  });
+  const before = structuredClone(f.rows("files"));
+  await assert.rejects(f.upload([f.meta({ path: "/new-before-ambiguity.dat" }), f.meta({ modifiedAtFile: 21 })],
+    { driveId: undefined, catalogReceiptProtocol: undefined }), /Multiple legacy catalog records/);
+  assert.deepEqual(f.rows("files"), before);
+  assert.equal(f.writes.length, 0); assert.equal(f.rows("analysisState").length, 0);
+});
+
+test("unassigned legacy local paths fail before writes even alongside an assigned or deleted record", async () => {
+  for (const machineId of [undefined, ""]) for (const deletedAt of [undefined, 123]) for (const assigned of [false, true]) {
+    const f = fixture();
+    f.add("files", { ...f.meta(), tenantId: f.scope.tenantId, source: "local", machineId, deletedAt });
+    if (assigned) f.add("files", { ...f.meta(), tenantId: f.scope.tenantId, source: "local", machineId: f.scope.machineId });
+    const before = structuredClone(f.rows("files"));
+    await assert.rejects(f.upload([f.meta({ path: "/new-before-unassigned.dat" }), f.meta({ modifiedAtFile: 21 })],
+      { driveId: undefined, catalogReceiptProtocol: undefined }), /Unassigned legacy catalog records/);
+    assert.deepEqual(f.rows("files"), before);
+    assert.equal(f.writes.length, 0); assert.equal(f.rows("analysisState").length, 0);
+  }
+});
+
+test("legacy lookup budget applies across otherwise individually acceptable paths before writes", async () => {
+  const f = fixture(), metadata = [];
+  for (let pathIndex = 0; pathIndex < 10; pathIndex++) {
+    const meta = f.meta({ path: `/dense-${pathIndex}.dat` });
+    f.add("files", { ...meta, tenantId: f.scope.tenantId, machineId: f.scope.machineId, source: "local" });
+    for (let i = 0; i < 99; i++) f.add("files", { ...meta, tenantId: "tenants:foreign", machineId: "machines:foreign", source: "local" });
+    metadata.push({ ...meta, modifiedAtFile: 21 });
+  }
+  const before = structuredClone(f.rows("files"));
+  await assert.rejects(f.upload([f.meta({ path: "/new-before-batch-limit.dat" }), ...metadata],
+    { driveId: undefined, catalogReceiptProtocol: undefined }), /Legacy catalog lookup exceeds its bounded read limit/);
+  assert.deepEqual(f.rows("files"), before);
+  assert.equal(f.writes.length, 0); assert.equal(f.rows("analysisState").length, 0);
+});
+
+test("legacy replay remains unchanged at the combined bucket and refresh read budget", async () => {
+  const f = fixture(), metadata = [];
+  for (let pathIndex = 0; pathIndex < 10; pathIndex++) {
+    const meta = f.meta({ path: `/bounded-${pathIndex}.dat` });
+    for (let i = 0; i < 98; i++) f.add("files", { ...meta, tenantId: "tenants:foreign", machineId: "machines:foreign", source: "local" });
+    f.add("files", { ...meta, tenantId: f.scope.tenantId, machineId: f.scope.machineId, source: "local", observationRevision: 1 });
+    metadata.push(meta);
+  }
+  const before = structuredClone(f.rows("files"));
+  const result = await f.upload(metadata, { driveId: undefined, catalogReceiptProtocol: undefined });
+  assert.equal(result.newFiles, 0); assert.equal(result.changedFiles, 0);
+  assert.deepEqual(f.rows("files"), before); assert.equal(f.writes.length, 0);
+});
+
+test("repeated legacy paths observe this batch's inserted and updated record", async () => {
+  const f = fixture();
+  const upload = metadata => f.upload(metadata, { driveId: undefined, catalogReceiptProtocol: undefined });
+  const first = await upload([f.meta(), f.meta(), f.meta()]);
+  assert.equal(first.newFiles, 1); assert.equal(first.changedFiles, 0);
+  const file = f.rows("files")[0], fileId = file._id, writes = f.writes.length;
+  assert.equal((await upload([f.meta(), f.meta()])).changedFiles, 0);
+  assert.equal(f.writes.length, writes);
+  const changed = f.meta({ modifiedAtFile: 21, quickHash: "changed", fullHash: undefined });
+  const update = await upload([f.meta(), changed, changed]);
+  assert.equal(update.newFiles, 0); assert.equal(update.changedFiles, 1);
+  assert.equal(f.rows("files").length, 1); assert.equal(file._id, fileId);
+  assert.equal(file.modifiedAtFile, 21); assert.equal(file.fullHash, undefined); assert.equal(file.observationRevision, 2);
+  assert.equal((await upload([changed, f.meta(), f.meta()])).changedFiles, 1);
+  assert.equal(file.modifiedAtFile, 20); assert.equal(file.observationRevision, 3);
+});
+
+test("duplicate paths within one upload reuse their ID and retain observation CAS", async () => {
+  const f = fixture(), initial = await f.upload([f.meta(), f.meta(), f.meta()]);
+  assert.equal(initial.newFiles, 1); assert.equal(initial.changedFiles, 0);
+  assert.equal(f.rows("files").length, 1);
+  assert.deepEqual(initial.receipts, Array(3).fill(initial.receipts[0]));
+  const before = f.writes.length;
+  await f.upload([f.meta(), f.meta()]);
+  assert.equal(f.writes.length, before);
+  const changed = f.meta({ modifiedAtFile: 21, quickHash: "changed", fullHash: undefined });
+  const next = await f.upload([f.meta(), changed, changed]);
+  assert.equal(next.newFiles, 0); assert.equal(next.changedFiles, 1);
+  assert.ok(next.receipts.every(receipt => receipt.fileId === initial.receipts[0].fileId));
+  assert.deepEqual(next.receipts.map(receipt => receipt.catalogVersion), [1, 2, 2]);
+  assert.equal((await f.remove([initial.receipts[0]])).receipts[0].status, "conflict");
+  assert.equal((await f.remove([next.receipts[2]])).receipts[0].status, "deleted");
+  assert.equal(f.rows("files").length, 1);
+});
+
+test("drive-bound uploads reject conflicting ownership instead of inserting a fallback row", async () => {
+  for (const conflict of [{ tenantId: "tenants:foreign" }, { tenantId: undefined }, { machineId: "machines:foreign" }, { source: "cloud" }]) {
+    const f = fixture();
+    f.add("files", { ...f.scope, ...f.meta(), source: "local", ...conflict });
+    const before = structuredClone(f.rows("files"));
+    await assert.rejects(f.upload(), /does not belong to this catalog machine/);
+    assert.deepEqual(f.rows("files"), before);
+    assert.equal(f.writes.length, 0);
+  }
+});
+
+test("explicit upload projects are verified in the token tenant before any file writes", async () => {
+  const f = fixture(), own = f.add("projects", { tenantId: f.scope.tenantId });
+  const foreign = f.add("projects", { tenantId: "tenants:foreign" });
+  for (const projectId of [foreign._id, "projects:missing", "invalid", ""]) {
+    await assert.rejects(f.upload([f.meta({ projectId: own._id }), f.meta({ projectId })]), /Unknown catalog project/);
+    assert.equal(f.writes.length, 0);
+  }
+  const receipt = (await f.upload([f.meta({ projectId: own._id })])).receipts[0];
+  const before = f.writes.length;
+  assert.equal((await f.upload([f.meta({ projectId: own._id })])).receipts[0].fileId, receipt.fileId);
+  assert.equal(f.writes.length, before);
+  assert.equal(f.rows("files")[0].projectId, own._id);
+});
+
 test("changed uploads and retained server full hashes are reflected in the acknowledgement", async () => {
   const f = fixture(), old = (await f.upload()).receipts[0];
   const quick = (await f.upload([f.meta({ fullHash: undefined })])).receipts[0];
