@@ -26,6 +26,7 @@ jobs:
         os:
           - ubuntu-latest
           - windows-latest
+          - macos-latest
 
     steps:
       - uses: actions/checkout@v4
@@ -51,15 +52,33 @@ jobs:
         run: npm run typecheck --workspace=apps/desktop
 
       # These builds require no backend process, deployment credentials, or
-      # external service calls. The shared/agent tests run on both platforms.
+      # external service calls. Run the same builds on every supported platform.
       - name: Build web dashboard
-        if: matrix.os == 'ubuntu-latest'
         run: npm run build:web
         env:
           NEXT_PUBLIC_CONVEX_URL: http://127.0.0.1:3210
           NEXT_PUBLIC_CONVEX_SITE_URL: http://127.0.0.1:3211
 
       - name: Build desktop bundle
-        if: matrix.os == 'ubuntu-latest'
         run: npm run build --workspace=apps/desktop
+
+      # The local developer PC cannot enable this NTFS flag. The hosted Windows
+      # runner must execute it natively, rather than treating denial as a skip.
+      # The fixture uses SystemDrive temp (NTFS), not the workspace (possibly ReFS).
+      - name: Native case-sensitive catalog end to end
+        if: matrix.os == 'windows-latest'
+        id: native_catalog
+        run: node scripts/run-native-catalog-case-sensitive.mjs
+
+      - name: Upload native case-sensitive results
+        if: always() && matrix.os == 'windows-latest' && steps.native_catalog.outputs.evidence != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-case-sensitive-results
+          # Never upload local admin keys, JWTs, login files, or agent configs.
+          path: |
+            ${{ steps.native_catalog.outputs.evidence }}/runner-summary.json
+            ${{ steps.native_catalog.outputs.evidence }}/catalog-case-sensitive-*/summary.json
+            ${{ steps.native_catalog.outputs.evidence }}/native-case-sensitive.log
+          if-no-files-found: error
 
