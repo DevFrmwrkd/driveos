@@ -2,7 +2,9 @@
 
 Verified on Windows on 30 November 2026 with Node 24.19.0, npm 11.17.0 and
 Convex 1.40.0. No hosted deployment or production document mutation/deletion was
-performed. No workflow, installer release, or agent rescan was dispatched.
+performed. No installer release or agent rescan was dispatched.
+These are the local Windows results; subsequent Linux/macOS run links and
+outcomes are recorded in PR 69's validation section.
 
 ## Results
 
@@ -19,11 +21,12 @@ performed. No workflow, installer release, or agent rescan was dispatched.
 | Production root backend baseline comparison | **53/53** paths, environments and source-plus-source-map hashes matched the 1.2.4 baseline. |
 | `git diff --check` | Passed. |
 
-Linux/macOS and Node 22 were not run for this draft. CI retains the existing
-three-platform Node 22 matrix and now checks out the historical Git objects
-needed by the offline preparer. The draft's head commit uses `[skip ci]` to avoid
-spending Actions minutes until further checks are requested. Required GitHub
-checks can remain pending until a later commit runs them.
+CI retains the existing three-platform Node 22 matrix and checks out the
+historical Git objects needed by the offline preparer. Manual dispatch runs only
+Linux/macOS, adding the real localhost seven-to-five-index transition and native
+SIGINT/SIGTERM interruption checks against the actual Convex harness. This manual
+workflow has no deployment or installer-publication step. Preparation commits
+use `[skip ci]`; explicitly requested platform checks are dispatched separately.
 
 ## What the local integration check proved
 
@@ -78,8 +81,9 @@ The actual Convex harness was also interrupted after its first successful
 token-authenticated upload, once for each signal handler. Both runs saved failed
 evidence, returned 130/143, stopped their owned backend tree and released ports
 3230/3231. Raw local credentials were absent from stdout, stderr and saved
-diagnostics. These Windows tests inject catchable signal events; native Unix
-signal delivery remains part of the deferred Linux/macOS validation.
+diagnostics. These Windows tests inject catchable signal events. The manual
+Linux/macOS job instead sends real OS signals to the actual harness process and
+checks the same outcomes, plus survival of a separate unrelated listener.
 
 ## Scope and baseline verification
 

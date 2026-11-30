@@ -61,6 +61,8 @@ node --test scripts/index-only-rollout.test.mjs
 node --test scripts/index-only-lifecycle.test.mjs
 npm test
 node scripts/test-local-index-only.mjs
+# Linux/macOS: real SIGINT and SIGTERM after a token-authenticated upload.
+node scripts/test-native-index-only-interruptions.mjs
 ```
 
 The CLI supports invoking the checkout through a Windows junction or Unix
@@ -73,6 +75,9 @@ group it created, verifies listener release, and saves redacted failed evidence
 before exiting with status 130/143. Normal completion and repeated signals join
 the same cleanup. The lifecycle regression uses real owned loopback listeners;
 Windows injects catchable signal events, while Unix delivers native OS signals.
+The manual `Regression Checks` workflow runs the Node 22 suite on Linux/macOS,
+the actual schema transition, and both native interruptions. Its artifacts
+include only redacted evidence. It does not deploy or publish installers.
 
 ## Deployment readiness
 

@@ -148,6 +148,9 @@ try {
   backend = spawn(process.execPath, [cli, "dev", "--tail-logs", "disable", "--typecheck", "enable",
     "--local-cloud-port", "3230", "--local-site-port", "3231"],
   { cwd: app, env: environment, windowsHide: true, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });
+  // A native interruption driver can retain the exact process it owns for
+  // failure cleanup without discovering or killing a process through its port.
+  if (process.send) process.send({ kind: "index-only-owned", backendPid: backend.pid, app, evidence });
   const capture = bytes => { output = (output + bytes).slice(-1_000_000); };
   backend.stdout.on("data", capture); backend.stderr.on("data", capture);
   backend.once("error", error => { output += String(error); });
