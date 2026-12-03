@@ -133,6 +133,29 @@ test("queued proof is persisted and its keep is reserved against another cleanup
   await assert.rejects(f.queue([f.b._id]), /keep copy for a pending cleanup/);
 });
 
+test("a likely cluster with the same hash cannot shadow exact cleanup authorization or receipts", async () => {
+  const f = fixture(), exact = f.rows("duplicateClusters")[0];
+  const likely = f.add("duplicateClusters", { ...exact, type: "likely", createdAt: -1 });
+  const likelyBefore = structuredClone(likely);
+  await f.queue();
+  const job = f.rows("cleanupJobs")[0];
+  assert.deepEqual(job.result.clusterIds, [exact._id]);
+  assert.equal(job.result.keepCopyProofs[0].keepFileId, f.b._id);
+  assert.deepEqual(likely, likelyBefore);
+  await f.update(job._id);
+  await f.update(job._id, "completed", { quarantineFiles: [{ fileId: f.a._id, originalPath: f.a.path, quarantinePath: "/synthetic/quarantine/a.mp4", sizeBytes: 10 }] });
+  assert.equal(exact.fileCount, 2);
+  assert.deepEqual(likely, likelyBefore);
+});
+
+test("ambiguous exact clusters fail cleanup closed without creating an operation", async () => {
+  const f = fixture(), exact = f.rows("duplicateClusters")[0];
+  f.add("duplicateClusters", { ...exact });
+  await assert.rejects(f.queue(), /Ambiguous duplicate hash.*review/);
+  assert.equal(f.rows("cleanupJobs").length, 0);
+  assert.equal(f.a.pendingCleanupJobId, undefined);
+});
+
 test("all endpoint gates reject missing capability while the upgraded agent can claim", async () => {
   const f = fixture();
   await f.queue();

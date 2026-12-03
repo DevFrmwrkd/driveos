@@ -14,8 +14,9 @@ const modules = new Map();
 const internal = {
   scans: Object.fromEntries(["captureAnalysisGeneration", "claimManualAnalysisRun", "runManualAnalysis", "finishManualAnalysis", "claimAnalysisRun", "recordAnalysisComplete", "restoreAnalysisAfterFailure", "runPostScanAnalysis"]
     .map(name => [name, name])),
-  duplicates: Object.fromEntries(["runDuplicateDetection", "upsertClusters", "pageClusterKeys", "deleteClusters"].map(name => [name, name])),
-  recommendations: Object.fromEntries(["generateRecommendations", "listProjectsForAnalysis", "listOpenExactClusters", "replaceOpenRecommendations"].map(name => [name, name])),
+  duplicates: Object.fromEntries(["runDuplicateDetection", "upsertClusters", "pageClusterKeys", "deleteClusters", "collectDuplicatePage", "publishDuplicatePage", "pruneDuplicatePage"].map(name => [name, name])),
+  recommendations: Object.fromEntries(["generateRecommendations", "listProjectsForAnalysis", "listOpenExactClusters", "replaceOpenRecommendations", "initRecommendationWorkspace", "collectRecommendationPage", "stageRecommendationProjects", "collectDuplicateRecommendationPage", "beginRecommendationPublication", "publishRecommendationBatch"].map(name => [name, name])),
+  analysisWorkspace: { startWorkspace: "startWorkspace", discardWorkspace: "discardWorkspace" },
   files: { pageForAnalysis: "pageForAnalysis" },
   settings: { forAnalysis: "forAnalysis" },
 };
@@ -57,7 +58,55 @@ const recommendations = load(path.join(repository, "convex/recommendations.ts"))
 const files = load(path.join(repository, "convex/files.ts"));
 const settings = load(path.join(repository, "convex/settings.ts"));
 const projects = load(path.join(repository, "convex/projects.ts"));
+const cleanup = load(path.join(repository, "convex/cleanup.ts"));
+const analysisWorkspace = load(path.join(repository, "convex/analysisWorkspace.ts"));
 const { catalogAnalysisIsCurrent } = load(path.join(repository, "convex/catalogAnalysis.ts"));
+
+test("an unchanged catalog hides partial publication and blocks cached cleanup approval", async () => {
+  const f = fixture(3, 3);
+  f.state.resultBuildRunId = "workspace:partial";
+  assert.equal(catalogAnalysisIsCurrent(f.state), false);
+  assert.deepEqual(await duplicates.list.handler(f.ctx, {}), []);
+  assert.equal(await duplicates.getCluster.handler(f.ctx, { clusterId: f.cluster._id }), null);
+  assert.deepEqual(await recommendations.list.handler(f.ctx, {}), []);
+  const before = structuredClone([...f.documents.values()]);
+  await assert.rejects(cleanup.queueQuarantine.handler(f.ctx, { fileIds: [f.live._id] }), /being rebuilt/);
+  assert.deepEqual([...f.documents.values()], before, "A cached client cannot approve partially rebuilt results");
+});
+
+test("only the matching owner completing the captured generation releases publication", async () => {
+  const f = fixture(3, 3);
+  Object.assign(f.state, { resultBuildRunId: "workspace:partial", analysisRunId: 4, analysisClaimed: true });
+  await scans.finishManualAnalysis.handler(f.ctx, { tenantId: f.ctx.tenantId, success: true, catalogGeneration: 3, analysisRunId: 3 });
+  assert.equal(f.state.resultBuildRunId, "workspace:partial");
+  assert.equal(f.state.scheduled, true);
+  await scans.finishManualAnalysis.handler(f.ctx, { tenantId: f.ctx.tenantId, success: true, catalogGeneration: 3, analysisRunId: 4 });
+  assert.equal(f.state.resultBuildRunId, undefined);
+  assert.equal(f.state.analysisStatus, "completed");
+  assert.equal(catalogAnalysisIsCurrent(f.state), true);
+});
+
+test("failed or stale publication stays hidden until a complete rebuild", async () => {
+  for (const success of [true, false]) {
+    const f = fixture(4, 3);
+    Object.assign(f.state, { resultBuildRunId: "workspace:partial", analysisRunId: 4, analysisClaimed: true });
+    await scans.finishManualAnalysis.handler(f.ctx, { tenantId: f.ctx.tenantId, success, catalogGeneration: 3, analysisRunId: 4,
+      ...(success ? {} : { error: "bounded fixture failure" }) });
+    assert.equal(f.state.resultBuildRunId, "workspace:partial");
+    assert.equal(catalogAnalysisIsCurrent(f.state), false);
+    assert.deepEqual(await duplicates.list.handler(f.ctx, {}), []);
+    assert.deepEqual(await recommendations.list.handler(f.ctx, {}), []);
+  }
+});
+
+test("collection failure before publication preserves a previously current result set", async () => {
+  const f = fixture(3, 3);
+  const before = structuredClone({ cluster: f.cluster, rec: f.rec });
+  await scans.finishManualAnalysis.handler(f.ctx, { tenantId: f.ctx.tenantId, success: false, catalogGeneration: 3, error: "explicit analysis budget exceeded" });
+  assert.equal(f.state.resultBuildRunId, undefined);
+  assert.equal(catalogAnalysisIsCurrent(f.state), true);
+  assert.deepEqual({ cluster: f.cluster, rec: f.rec }, before);
+});
 
 function fixture(generation = 1, analyzedGeneration = 0, handlers = scans) {
   const tenantId = "tenant-a";
@@ -67,9 +116,10 @@ function fixture(generation = 1, analyzedGeneration = 0, handlers = scans) {
   const cluster = { _id: "duplicateClusters:1", tenantId, status: "open", fileIds: [live._id, deleted._id], recommendedKeepFileId: live._id, wastedBytes: 10 };
   const rec = { _id: "recommendations:1", tenantId, status: "open", affectedFileIds: [deleted._id], affectedBytes: 10 };
   const session = { _id: "scanSessions:1", tenantId, machineId: "machines:1", rootPath: "/review", status: "running", filesScanned: 0, bytesScanned: 0 };
-  const tables = { analysisState: [state], files: [live, deleted], duplicateClusters: [cluster], recommendations: [rec], auditLogs: [], scanSessions: [session], projects: [], workspaceSettings: [] };
+  const tables = { analysisState: [state], files: [live, deleted], duplicateClusters: [cluster], recommendations: [rec], auditLogs: [], scanSessions: [session], projects: [], workspaceSettings: [], analysisWorkspaces: [], analysisEntries: [] };
   const documents = new Map(Object.values(tables).flat().map(row => [row._id, row]));
-  const reads = [], scheduled = [];
+  const reads = [], scheduled = [], gcScheduled = [];
+  const serials = Object.fromEntries(Object.entries(tables).map(([table, rows]) => [table, rows.length]));
   const jobs = new Map();
   const db = {
     normalizeId: (table, id) => id.startsWith(`${table}:`) ? id : null,
@@ -80,23 +130,37 @@ function fixture(generation = 1, analyzedGeneration = 0, handlers = scans) {
       tables[table].splice(tables[table].indexOf(row), 1);
       documents.delete(id);
     },
-    insert: async (table, row) => { const id = `${table}:${tables[table].length + 1}`; const doc = { ...structuredClone(row), _id: id }; tables[table].push(doc); documents.set(id, doc); return id; },
+    insert: async (table, row) => { const id = `${table}:${++serials[table]}`; const doc = { ...structuredClone(row), _id: id }; tables[table].push(doc); documents.set(id, doc); return id; },
     system: { get: async id => structuredClone(jobs.get(id) ?? null) },
     query(table) {
       reads.push(table);
       const filters = [];
+      let indexFields = [], descending = false;
+      const compare = (a, b) => {
+        for (const key of [...indexFields, "_id"]) {
+          if (a[key] === b[key]) continue;
+          if (a[key] === undefined) return -1;
+          if (b[key] === undefined) return 1;
+          return a[key] < b[key] ? -1 : 1;
+        }
+        return 0;
+      };
       const chain = {
         withIndex(_name, configure) {
-          const index = { eq: (field, value) => { filters.push(row => row[field] === value); return index; } };
+          indexFields = _name === "by_workspace_kind_key" ? ["workspaceId", "kind", "key"] : [];
+          const index = Object.fromEntries(Object.entries({ eq: (a,b) => a === b, gt: (a,b) => a > b, gte: (a,b) => a >= b, lt: (a,b) => a < b, lte: (a,b) => a <= b })
+            .map(([operator, check]) => [operator, (field, value) => { filters.push(row => check(row[field], value)); return index; }]));
           configure(index); return chain;
         },
-        order: () => chain,
-        take: async count => structuredClone((tables[table] ?? []).filter(row => filters.every(filter => filter(row))).slice(0, count)),
+        order: value => { descending = value === "desc"; return chain; },
+        take: async count => structuredClone((tables[table] ?? []).filter(row => filters.every(filter => filter(row))).sort((a,b) => compare(a,b) * (descending ? -1 : 1)).slice(0, count)),
         first: async () => (await chain.take(1))[0] ?? null,
         collect: async () => chain.take(Infinity),
         paginate: async ({ cursor, numItems }) => {
-          const rows = await chain.take(Infinity), offset = Number(cursor || 0);
-          return { page: rows.slice(offset, offset + numItems), isDone: offset + numItems >= rows.length, continueCursor: String(offset + numItems) };
+          const last = cursor ? JSON.parse(cursor) : null;
+          const rows = (await chain.take(Infinity)).filter(row => !last || compare(row, last) * (descending ? -1 : 1) > 0);
+          const page = rows.slice(0, numItems);
+          return { page, isDone: page.length >= rows.length, continueCursor: page.length ? JSON.stringify(page.at(-1)) : cursor || "" };
         },
       };
       return chain;
@@ -104,17 +168,22 @@ function fixture(generation = 1, analyzedGeneration = 0, handlers = scans) {
   };
   const ctx = { tenantId, db, scheduler: {
     runAfter: async (delay, reference, args) => {
-      const id = `_scheduled_functions:${scheduled.length + 1}`;
-      scheduled.push([delay, reference, structuredClone(args), id]);
+      const id = `_scheduled_functions:${jobs.size + 1}`;
+      (reference === "discardWorkspace" ? gcScheduled : scheduled).push([delay, reference, structuredClone(args), id]);
       jobs.set(id, { _id: id, name: `scans:${reference}`, args: [structuredClone(args)], scheduledTime: Date.now() + delay, state: { kind: "pending" } });
       return id;
     },
     cancel: async id => { jobs.get(id).state = { kind: "canceled" }; },
   } };
-  ctx.runQuery = async (reference, args) => handlers[reference].handler(ctx, args);
-  ctx.runMutation = async (reference, args) => handlers[reference].handler(ctx, args);
+  const dispatch = async (reference, args) => {
+    const definition = handlers[reference] || analysisWorkspace[reference] || duplicates[reference] || recommendations[reference] || files[reference] || settings[reference];
+    assert.ok(definition, `Unknown analysis function ${reference}`);
+    return definition.handler(ctx, args);
+  };
+  ctx.runQuery = dispatch;
+  ctx.runMutation = dispatch;
   ctx.runAction = async () => {};
-  return { ctx, state, cluster, rec, live, deleted, session, tables, documents, reads, scheduled, jobs,
+  return { ctx, state, cluster, rec, live, deleted, session, tables, documents, reads, scheduled, gcScheduled, jobs,
     setHandlers: next => { handlers = next; },
     async runScheduled(index) {
       const [, reference, args, id] = scheduled[index], job = jobs.get(id);
@@ -129,15 +198,17 @@ function useActualAnalysisConsumers(f, handlers = scansOff) {
   const actions = [], catalogReads = [];
   Object.assign(f.live, { classification: "CACHE", modifiedAtFile: 123, storageTier: "hot", riskLevel: "green" });
   const dispatch = async (reference, args) => {
-    const definition = handlers[reference] || duplicates[reference] || recommendations[reference] || files[reference] || settings[reference];
+    const definition = handlers[reference] || analysisWorkspace[reference] || duplicates[reference] || recommendations[reference] || files[reference] || settings[reference];
     assert.ok(definition, `Unknown analysis function ${reference}`);
     return definition.handler(f.ctx, args);
   };
   f.ctx.runQuery = async (reference, args) => {
-    if (reference === "pageForAnalysis") catalogReads.push(Date.now());
     return dispatch(reference, args);
   };
-  f.ctx.runMutation = dispatch;
+  f.ctx.runMutation = async (reference, args) => {
+    if (["collectDuplicatePage", "collectRecommendationPage"].includes(reference)) catalogReads.push(Date.now());
+    return dispatch(reference, args);
+  };
   f.ctx.runAction = async (reference, args) => {
     actions.push([reference, args, Date.now()]);
     return dispatch(reference, args);
@@ -773,10 +844,15 @@ test("oversized explicit analysis fails visibly without unbounded automatic retr
     f.state.scheduled = false;
     successfulSession(f);
     await requestScanAnalysis(f, f.session, handlers);
-    const query = f.ctx.runQuery;
-    f.ctx.runQuery = async (reference, args) => reference === "pageForAnalysis"
-      ? { files: new Array(250001).fill(f.live), isDone: true, continueCursor: "end" }
-      : query(reference, args);
+    const mutation = f.ctx.runMutation;
+    f.ctx.runMutation = async (reference, args) => {
+      const result = await mutation(reference, args);
+      if (reference === "startWorkspace") {
+        f.documents.get(result._id).filesRead = 250000;
+        result.filesRead = 250000;
+      }
+      return result;
+    };
     f.ctx.runAction = async (_reference, args) => {
       assert.equal(args.maxFiles, 250000);
       return duplicates.runDuplicateDetection.handler(f.ctx, args);
@@ -1083,9 +1159,15 @@ test("failed and oversized restore analysis report failure without automatic ret
     Object.assign(f.state, { scheduled: false, dirtyCount: 0 });
     await requestRestoreAnalysis(f, handlers);
     if (oversized) {
-      const query = f.ctx.runQuery;
-      f.ctx.runQuery = async (reference, args) => reference === "pageForAnalysis"
-        ? { files: new Array(250001).fill(f.live), isDone: true, continueCursor: "end" } : query(reference, args);
+      const mutation = f.ctx.runMutation;
+      f.ctx.runMutation = async (reference, args) => {
+        const result = await mutation(reference, args);
+        if (reference === "startWorkspace") {
+          f.documents.get(result._id).filesRead = 250000;
+          result.filesRead = 250000;
+        }
+        return result;
+      };
       f.ctx.runAction = async (_reference, args) => duplicates.runDuplicateDetection.handler(f.ctx, args);
     } else f.ctx.runAction = async () => { throw new Error("restore analysis fixture failure"); };
     time.set(f.jobs.get(f.state.analysisFunctionId).scheduledTime);
@@ -1130,4 +1212,69 @@ test("a stopped restore worker is recovered by the next restore while a canceled
   assert.equal(f.state.restoreAnalysisResolvedVersion, 3);
   assert.equal(f.state.scheduled, false);
   assert.equal(f.scheduled.length, 3);
+});
+
+
+test("a generation fence stopping real bounded collection keeps exactly one explicit follow-up", async t => {
+  const time = clock(t);
+  for (const intent of ["scan", "restore"]) {
+    const f = fixture(3, 2, scansOff);
+    f.state.scheduled = false;
+    successfulSession(f);
+    if (intent === "scan") await requestScanAnalysis(f);
+    else await requestRestoreAnalysis(f);
+    const expectedGeneration = f.state.catalogGeneration + 1;
+    useActualAnalysisConsumers(f);
+    const mutate = f.ctx.runMutation;
+    let changed = false;
+    f.ctx.runMutation = async (reference, args) => {
+      if (reference === "collectDuplicatePage" && !changed) {
+        changed = true;
+        f.state.catalogGeneration++;
+        f.state.dirtyCount++;
+      }
+      return mutate(reference, args);
+    };
+    await assert.rejects(f.runScheduled(0), /catalog changed/);
+    assert.equal(f.scheduled.length, 2);
+    assert.equal(f.state.analysisStatus, "queued");
+    assert.equal(f.state[`${intent}AnalysisFollowUps`], 0);
+    assert.equal(f.state[`${intent}AnalysisResolvedVersion`] ?? 0, 0);
+    time.set(f.jobs.get(f.state.analysisFunctionId).scheduledTime);
+    await f.runScheduled(1);
+    assert.equal(f.state.analysisStatus, "completed");
+    assert.equal(f.state.analyzedGeneration, expectedGeneration);
+    assert.equal(f.state[`${intent}AnalysisResolvedVersion`], 1);
+    assert.equal(f.scheduled.length, 2);
+  }
+});
+
+
+test("a scan joining an automatic analyzer gets one explicit follow-up after a generation fence", async t => {
+  const time = clock(t), f = fixture(3, 2, scans);
+  f.state.scheduled = false;
+  await completeScan(f);
+  useActualAnalysisConsumers(f, scans);
+  const mutate = f.ctx.runMutation;
+  let changed = false;
+  f.ctx.runMutation = async (reference, args) => {
+    if (reference === "collectDuplicatePage" && !changed) {
+      changed = true;
+      f.state.catalogGeneration++;
+      f.state.dirtyCount++;
+      const session = successfulSession(f, "scanSessions:2");
+      assert.equal((await requestScanAnalysis(f, session, scans)).status, "running");
+    }
+    return mutate(reference, args);
+  };
+  await assert.rejects(f.runScheduled(0), /catalog changed/);
+  assert.equal(f.scheduled.length, 2);
+  assert.equal(f.state.analysisMode, "scan");
+  assert.equal(f.state.scanAnalysisFollowUps, 0);
+  time.set(f.jobs.get(f.state.analysisFunctionId).scheduledTime);
+  await f.runScheduled(1);
+  assert.equal(f.state.analyzedGeneration, 4);
+  assert.equal(f.state.scanAnalysisResolvedVersion, 1);
+  assert.equal(f.state.analysisStatus, "completed");
+  assert.equal(f.scheduled.length, 2);
 });

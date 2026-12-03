@@ -7,6 +7,7 @@ interface CatalogAnalysisState {
   analysisFunctionId?: string;
   scanAnalysisRequestVersion?: number;
   scanAnalysisResolvedVersion?: number;
+  resultBuildRunId?: string;
   restoreAnalysisRequestVersion?: number;
   restoreAnalysisResolvedVersion?: number;
 }
@@ -40,7 +41,9 @@ export function catalogGeneration(state: CatalogAnalysisState | null | undefined
 }
 
 export function catalogAnalysisIsCurrent(state: CatalogAnalysisState | null | undefined): boolean {
-  return catalogGeneration(state) <= (state?.analyzedGeneration ?? 0);
+  // Publication is batched. Even an unchanged catalog must not expose a mix of
+  // old and newly rebuilt rows, or let a cached client approve partial results.
+  return !state?.resultBuildRunId && catalogGeneration(state) <= (state?.analyzedGeneration ?? 0);
 }
 
 export async function analysisStateForTenant(ctx: any, tenantId: string) {

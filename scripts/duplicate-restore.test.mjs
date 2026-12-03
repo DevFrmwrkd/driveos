@@ -38,6 +38,7 @@ const previousAuto = process.env.DRIVEOS_AUTO_ANALYSIS;
 process.env.DRIVEOS_AUTO_ANALYSIS = "false";
 const handlers = {
   scans: load(path.join(repository, "convex/scans.ts")),
+  analysisWorkspace: load(path.join(repository, "convex/analysisWorkspace.ts")),
   cleanup: load(path.join(repository, "convex/cleanup.ts")),
   duplicates: load(path.join(repository, "convex/duplicates.ts")),
   files: load(path.join(repository, "convex/files.ts")),
@@ -115,7 +116,11 @@ function store(t) {
         },
         async first() { return (await chain.take(1))[0] ?? null; },
         async collect() { return chain.take(Infinity); },
-        async paginate() { return { page: await chain.take(Infinity), isDone: true, continueCursor: "" }; },
+        async paginate({ cursor, numItems }) {
+          const rows = (await chain.take(Infinity)).filter(row => !cursor || row._creationTime > Number(cursor));
+          const page = rows.slice(0, numItems);
+          return { page, isDone: page.length === rows.length, continueCursor: String(page.at(-1)?._creationTime ?? cursor ?? 0) };
+        },
       };
       return chain;
     },
@@ -138,7 +143,9 @@ function store(t) {
   };
   Object.assign(system, { runQuery: dispatch, runMutation: dispatch, runAction: dispatch });
   const rows = table => tables.get(table) ?? [];
-  const pending = () => [...jobs.values()].filter(job => job.state.kind === "pending");
+  // Scratch TTL housekeeping is independent of the user-requested analysis
+  // queue; the dedicated workspace tests exercise its bounded deletion pages.
+  const pending = () => [...jobs.values()].filter(job => job.state.kind === "pending" && job.name !== "analysisWorkspace:discardWorkspace");
   // Execute due work in deadline order, advancing the clock to each deadline.
   async function runScheduled(limit = 8) {
     const ran = [];
@@ -248,6 +255,22 @@ async function assertOneVisibleGroup(f, members = f.members) {
 }
 const snapshot = f => structuredClone({ state: f.state() ?? null, jobs: [...f.jobs.values()],
   audits: f.rows("auditLogs").length, clusters: f.rows("duplicateClusters") });
+
+test("restore rejoins the exact cluster when an earlier likely cluster shares its hash", async t => {
+  const f = fixture(t);
+  const likely = f.add("duplicateClusters", { ...f.cluster, type: "likely", status: "ignored", createdAt: -1 });
+  const likelyBefore = structuredClone(likely);
+  const item = await f.quarantine();
+  assert.equal(f.cluster.fileCount, 1);
+  await f.restore(item);
+  assertShowsAllCopies(f.cluster, f.members);
+  assert.deepEqual(likely, likelyBefore);
+  await f.runScheduled();
+  const visible = (await f.visible()).filter(cluster => cluster.type === "exact");
+  assert.equal(visible.length, 1);
+  assertShowsAllCopies(visible[0], f.members);
+  assert.equal(f.clustersForHash().filter(cluster => cluster.type === "exact").length, 1);
+});
 
 test("a restore after analysis pruned its group schedules the analysis that rebuilds it", async t => {
   const f = fixture(t);

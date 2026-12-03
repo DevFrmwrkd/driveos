@@ -8,9 +8,20 @@ import { decideJobLease, jobAvailableToAgent, withoutClaimToken } from "./jobLea
 import { cleanupPathIdentity, KEEP_COPY_PROTOCOL, KEEP_COPY_REVIEW, keepCopyReservedIds, purgeItemMetadata, requiresKeepCopy, validKeepCopyProof } from "./keepCopy";
 import { CLEANUP_RESOLUTION, cleanupMayResolve, resolvedByCleanup, unmarkedUserDecision, USER_RESOLUTION } from "./duplicateResolution";
 import { requestRestoreAnalysis } from "./scans";
+import { analysisStateForTenant } from "./catalogAnalysis";
 
 const EDITORS = ["admin", "producer", "editor", "assistant_editor"];
 const ACTIVE_QUARANTINE = new Set(["quarantined", "pending_restore", "pending_purge"]);
+
+// Quick and full hash strings may coincide. Only the one exact cluster can
+// authorize or track a verified-copy cleanup; legacy duplicate rows fail closed.
+async function exactClusterForHash(ctx: any, tenantId: string, hash: string) {
+  const bucket = await ctx.db.query("duplicateClusters").withIndex("by_tenant_hashKey", (q: any) =>
+    q.eq("tenantId", tenantId).eq("hashKey", hash)).take(3);
+  const exact = bucket.filter((cluster: any) => cluster.type === "exact");
+  if (bucket.length >= 3 || exact.length > 1) throw new ConvexError("Ambiguous duplicate hash records require administrator review before cleanup.");
+  return exact[0] ?? null;
+}
 
 export const listJobs = query({ args: {}, handler: async ctx => {
   const { tenantId } = await requireMember(ctx);
@@ -113,9 +124,7 @@ async function validatedFiles(ctx: any, tenantId: string, ids: string[]) {
     }
     if (!regenerable) {
       if (!file.fullHash) throw new ConvexError(`A verified duplicate is required before cleaning ${file.name}.`);
-      if (!clusters.has(file.fullHash)) clusters.set(file.fullHash,
-        await ctx.db.query("duplicateClusters").withIndex("by_tenant_hashKey", (q: any) =>
-          q.eq("tenantId", tenantId).eq("hashKey", file.fullHash)).first());
+      if (!clusters.has(file.fullHash)) clusters.set(file.fullHash, await exactClusterForHash(ctx, tenantId, file.fullHash));
       const cluster = clusters.get(file.fullHash);
       const keepIds: string[] = cluster ? [cluster.recommendedKeepFileId, ...cluster.fileIds]
         .filter((keepId: string | undefined): keepId is string => Boolean(keepId) && keepId !== String(file._id) && !selected.has(keepId!)) : [];
@@ -151,6 +160,8 @@ async function validatedFiles(ctx: any, tenantId: string, ids: string[]) {
 async function queueFiles(ctx: any, member: any, ids: string[], purgeAfter = false, recommendationId?: string,
   selectedRecommendationIds: string[] = recommendationId ? [recommendationId] : []) {
   if (purgeAfter && member.role !== "admin") throw new ConvexError("Only admins can permanently delete files.");
+  const analysis = await analysisStateForTenant(ctx, member.tenantId);
+  if (analysis?.resultBuildRunId) throw new ConvexError("Analysis results are being rebuilt. Wait for analysis to finish before approving cleanup.");
   const files = await validatedFiles(ctx, member.tenantId, ids);
   const groups = new Map<string, any[]>();
   for (const file of files) groups.set(file.machineId, [...(groups.get(file.machineId) ?? []), file]);
@@ -162,7 +173,7 @@ async function queueFiles(ctx: any, member: any, ids: string[], purgeAfter = fal
   for (const file of files) {
     if (!file.fullHash || visitedHashes.has(file.fullHash)) continue;
     visitedHashes.add(file.fullHash);
-    const cluster = await ctx.db.query("duplicateClusters").withIndex("by_tenant_hashKey", (q: any) => q.eq("tenantId", member.tenantId).eq("hashKey", file.fullHash)).first();
+    const cluster = await exactClusterForHash(ctx, member.tenantId, file.fullHash);
     if (cluster && cluster.fileIds.some((id: string) => ids.includes(id))) {
       clusterIds.add(String(cluster._id));
       if (cluster.status === "open") await ctx.db.patch(cluster._id, { status: "queued", updatedAt: Date.now() });
@@ -580,9 +591,8 @@ export const pollPendingJobs = internalMutation({ args: { machineId: v.string(),
 // is recreated by the analysis this restore queues.
 async function rejoinDuplicateCluster(ctx: any, file: any, tenantId: string, now: number) {
   if (!file.fullHash) return;
-  const cluster = await ctx.db.query("duplicateClusters").withIndex("by_tenant_hashKey", (q: any) =>
-    q.eq("tenantId", tenantId).eq("hashKey", file.fullHash)).first();
-  if (!cluster || cluster.type !== "exact") return;
+  const cluster = await exactClusterForHash(ctx, tenantId, file.fullHash);
+  if (!cluster) return;
   const fileId = String(file._id);
   const fileIds: string[] = cluster.fileIds.includes(fileId) ? cluster.fileIds : [...cluster.fileIds, fileId];
   const reopen = resolvedByCleanup(cluster) && fileIds.length >= 2;
@@ -685,9 +695,9 @@ export const updateJobStatus = internalMutation({ args: {
       createdItems.push(purgeItemMetadata({ ...itemData, _id: qid }));
       await ctx.db.patch(file._id, { deletedAt: now, pendingCleanupJobId: undefined });
       if (file.fullHash) {
-        const cluster = await ctx.db.query("duplicateClusters").withIndex("by_tenant_hashKey", q => q.eq("tenantId", tenantId).eq("hashKey", file.fullHash!)).first();
+        const cluster = await exactClusterForHash(ctx, tenantId, file.fullHash);
         if (cluster?.fileIds.includes(qf.fileId)) {
-          const remaining = cluster.fileIds.filter(id => id !== qf.fileId);
+          const remaining = cluster.fileIds.filter((id: string) => id !== qf.fileId);
           const perFileBytes = cluster.fileCount ? cluster.totalBytes / cluster.fileCount : file.sizeBytes;
           // Ignored/intentional clusters keep the user's decision; only an
           // undecided cluster is auto-resolved and marked as reopenable.

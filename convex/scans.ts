@@ -65,15 +65,22 @@ async function releaseAnalysis(ctx: any, state: any, patch: any = {}, options: {
 // follow-up, not a loop or one follow-up per intent.
 async function finishAnalysis(ctx: any, state: any, success: boolean, generation?: number, error?: string, patch: any = {}) {
   const current = success && canPublishAnalysis(state, generation);
+  // Bounded collection stops immediately when a new scan invalidates its
+  // generation. Preserve the existing single follow-up for that newer catalog,
+  // while same-generation budget/runtime errors remain terminal.
+  const owner = state.analysisFunctionId ? await ctx.db.system.get(state.analysisFunctionId) : null;
+  const supersededGeneration = generation !== undefined && !canPublishAnalysis(state, generation)
+    && (!state.analysisFunctionId || ["pending", "inProgress"].includes(owner?.state.kind));
   const scanFollowUps = hasRequestedScanAnalysis(state) ? state.scanAnalysisFollowUps ?? 0 : 0;
   const restoreFollowUps = hasRequestedRestoreAnalysis(state) ? state.restoreAnalysisFollowUps ?? 0 : 0;
   const requested = requestedExplicitMode(state) !== null;
   const completedAt = Date.now();
-  const common = { ...patch, ...(current ? { dirtyCount: 0, analyzedGeneration: generation, analysisValidatedAt: completedAt } : {}),
+  const common = { ...patch, ...(current ? { dirtyCount: 0, analyzedGeneration: generation, analysisValidatedAt: completedAt,
+    resultBuildRunId: undefined } : {}),
     analysisStatus: current ? "completed" : success ? "stale" : "failed",
     analysisError: current ? undefined : success ? "The catalog changed during analysis. Run Scan & Analyze again to refresh the results." : error || "Analysis failed. Try analysis again.",
     analysisCompletedAt: completedAt };
-  if (requested && success && !current && (scanFollowUps > 0 || restoreFollowUps > 0)) {
+  if (requested && (success || supersededGeneration) && !current && (scanFollowUps > 0 || restoreFollowUps > 0)) {
     await releaseAnalysis(ctx, state, { ...common,
       ...(scanFollowUps > 0 ? { scanAnalysisFollowUps: scanFollowUps - 1 } : {}),
       ...(restoreFollowUps > 0 ? { restoreAnalysisFollowUps: restoreFollowUps - 1 } : {}) }, { explicitFollowUp: true });
@@ -148,9 +155,9 @@ async function analysisStatusForState(ctx: any, state: any) {
 }
 
 // Explicit dashboard requests never enable the expensive automatic scanner.
-// Bound the current in-memory analyzer while an incremental catalog analyzer
-// is unavailable, and report that boundary instead of silently reading millions
-// of documents or fabricating successful results.
+// Keep the explicit catalog-read budget even though aggregation now uses
+// bounded temporary workspaces. Memory safety must not silently authorize
+// reading millions of records on every click.
 export const requestAnalysis = mutation({
   args: {},
   handler: async (ctx) => {
@@ -255,8 +262,10 @@ export const runManualAnalysis = internalAction({
       const captured = await ctx.runMutation(internal.scans.claimManualAnalysisRun, args);
       if (captured === null) return;
       generation = captured;
-      await ctx.runAction(internal.duplicates.runDuplicateDetection, { tenantId: args.tenantId, maxFiles: MANUAL_ANALYSIS_MAX_FILES });
-      await ctx.runAction(internal.recommendations.generateRecommendations, { tenantId: args.tenantId, maxFiles: MANUAL_ANALYSIS_MAX_FILES });
+      const scope = { tenantId: args.tenantId, maxFiles: MANUAL_ANALYSIS_MAX_FILES,
+        analysisRunId: args.analysisRunId, generation };
+      await ctx.runAction(internal.duplicates.runDuplicateDetection, scope);
+      await ctx.runAction(internal.recommendations.generateRecommendations, scope);
       await ctx.runMutation(internal.scans.finishManualAnalysis, { ...args, success: true, catalogGeneration: generation });
     } catch (error) {
       await ctx.runMutation(internal.scans.finishManualAnalysis, { ...args, success: false, error: String(error), catalogGeneration: generation });
@@ -272,9 +281,8 @@ export const finishManualAnalysis = internalMutation({
     if (!ownsAnalysisRun(state, args.analysisRunId)) return;
     const { current, followingUp } = await finishAnalysis(ctx, state, args.success, args.catalogGeneration, args.error);
     await ctx.db.insert("auditLogs", { tenantId: args.tenantId, action: args.success ? "analysis_complete" : "analysis_failed",
-      entityType: "analysis", message: args.success
-        ? current ? "Duplicate detection and cleanup analysis completed." : followingUp
-          ? "The catalog changed during analysis; one bounded follow-up is queued."
+      entityType: "analysis", message: followingUp ? "The catalog changed during analysis; one bounded follow-up is queued." : args.success
+        ? current ? "Duplicate detection and cleanup analysis completed."
           : "Analysis finished after the catalog changed; cached results remain hidden. Run analysis again."
         : `Analysis failed: ${args.error}`, createdAt: Date.now() });
   },
@@ -447,14 +455,14 @@ export const claimAnalysisRun = internalMutation({
 });
 
 export const restoreAnalysisAfterFailure = internalMutation({
-  args: { tenantId: v.string(), claimedDirtyCount: v.number(), analysisRunId: v.optional(v.number()), error: v.optional(v.string()) },
+  args: { tenantId: v.string(), claimedDirtyCount: v.number(), analysisRunId: v.optional(v.number()), error: v.optional(v.string()), catalogGeneration: v.optional(v.number()) },
   handler: async (ctx, args) => {
     const state = await ctx.db
       .query("analysisState")
       .withIndex("by_tenant", (q) => q.eq("tenantId", args.tenantId))
       .first();
     if (!state || !ownsAnalysisRun(state, args.analysisRunId)) return;
-    await finishAnalysis(ctx, state, false, undefined, args.error, { dirtyCount: state.dirtyCount + args.claimedDirtyCount });
+    await finishAnalysis(ctx, state, false, args.catalogGeneration, args.error, { dirtyCount: state.dirtyCount + args.claimedDirtyCount });
   },
 });
 
@@ -476,8 +484,10 @@ export const runPostScanAnalysis = internalAction({
     if (!claim.shouldRun) return { success: true };
 
     try {
-      await ctx.runAction(internal.duplicates.runDuplicateDetection, { tenantId: args.tenantId });
-      await ctx.runAction(internal.recommendations.generateRecommendations, { tenantId: args.tenantId });
+      const scope = { tenantId: args.tenantId, maxFiles: MANUAL_ANALYSIS_MAX_FILES,
+        analysisRunId: claim.analysisRunId, generation: claim.catalogGeneration };
+      await ctx.runAction(internal.duplicates.runDuplicateDetection, scope);
+      await ctx.runAction(internal.recommendations.generateRecommendations, scope);
       await ctx.runMutation(internal.scans.recordAnalysisComplete, {
         tenantId: args.tenantId,
         scanSessionId: args.scanSessionId,
@@ -489,6 +499,7 @@ export const runPostScanAnalysis = internalAction({
       await ctx.runMutation(internal.scans.restoreAnalysisAfterFailure, {
         tenantId: args.tenantId,
         claimedDirtyCount: claim.claimedDirtyCount,
+        catalogGeneration: claim.catalogGeneration,
         analysisRunId: claim.analysisRunId,
         error: String(err),
       });

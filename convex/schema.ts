@@ -130,6 +130,7 @@ export default defineSchema({
     analysisRunId: v.optional(v.number()),
     analysisFunctionId: v.optional(v.id("_scheduled_functions")),
     analysisClaimed: v.optional(v.boolean()),
+    resultBuildRunId: v.optional(v.string()),
     analysisMode: v.optional(v.union(v.literal("manual"), v.literal("scan"), v.literal("restore"), v.literal("automatic"))),
     analysisStatus: v.optional(v.union(v.literal("queued"), v.literal("running"), v.literal("completed"), v.literal("failed"), v.literal("stale"))),
     analysisError: v.optional(v.string()),
@@ -149,6 +150,19 @@ export default defineSchema({
     scheduled: v.boolean(), // an analysis run is already queued
     lastRunAt: v.number(), // when analysis last STARTED (0 = never)
   }).index("by_tenant", ["tenantId"]),
+
+  // Temporary bounded analysis state; never stores full catalog documents.
+  analysisWorkspaces: defineTable({
+    tenantId: v.string(), purpose: v.string(), generation: v.number(), analysisRunId: v.optional(v.number()),
+    owned: v.boolean(), ownerFunctionId: v.optional(v.id("_scheduled_functions")),
+    maxFiles: v.number(), cursor: v.union(v.string(), v.null()), sequence: v.number(),
+    filesRead: v.number(), stageBytes: v.number(), entryCount: v.number(), phase: v.string(), status: v.string(), resultCount: v.optional(v.number()),
+    deadline: v.number(), expiresAt: v.number(),
+  }).index("by_tenant_purpose_status", ["tenantId", "purpose", "status"]),
+
+  analysisEntries: defineTable({
+    workspaceId: v.string(), tenantId: v.string(), kind: v.string(), key: v.string(), value: v.any(), bytes: v.number(),
+  }).index("by_workspace_kind_key", ["workspaceId", "kind", "key"]),
 
   files: defineTable({
     tenantId: v.optional(v.string()),
@@ -262,6 +276,7 @@ export default defineSchema({
     // Who resolved the cluster: "cleanup" (automatic, reopened when copies
     // return) or "user" (explicit decision, preserved). Missing on legacy rows.
     resolution: v.optional(v.string()),
+    seenWorkspaceId: v.optional(v.string()),
     createdAt: v.number(),
     updatedAt: v.number(),
   })

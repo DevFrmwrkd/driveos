@@ -3,7 +3,7 @@ import { internalMutation, internalQuery } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { v } from "convex/values";
 
-async function scope(ctx: any, tenantId: string) {
+async function scope(ctx: any, tenantId: string, allowMissing = false) {
   for (const value of [process.env.CONVEX_CLOUD_URL, process.env.CONVEX_SITE_URL]) {
     let url: URL;
     try { url = new URL(value || ""); }
@@ -15,7 +15,7 @@ async function scope(ctx: any, tenantId: string) {
   const tenant = id ? await ctx.db.get(id) : null;
   if (tenant?.name !== "DriveOS Scan Analysis QA") throw new Error("Expected isolated scan-analysis QA workspace");
   const state = await ctx.db.query("analysisState").withIndex("by_tenant", (q: any) => q.eq("tenantId", tenantId)).first();
-  if (!state) throw new Error("Expected QA catalog state");
+  if (!state && !allowMissing) throw new Error("Expected QA catalog state");
   return state;
 }
 
@@ -39,3 +39,38 @@ export const expeditePendingRun = internalMutation({ args: { tenantId: v.string(
   await ctx.db.patch(state._id, { lastRunAt: 0, analysisFunctionId });
   return { expedited: true, originalScheduledTime: scheduled.scheduledTime };
 } });
+
+// Long metadata proves analysis does not retain full file records in the 64 MB
+// Convex JS isolate. These are synthetic database rows, never real media.
+export const seedMemoryPage = internalMutation({
+  args: { tenantId: v.string(), offset: v.number(), count: v.number() },
+  handler: async (ctx, args) => {
+    const state = await scope(ctx, args.tenantId, true);
+    if (!Number.isSafeInteger(args.offset) || args.offset < 0 || !Number.isSafeInteger(args.count) || args.count < 1 || args.count > 12)
+      throw new Error("Expected bounded synthetic metadata batch");
+    if (state?.scheduled) throw new Error("Seed only while analysis is idle");
+    const long = "synthetic-metadata-".repeat(460);
+    for (let i = args.offset; i < args.offset + args.count; i++) {
+      await ctx.db.insert("files", { tenantId: args.tenantId, source: "local", driveId: "qa-memory-drive", machineId: "qa-memory-machine",
+        name: `${i}-${long}.dat`, path: `/synthetic/${i}/${long}.dat`, extension: "dat", sizeBytes: 4096,
+        createdAtFile: 1, modifiedAtFile: i, lastSeenAt: 1, fullHash: `qa-memory-${i}`,
+        classification: "CACHE", riskLevel: "green", storageTier: "hot", isGenerated: true, isRaw: false, isFinal: false, isProjectFile: false });
+    }
+    const generation = (state?.catalogGeneration ?? 0) + 1;
+    if (state) await ctx.db.patch(state._id, { catalogGeneration: generation, dirtyCount: (state.dirtyCount ?? 0) + args.count });
+    else await ctx.db.insert("analysisState", { tenantId: args.tenantId, catalogGeneration: generation, analyzedGeneration: 0,
+      dirtyCount: args.count, scheduled: false, lastRunAt: 0 });
+    return { inserted: args.count, metadataBytes: args.count * long.length * 2 };
+  },
+});
+
+export const scratchCounts = internalQuery({
+  args: { tenantId: v.string() },
+  handler: async (ctx, args) => {
+    await scope(ctx, args.tenantId);
+    const workspaces = await ctx.db.query("analysisWorkspaces").withIndex("by_tenant_purpose_status", (q: any) => q.eq("tenantId", args.tenantId)).take(20);
+    let entries = 0;
+    for (const work of workspaces) entries += (await ctx.db.query("analysisEntries").withIndex("by_workspace_kind_key", (q: any) => q.eq("workspaceId", String(work._id))).take(1)).length;
+    return { workspaces: workspaces.length, nonemptyWorkspaces: entries };
+  },
+});

@@ -1,10 +1,11 @@
-import { v } from "convex/values";
+import { getConvexSize, v } from "convex/values";
 import { internalAction, internalMutation, internalQuery, mutation, query } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { requireMember, inTenant } from "./access";
 import { protectedFile } from "./jobUtils";
 import { cachedAnalysisIsCurrent } from "./catalogAnalysis";
 import { resolvedByCleanup, unmarkedUserDecision, USER_RESOLUTION } from "./duplicateResolution";
+import { ANALYSIS_PAGE_ROWS, ANALYSIS_PAGE_BYTES, requireWorkspace, findEntry, putEntry, beginPublication, finishPublication } from "./analysisWorkspace";
 
 // Mirrors the agent-side protection list: these classifications are never auto-quarantined.
 const PROTECTED_CLASSIFICATIONS = new Set(["RAW", "EXPORT_FINAL", "PROJECT_FILE", "ADMIN", "ARCHIVE_MANIFEST"]);
@@ -88,25 +89,16 @@ export const getCluster = query({
   },
 });
 
-// Trimmed file record the detection action accumulates in memory.
-interface AnalysisFile {
-  _id: string;
+interface TrustFile {
   path: string;
-  name: string;
-  sizeBytes: number;
   modifiedAtFile: number;
-  quickHash?: string;
-  fullHash?: string;
   storageTier: string;
   source: string;
   isRaw: boolean;
   isFinal: boolean;
-  projectId?: string;
-  riskLevel: string;
-  deletedAt?: number;
 }
 
-function getTrustScore(file: AnalysisFile) {
+function getTrustScore(file: TrustFile) {
   let score = 0;
   if (file.storageTier === "cold") score += 100; // archive drives are trusted
   if (file.source === "cloud") score += 80;     // cloud copy is highly trusted
@@ -116,103 +108,138 @@ function getTrustScore(file: AnalysisFile) {
   return score;
 }
 
-function buildCluster(type: "exact" | "likely", hash: string, files: AnalysisFile[]) {
-  files.sort((a, b) => getTrustScore(b) - getTrustScore(a));
-  const keepFile = files[0];
-  const sizeBytes = keepFile.sizeBytes;
-  const wastedBytes = sizeBytes * (files.length - 1);
-  const explanation = type === "exact"
-    ? `Found ${files.length} exact duplicates of "${keepFile.name}" across different locations. Wasting ${(wastedBytes / (1024 ** 3)).toFixed(1)} GB. Keep recommended: "${keepFile.path}"`
-    : `Found ${files.length} likely duplicates of "${keepFile.name}" based on quick hashing. Needs review.`;
-  return {
-    type,
-    hashKey: hash,
-    fileIds: files.map((f) => f._id),
-    projectIds: Array.from(new Set(files.map((f) => f.projectId).filter(Boolean) as string[])),
-    totalBytes: sizeBytes * files.length,
-    wastedBytes,
-    fileCount: files.length,
-    recommendedKeepFileId: keepFile._id,
-    riskLevel: type === "exact" ? keepFile.riskLevel : "yellow",
-    explanation,
-  };
+const MAX_DUPLICATE_MEMBERS = 1024;
+
+// Each transaction owns a bounded catalog page and its durable checkpoint.
+// Actions never retain a catalog-sized map, full file objects, or stale-ID set.
+export const collectDuplicatePage = internalMutation({
+  args: { workspaceId: v.string(), sequence: v.number() },
+  handler: async (ctx, args): Promise<any> => {
+    const work = await requireWorkspace(ctx, args.workspaceId, "duplicates");
+    if (work.phase !== "collect" || work.sequence !== args.sequence) return work;
+    const page = await ctx.db.query("files").withIndex("by_tenant_active", q =>
+      q.eq("tenantId", work.tenantId).eq("deletedAt", undefined)).paginate({
+        cursor: work.cursor, numItems: ANALYSIS_PAGE_ROWS, maximumBytesRead: ANALYSIS_PAGE_BYTES,
+      });
+    const filesRead = work.filesRead + page.page.length;
+    if (filesRead > work.maxFiles) throw new Error(`Catalog exceeds the explicit analysis limit of ${work.maxFiles} files. No partial duplicate results were published.`);
+    const aggregates = new Map<string, { entry: any; value: any; wasCandidate: boolean }>();
+    for (const file of page.page) {
+      const type = file.fullHash ? "exact" : file.quickHash ? "likely" : null;
+      if (!type) continue;
+      const hash = (file.fullHash || file.quickHash)!;
+      if (hash.length > 512) throw new Error("Duplicate hash exceeds the 512-character analysis limit. No complete results were published.");
+      const key = `${type}:${hash}`;
+      let staged = aggregates.get(key);
+      if (!staged) {
+        const entry = await findEntry(ctx, args.workspaceId, "duplicate", key);
+        staged = { entry, value: entry?.value ?? { type, hash, members: [] }, wasCandidate: (entry?.value.members.length ?? 0) >= 2 };
+        aggregates.set(key, staged);
+      }
+      const aggregate = staged.value;
+      if (aggregate.members.length >= MAX_DUPLICATE_MEMBERS)
+        throw new Error(`A duplicate group exceeds the explicit ${MAX_DUPLICATE_MEMBERS}-member analysis limit. No partial duplicate results were published.`);
+      aggregate.members.push({ id: String(file._id), score: getTrustScore(file as any), ...(file.projectId ? { projectId: file.projectId } : {}) });
+    }
+    let writtenBytes = 0;
+    for (const [key, staged] of aggregates) {
+      writtenBytes += getConvexSize(staged.value);
+      if (writtenBytes > 4 * 1024 * 1024) throw new Error("Duplicate page exceeds the bounded staging-write budget. No complete results were published.");
+      await putEntry(ctx, work, "duplicate", key, staged.value, staged.entry);
+      // A second compact entry is created only when this hash becomes a real
+      // group. Publication never pages through all singleton hashes. Aggregate
+      // plus candidate entries cannot exceed the number of catalog files.
+      if (!staged.wasCandidate && staged.value.members.length >= 2)
+        await putEntry(ctx, work, "duplicate-candidate", key, true, null);
+    }
+    const patch = { filesRead, sequence: work.sequence + 1, cursor: page.isDone ? null : page.continueCursor, phase: page.isDone ? "publish" : "collect" };
+    await ctx.db.patch(work._id, patch);
+    return { ...work, ...patch };
+  },
+});
+
+async function writeCluster(ctx: any, tenantId: string, cluster: any, timestamp: number, workspaceId?: string) {
+  const bucket = await ctx.db.query("duplicateClusters").withIndex("by_tenant_hashKey", (q: any) =>
+    q.eq("tenantId", tenantId).eq("hashKey", cluster.hashKey)).take(3);
+  const matching = bucket.filter((row: any) => row.type === cluster.type);
+  if (bucket.length >= 3 || matching.length > 1) throw new Error("Ambiguous duplicate hash records require administrator review.");
+  const existing = matching[0];
+  if (existing) {
+    const reopen = resolvedByCleanup(existing) && cluster.fileCount >= 2;
+    await ctx.db.patch(existing._id, { fileIds: cluster.fileIds, projectIds: cluster.projectIds,
+      totalBytes: cluster.totalBytes, wastedBytes: cluster.wastedBytes, fileCount: cluster.fileCount,
+      recommendedKeepFileId: cluster.recommendedKeepFileId, explanation: cluster.explanation,
+      ...(workspaceId ? { seenWorkspaceId: workspaceId } : {}),
+      ...(reopen ? { status: "open", resolution: undefined } : {}), updatedAt: timestamp });
+  } else await ctx.db.insert("duplicateClusters", { ...cluster, tenantId, status: "open", createdAt: timestamp, updatedAt: timestamp,
+    ...(workspaceId ? { seenWorkspaceId: workspaceId } : {}) });
 }
 
-// Detection runs per tenant (internal): page that tenant's catalog, accumulate
-// hash groups in memory, then upsert clusters through small batched mutations.
+export const publishDuplicatePage = internalMutation({
+  args: { workspaceId: v.string(), sequence: v.number() },
+  handler: async (ctx, args): Promise<any> => {
+    const work = await requireWorkspace(ctx, args.workspaceId, "duplicates");
+    if (work.phase !== "publish" || work.sequence !== args.sequence) return work;
+    await beginPublication(ctx, work);
+    const page = await ctx.db.query("analysisEntries").withIndex("by_workspace_kind_key", q =>
+      q.eq("workspaceId", args.workspaceId).eq("kind", "duplicate-candidate")).paginate({ cursor: work.cursor, numItems: 4, maximumBytesRead: ANALYSIS_PAGE_BYTES });
+    let count = work.resultCount ?? 0;
+    for (const entry of page.page) {
+      const aggregate = (await findEntry(ctx, args.workspaceId, "duplicate", entry.key))?.value;
+      if (!aggregate || aggregate.members.length < 2) throw new Error("Duplicate staging is incomplete. Run analysis again.");
+      const members = [...aggregate.members].sort((a: any, b: any) => b.score - a.score);
+      const keeperId = ctx.db.normalizeId("files", members[0].id);
+      const keep = keeperId ? await ctx.db.get(keeperId) : null;
+      if (!keep || keep.tenantId !== work.tenantId || keep.deletedAt !== undefined ||
+          (aggregate.type === "exact" ? keep.fullHash : keep.fullHash ? undefined : keep.quickHash) !== aggregate.hash)
+        throw new Error("A duplicate keeper changed during analysis. Run analysis again.");
+      const wastedBytes = keep.sizeBytes * (members.length - 1);
+      await writeCluster(ctx, work.tenantId, { type: aggregate.type, hashKey: aggregate.hash,
+        fileIds: members.map((member: any) => member.id), projectIds: Array.from(new Set(members.map((member: any) => member.projectId).filter(Boolean))),
+        totalBytes: keep.sizeBytes * members.length, wastedBytes, fileCount: members.length, recommendedKeepFileId: String(keep._id),
+        riskLevel: aggregate.type === "exact" ? keep.riskLevel : "yellow",
+        explanation: aggregate.type === "exact"
+          ? `Found ${members.length} exact duplicates of "${keep.name}" across different locations. Wasting ${(wastedBytes / (1024 ** 3)).toFixed(1)} GB. Keep recommended: "${keep.path}"`
+          : `Found ${members.length} likely duplicates of "${keep.name}" based on quick hashing. Needs review.`,
+      }, Date.now(), args.workspaceId);
+      count++;
+    }
+    const patch = { resultCount: count, sequence: work.sequence + 1, cursor: page.isDone ? null : page.continueCursor, phase: page.isDone ? "prune" : "publish" };
+    await ctx.db.patch(work._id, patch); return { ...work, ...patch };
+  },
+});
+
+export const pruneDuplicatePage = internalMutation({
+  args: { workspaceId: v.string(), sequence: v.number() },
+  handler: async (ctx, args): Promise<any> => {
+    const work = await requireWorkspace(ctx, args.workspaceId, "duplicates");
+    if (work.phase !== "prune" || work.sequence !== args.sequence) return work;
+    const page = await ctx.db.query("duplicateClusters").withIndex("by_tenant", q => q.eq("tenantId", work.tenantId))
+      .paginate({ cursor: work.cursor, numItems: ANALYSIS_PAGE_ROWS, maximumBytesRead: ANALYSIS_PAGE_BYTES });
+    for (const cluster of page.page) {
+      if (cluster.seenWorkspaceId === args.workspaceId) continue;
+      if (cluster.resolution === USER_RESOLUTION || cluster.status === "ignored" || unmarkedUserDecision(cluster)) {
+        if (cluster.resolution !== USER_RESOLUTION) await ctx.db.patch(cluster._id, { resolution: USER_RESOLUTION });
+      } else await ctx.db.delete(cluster._id);
+    }
+    const patch = { sequence: work.sequence + 1, cursor: page.isDone ? null : page.continueCursor, phase: page.isDone ? "done" : "prune" };
+    await ctx.db.patch(work._id, patch);
+    if (page.isDone) await finishPublication(ctx, work);
+    return { ...work, ...patch };
+  },
+});
+
 export const runDuplicateDetection = internalAction({
-  args: { tenantId: v.string(), maxFiles: v.optional(v.number()) },
+  args: { tenantId: v.string(), maxFiles: v.optional(v.number()), analysisRunId: v.optional(v.number()), generation: v.optional(v.number()) },
   handler: async (ctx, args): Promise<{ success: boolean; clusterCount: number }> => {
-    const exactGroups = new Map<string, AnalysisFile[]>();
-    const likelyGroups = new Map<string, AnalysisFile[]>();
-
-    let cursor: string | null = null;
-    let filesRead = 0;
-    while (true) {
-      const page: any = await ctx.runQuery(internal.files.pageForAnalysis, {
-        tenantId: args.tenantId,
-        cursor,
-        numItems: 1000,
-      });
-      filesRead += page.files.length;
-      if (args.maxFiles !== undefined && filesRead > args.maxFiles) throw new Error(`Catalog exceeds the explicit analysis limit of ${args.maxFiles} files. No partial duplicate results were published.`);
-      for (const f of page.files as AnalysisFile[]) {
-        if (f.deletedAt) continue; // quarantined/soft-deleted files never re-cluster
-        if (f.fullHash) {
-          const group = exactGroups.get(f.fullHash) || [];
-          group.push(f);
-          exactGroups.set(f.fullHash, group);
-        } else if (f.quickHash) {
-          const group = likelyGroups.get(f.quickHash) || [];
-          group.push(f);
-          likelyGroups.set(f.quickHash, group);
-        }
-      }
-      if (page.isDone) break;
-      cursor = page.continueCursor;
-    }
-
-    const clusters = [];
-    for (const [hash, files] of exactGroups) {
-      if (files.length > 1) clusters.push(buildCluster("exact", hash, files));
-    }
-    for (const [hash, files] of likelyGroups) {
-      if (files.length > 1) clusters.push(buildCluster("likely", hash, files));
-    }
-
-    const timestamp = Date.now();
-    for (let i = 0; i < clusters.length; i += 50) {
-      await ctx.runMutation(internal.duplicates.upsertClusters, {
-        tenantId: args.tenantId,
-        clusters: clusters.slice(i, i + 50),
-        timestamp,
-      });
-    }
-
-    // Drop this tenant's clusters whose hash no longer maps to duplicates.
-    const validHashKeys = new Set(clusters.map((c) => c.hashKey));
-    const staleIds: string[] = [];
-    let clusterCursor: string | null = null;
-    while (true) {
-      const page: any = await ctx.runQuery(internal.duplicates.pageClusterKeys, {
-        tenantId: args.tenantId,
-        cursor: clusterCursor,
-        numItems: 1000,
-      });
-      for (const c of page.clusters) {
-        if (!validHashKeys.has(c.hashKey)) staleIds.push(c._id);
-      }
-      if (page.isDone) break;
-      clusterCursor = page.continueCursor;
-    }
-    for (let i = 0; i < staleIds.length; i += 200) {
-      await ctx.runMutation(internal.duplicates.deleteClusters, {
-        clusterIds: staleIds.slice(i, i + 200),
-        tenantId: args.tenantId,
-      });
-    }
-
-    return { success: true, clusterCount: clusters.length };
+    const workspaceApi = (internal as any).analysisWorkspace;
+    let work: any = await ctx.runMutation(workspaceApi.startWorkspace, { ...args, purpose: "duplicates" });
+    try {
+      while (work.phase === "collect") work = await ctx.runMutation(internal.duplicates.collectDuplicatePage, { workspaceId: String(work._id), sequence: work.sequence });
+      while (work.phase === "publish") work = await ctx.runMutation(internal.duplicates.publishDuplicatePage, { workspaceId: String(work._id), sequence: work.sequence });
+      while (work.phase === "prune") work = await ctx.runMutation(internal.duplicates.pruneDuplicatePage, { workspaceId: String(work._id), sequence: work.sequence });
+      return { success: true, clusterCount: work.resultCount ?? 0 };
+    } finally { await ctx.runMutation(workspaceApi.discardWorkspace, { workspaceId: String(work._id) }); }
   },
 });
 
@@ -271,37 +298,7 @@ export const upsertClusters = internalMutation({
   },
   handler: async (ctx, args) => {
     for (const cluster of args.clusters) {
-      const existing = await ctx.db
-        .query("duplicateClusters")
-        .withIndex("by_tenant_hashKey", (q) =>
-          q.eq("tenantId", args.tenantId).eq("hashKey", cluster.hashKey)
-        )
-        .first();
-
-      if (existing) {
-        // Copies returned to a cluster that cleanup resolved (for example after
-        // a restore): show it again. Ignored/intentional decisions persist.
-        const reopen = resolvedByCleanup(existing) && cluster.fileCount >= 2;
-        await ctx.db.patch(existing._id, {
-          fileIds: cluster.fileIds,
-          projectIds: cluster.projectIds,
-          totalBytes: cluster.totalBytes,
-          wastedBytes: cluster.wastedBytes,
-          fileCount: cluster.fileCount,
-          recommendedKeepFileId: cluster.recommendedKeepFileId,
-          explanation: cluster.explanation,
-          ...(reopen ? { status: "open", resolution: undefined } : {}),
-          updatedAt: args.timestamp,
-        });
-      } else {
-        await ctx.db.insert("duplicateClusters", {
-          ...cluster,
-          tenantId: args.tenantId,
-          status: "open",
-          createdAt: args.timestamp,
-          updatedAt: args.timestamp,
-        });
-      }
+      await writeCluster(ctx, args.tenantId, cluster, args.timestamp);
     }
   },
 });

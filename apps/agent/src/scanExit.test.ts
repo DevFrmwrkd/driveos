@@ -32,7 +32,11 @@ test("real one-shot CLI commands exit naturally and reject unfinished redirect r
   let failureEndpoint: string | undefined;
   let failureStatus = 500;
   let queuedScanJob: any;
+  const scanJobs = new Map<string, any>();
   const jobReports: any[] = [];
+  const jobUpdates: any[] = [];
+  let rejectScanClaim = false;
+  let heldUpload: { entered: () => void; released: Promise<void> } | undefined;
   let targets = 0;
   let uploads = 0;
   const entry = process.env.DRIVEOS_TEST_AGENT_ENTRY || fileURLToPath(new URL("./index.js", import.meta.url));
@@ -86,6 +90,10 @@ test("real one-shot CLI commands exit naturally and reject unfinished redirect r
         return json(200, { success: true, sessionId });
       }
       if (endpoint === "/api/uploadBatch") {
+        if (heldUpload) {
+          const held = heldUpload; heldUpload = undefined;
+          held.entered(); await held.released;
+        }
         uploads++;
         const catalog = catalogs.get(payload.driveId)!;
         const receipts = payload.files.map((file: any) => {
@@ -108,18 +116,27 @@ test("real one-shot CLI commands exit naturally and reject unfinished redirect r
         analysisRequests.push({ sessionId: payload.sessionId, completedCount: completed.length });
         return json(200, { success: true, message: "Duplicate and cleanup analysis queued. File operations require approval." });
       }
-      if (endpoint === "/api/pollPendingJobs") return json(200, queuedScanJob && ["approved", "queued", "running"].includes(queuedScanJob.status) ? [queuedScanJob] : []);
+      if (endpoint === "/api/pollPendingJobs") {
+        if (queuedScanJob) scanJobs.set(queuedScanJob._id, queuedScanJob);
+        return json(200, queuedScanJob && ["approved", "queued", "running"].includes(queuedScanJob.status) ? [queuedScanJob] : []);
+      }
       if (endpoint === "/api/updateJobStatus") {
-        if (!queuedScanJob || payload.jobId !== queuedScanJob._id || typeof payload.claimToken !== "string")
+        jobUpdates.push(payload);
+        const job = scanJobs.get(payload.jobId);
+        if (!job || typeof payload.claimToken !== "string")
           return json(200, { claimed: false, reason: "Unknown synthetic job" });
         if (payload.status === "running") {
-          if (queuedScanJob.status === "approved") { queuedScanJob.status = "running"; queuedScanJob.claimToken = payload.claimToken; }
-          else if (queuedScanJob.status !== "running" || queuedScanJob.claimToken !== payload.claimToken)
+          if (rejectScanClaim) return json(200, { claimed: false, reason: "Another synthetic attempt won the claim" });
+          if (["approved", "queued"].includes(job.status) || (job.status === "running" && job.leaseExpiresAt <= Date.now())) {
+            job.status = "running"; job.claimToken = payload.claimToken;
+          }
+          else if (job.status !== "running" || job.claimToken !== payload.claimToken)
             return json(200, { claimed: false, reason: "Synthetic lease mismatch" });
+          job.leaseExpiresAt = Date.now() + 120_000;
         } else {
-          if (queuedScanJob.status !== "running" || queuedScanJob.claimToken !== payload.claimToken)
+          if (job.status !== "running" || job.claimToken !== payload.claimToken)
             return json(200, { claimed: false, reason: "Synthetic lease mismatch" });
-          jobReports.push(payload); queuedScanJob.status = payload.status; queuedScanJob.result = payload.result;
+          jobReports.push(payload); job.status = payload.status; job.result = payload.result;
         }
         return json(200, { claimed: true, leaseExpiresAt: Date.now() + 120_000 });
       }
@@ -460,6 +477,135 @@ test("real one-shot CLI commands exit naturally and reject unfinished redirect r
       }
     } finally { await lock.release(); }
     assertLastSuccess(home); assertUnlocked(home);
+  });
+
+  await t.test("a queued scan waits without a lease or failure while another real CLI owns the scanner, then retries successfully", async () => {
+    const name = "busy-scan-job", home = await initialize(name);
+    let entered!: () => void, release!: () => void;
+    const uploadEntered = new Promise<void>(resolve => { entered = resolve; });
+    const uploadReleased = new Promise<void>(resolve => { release = resolve; });
+    heldUpload = { entered, released: uploadReleased };
+    const beforeUpdates = jobUpdates.length, beforeReports = jobReports.length;
+    const activeScan = agent(home, ["scan", "--path", path.dirname(media), "--full-hash"]);
+    try {
+      await Promise.race([uploadEntered, activeScan.then(result => { throw new Error(`Scan exited before holding the mutex: ${result.output}`); })]);
+      const lockPath = path.join(home, "driveos-scan.lock");
+      const owner = fs.readFileSync(lockPath, "utf8");
+      assert.notEqual(JSON.parse(owner).pid, process.pid, "The scan lock belongs to the other CLI process.");
+      for (const status of ["approved", "queued", "running"]) {
+        queuedScanJob = { _id: `scan-job-waits-for-local-owner-${status}`, action: "scan", status, machineId: `machine-${name}`,
+          ...(status === "running" ? { claimToken: "expired-synthetic-owner-token", leaseExpiresAt: Date.now() - 1 } : {}),
+          result: { rootPath: path.dirname(media), analyzeAfterScan: true } };
+        const unchanged = structuredClone(queuedScanJob);
+        const deferred = await agent(home, ["run-jobs"]);
+        assert.equal(deferred.code, 0, deferred.output);
+        assert.match(deferred.output, /\[Scan Deferred\]/);
+        assert.match(deferred.output, /remain queued for the next agent poll/);
+        assert.doesNotMatch(deferred.output, /Queue is idle|\[Agent Execution Error\]/);
+        assert.deepEqual(queuedScanJob, unchanged);
+        assert.equal(jobUpdates.length, beforeUpdates, "Busy scans must defer before claiming or reporting the remote job.");
+        assert.equal(jobReports.length, beforeReports);
+        assert.equal(fs.readFileSync(lockPath, "utf8"), owner, "A deferred job cannot replace or release the current owner's mutex.");
+        assert.deepEqual(fs.readdirSync(path.join(home, "jobs")).filter(file => file.endsWith(".lock")), []);
+      }
+      release();
+      const ownerFinished = await activeScan;
+      assert.equal(ownerFinished.code, 0, ownerFinished.output);
+      assertUnlocked(home);
+      const retry = await agent(home, ["run-jobs"]);
+      assert.equal(retry.code, 0, retry.output);
+      assert.equal(queuedScanJob.status, "completed");
+      assert.equal(jobReports.length, beforeReports + 1);
+      assert.equal(jobReports.at(-1).status, "completed");
+      assert.deepEqual(jobUpdates.slice(beforeUpdates).map(update => update.status), ["running", "completed"]);
+      assert.notEqual(queuedScanJob.claimToken, "expired-synthetic-owner-token");
+      assertMetadata(name); assertUnlocked(home);
+      assert.equal(crypto.createHash("sha256").update(fs.readFileSync(filename)).digest("hex"), fullHash);
+    } finally {
+      heldUpload = undefined; release();
+      await activeScan;
+      queuedScanJob = undefined;
+    }
+  });
+
+  await t.test("independent job executors serialize different approved scan jobs on the same local mutex", async () => {
+    const name = "two-scan-job-workers", home = await initialize(name);
+    const configPath = path.join(home, "driveos-config.json");
+    fs.writeFileSync(configPath, JSON.stringify({ ...JSON.parse(fs.readFileSync(configPath, "utf8")), fullHash: true }));
+    const firstJob = { _id: "scan-job-worker-a", action: "scan", status: "approved", machineId: `machine-${name}`,
+      result: { rootPath: path.dirname(media), analyzeAfterScan: true } };
+    const secondJob = { ...firstJob, _id: "scan-job-worker-b" };
+    let entered!: () => void, release!: () => void;
+    const uploadEntered = new Promise<void>(resolve => { entered = resolve; });
+    const uploadReleased = new Promise<void>(resolve => { release = resolve; });
+    heldUpload = { entered, released: uploadReleased };
+    queuedScanJob = firstJob;
+    const beforeUpdates = jobUpdates.length;
+    const firstWorker = agent(home, ["run-jobs"]);
+    try {
+      await Promise.race([uploadEntered, firstWorker.then(result => { throw new Error(`Worker exited before holding the mutex: ${result.output}`); })]);
+      assert.equal(firstJob.status, "running");
+      const owner = fs.readFileSync(path.join(home, "driveos-scan.lock"), "utf8");
+      queuedScanJob = secondJob;
+      const secondWorker = await agent(home, ["run-jobs"]);
+      assert.equal(secondWorker.code, 0, secondWorker.output);
+      assert.match(secondWorker.output, /\[Scan Deferred\]/);
+      assert.equal(secondJob.status, "approved");
+      assert.equal(jobUpdates.slice(beforeUpdates).some(update => update.jobId === secondJob._id), false);
+      assert.equal(fs.readFileSync(path.join(home, "driveos-scan.lock"), "utf8"), owner);
+      release();
+      const firstFinished = await firstWorker;
+      assert.equal(firstFinished.code, 0, firstFinished.output);
+      assert.equal(firstJob.status, "completed");
+      assert.equal(secondJob.status, "approved");
+      const retried = await agent(home, ["run-jobs"]);
+      assert.equal(retried.code, 0, retried.output);
+      assert.equal(secondJob.status, "completed");
+      assert.equal(jobUpdates.slice(beforeUpdates).filter(update => update.status === "failed").length, 0);
+      for (const job of [firstJob, secondJob])
+        assert.deepEqual(jobUpdates.slice(beforeUpdates).filter(update => update.jobId === job._id).map(update => update.status), ["running", "completed"]);
+      const alreadyFinished = await agent(home, ["run-jobs"]);
+      assert.equal(alreadyFinished.code, 0, alreadyFinished.output);
+      assert.equal(jobUpdates.length, beforeUpdates + 4, "Finished jobs must not claim or execute again.");
+      assertMetadata(name); assertUnlocked(home);
+    } finally {
+      heldUpload = undefined; release();
+      await firstWorker;
+      queuedScanJob = undefined;
+    }
+  });
+
+  await t.test("rejected or unavailable scan-job claims release both mutexes without failing unclaimed work", async () => {
+    const name = "scan-job-claim-retry", home = await initialize(name);
+    queuedScanJob = { _id: "scan-job-claim-retry", action: "scan", status: "approved", machineId: `machine-${name}`,
+      result: { rootPath: path.dirname(media), analyzeAfterScan: true } };
+    const beforeReports = jobReports.length;
+    try {
+      rejectScanClaim = true;
+      const rejected = await agent(home, ["run-jobs"]);
+      assert.equal(rejected.code, 0, rejected.output);
+      assert.match(rejected.output, /already claimed or completed/);
+      assert.equal(queuedScanJob.status, "approved");
+      assert.equal(jobReports.length, beforeReports);
+      assertUnlocked(home);
+      assert.deepEqual(fs.readdirSync(path.join(home, "jobs")).filter(file => file.endsWith(".lock")), []);
+      rejectScanClaim = false;
+      failureEndpoint = "/api/updateJobStatus"; failureStatus = 500;
+      const unavailable = await agent(home, ["run-jobs"]);
+      assert.equal(unavailable.code, 0, unavailable.output);
+      assert.equal(queuedScanJob.status, "approved");
+      assert.equal(jobReports.length, beforeReports);
+      assertUnlocked(home);
+      assert.deepEqual(fs.readdirSync(path.join(home, "jobs")).filter(file => file.endsWith(".lock")), []);
+      failureEndpoint = undefined;
+      const retry = await agent(home, ["run-jobs"]);
+      assert.equal(retry.code, 0, retry.output);
+      assert.equal(queuedScanJob.status, "completed");
+      assert.equal(jobReports.length, beforeReports + 1);
+      assertUnlocked(home);
+    } finally {
+      rejectScanClaim = false; failureEndpoint = undefined; queuedScanJob = undefined;
+    }
   });
 
   await t.test("a resident scheduler stays alive after a partial first attempt without a sticky failure exit code", async () => {
