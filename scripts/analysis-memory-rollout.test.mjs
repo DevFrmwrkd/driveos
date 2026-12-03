@@ -209,12 +209,18 @@ test("direct CLI produces the same release while importing the API has no CLI si
 test("the prepared production artifact passes analysis and cleanup handler regressions", { timeout: 180_000 }, () => {
   const environment = { ...process.env };
   for (const key of Object.keys(environment)) if (/^(CONVEX_|NEXT_PUBLIC_|DRIVEOS_|AUTH_|RESEND_|NODE_OPTIONS$)/i.test(key)) delete environment[key];
+  delete environment.NODE_TEST_CONTEXT;
   environment.DRIVEOS_TEST_BACKEND_ROOT = prepared;
-  execFileSync(process.execPath, ["--test",
+  const report = execFileSync(process.execPath, ["--test", "--test-reporter=tap",
     "scripts/analysis-workspace.test.mjs", "scripts/recommendation-bounds.test.mjs",
     "rollouts/catalog-analysis-memory/tests/catalog-analysis.test.mjs",
     "rollouts/catalog-analysis-memory/tests/keep-copy-safety.test.mjs"], {
     cwd: repository, env: environment, windowsHide: true, timeout: 170_000,
-    stdio: ["ignore", "pipe", "pipe"], maxBuffer: 4 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", maxBuffer: 4 * 1024 * 1024,
   });
+  const totals = Object.fromEntries([...report.matchAll(/^# (tests|fail|skipped|cancelled) (\d+)\r?$/gm)].map(match => [match[1], Number(match[2])]));
+  assert.ok(totals.tests >= 81, "The child runner must execute the complete handler suite");
+  assert.equal(totals.fail, 0);
+  assert.equal(totals.skipped, 0);
+  assert.equal(totals.cancelled, 0);
 });
