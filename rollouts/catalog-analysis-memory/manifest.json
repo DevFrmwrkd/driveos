@@ -6,7 +6,7 @@
   "baseProfilePatchSha256": "b2d2c5133e6c074041be416b87b67f85c0addfbcc0855dcb81ee77f3941cce76",
   "deploymentReady": false,
   "requiresFreshBaselineVerification": true,
-  "patchSha256": "b581b0666531cbe12a0268331915829614f21a4481f7076d6129beccee54b7d1",
+  "patchSha256": "3e0670fd0b6460a8ba5f81e4e3fc2dca7b9c87aeb2bfb5a9325e681b88a0fd0c",
   "baselineEvidenceSha256": "27d7367a663dab105f0d383c0db94457e216844fb1c6c74e67e4974d9d6dc97e",
   "changedFiles": [
     {
@@ -32,7 +32,7 @@
     {
       "path": "convex/recommendations.ts",
       "beforeSha256": "8136061a7b276ab3694dad7fdde4266a97751848571e28d45d92fb468d18bdc3",
-      "afterSha256": "fc69b3c704a7374cd47a02e31d42cfbe2264d0124d17b709d42e14e64dbf063a"
+      "afterSha256": "4c006fe58a0085fa7cc20d6088884732f498dba5f918fda63f1d254daad22ee3"
     },
     {
       "path": "convex/scans.ts",
@@ -44,5 +44,18 @@
       "beforeSha256": "bdfbb4a528d09a06c3261cc2d5422344cfa9ab5e6062fb16861d5d2b680aa7f6",
       "afterSha256": "8c587b310813cb42f7260bd3f6d51292054fc86ed3db1b36843fa6c276965c08"
     }
-  ]
+  ],
+  "previousArtifact": {
+    "reference": "https://github.com/DevFrmwrkd/driveos/pull/73",
+    "sourceCommit": "479b7ac",
+    "patchSha256": "b581b0666531cbe12a0268331915829614f21a4481f7076d6129beccee54b7d1",
+    "productionModuleCount": 55,
+    "moduleSetSha256": "213d2f84389d5449ac24fb8083c6560721ee01ddeb6c3bc468d248244423ccd1",
+    "verifiedAt": "2026-12-03T10:55:18.202Z",
+    "scope": "production root modules only",
+    "matchingModuleCount": 55,
+    "sdkVersion": "1.40.0",
+    "runtimeConfigurationUnchanged": true,
+    "requiresFreshComparisonBeforeDeployment": true
+  }
 }
