@@ -978,22 +978,26 @@ export default function DashboardDraft({
                     <span
                       className={
                         s.timelineMark +
-                        (event.kind === "scan_partial"
+                        (["scan_partial", "scan_failed"].includes(event.kind)
                           ? " " + s.timelineWarning
                           : event.kind === "scan_started"
                             ? " " + s.timelineRunning
-                            : "")
+                            : event.kind === "scan_completed"
+                              ? ""
+                              : " " + s.timelineNeutral)
                       }
                     >
                       <Icon
                         name={
-                          event.kind === "scan_partial"
+                          ["scan_partial", "scan_failed"].includes(event.kind)
                             ? "warning"
                             : event.kind === "scan_started"
                               ? "refresh"
                               : event.kind === "queue_cleared"
                                 ? "archive"
-                                : "check"
+                                : event.kind === "scan_completed"
+                                  ? "check"
+                                  : "activity"
                         }
                         size={13}
                       />
