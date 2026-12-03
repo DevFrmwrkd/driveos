@@ -2264,3 +2264,23 @@
     scroll-behavior: auto !important;
   }
 }
+
+/* Reuse the production overview within the shared V2 workspace navigation. */
+.shell.embedded {
+  display: block;
+  min-height: 0;
+  padding: 32px;
+}
+.embedded .main {
+  padding: 0;
+  max-width: none;
+}
+.embedded .pageHeading {
+  margin-top: 0;
+}
+
+@media (max-width: 720px) {
+  .shell.embedded {
+    padding: 20px 16px;
+  }
+}

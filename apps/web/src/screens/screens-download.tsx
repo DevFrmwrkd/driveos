@@ -23,7 +23,7 @@ function detectOS(): "mac" | "win" | "other" {
 
 const STEPS = [
   "Install and open the DriveOS Agent on your editing machine.",
-  "In the dashboard, go to Settings → Devices and create a connect token.",
+  "In the dashboard, go to Settings → Machines / Agents and create a connect token.",
   "Paste the token into the app to link this machine to your workspace.",
   "Pick the drives to track — DriveOS indexes file metadata, never your footage.",
 ];

@@ -142,14 +142,14 @@ type AnyRecord = Record<string, any>;
   // ============================================================
   //  PROJECT DETAIL
   // ============================================================
-  function ProjectDetail({ params, go, toast, requestAnalysis, actionBusy }: ScreenProps) {
+  function ProjectDetail({ params, go, toast, requestAnalysis, actionBusy, tenantId }: ScreenProps) {
     const catalog = useQuery(api.files.list, { projectId: params.id, limit: 200 });
     const [modal, setModal] = React.useState<"archive" | "location" | null>(null);
     const p = DB.projectById[params.id];
     if (!p) return <div className="page-inner"><div className="card card-pad muted">Project not found.</div></div>;
     const owner = DB.teamById[p.owner] || { name: p.owner || "Unassigned" };
     const status = PROJ_STATUS[p.status] || { label: p.status, cls: "" };
-    const files = (catalog || []).filter((f: any) => !f.deletedAt);
+    const files = (catalog || []).filter((f: any) => !f.deletedAt && (!tenantId || f.tenantId === tenantId));
     const bytes = files.reduce((sum: number, file: any) => sum + file.sizeBytes, 0);
     const groups = groupCatalogFiles(files, (file) => file.classification || "UNKNOWN");
     const setupJob = DB.jobs.find((job) => job.action === "create_folder_structure" && job.result?.projectId === p.id);

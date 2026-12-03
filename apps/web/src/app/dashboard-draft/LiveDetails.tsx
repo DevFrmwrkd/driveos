@@ -16,6 +16,7 @@ export type LiveDetailsProps = {
   onRequestScans: () => void;
   onRequestAnalysis: () => void;
   onNavigate: (panel: string) => void;
+  onWorkspaceNavigate?: (screen: string) => void;
 };
 
 const numbers = new Intl.NumberFormat("en-US");
@@ -79,6 +80,7 @@ export default function LiveDetails({
   onRequestScans,
   onRequestAnalysis,
   onNavigate,
+  onWorkspaceNavigate,
 }: LiveDetailsProps) {
   const agentById = new Map(data.agents.map((agent) => [agent.id, agent]));
   const driveById = new Map(data.drives.map((drive) => [drive.id, drive]));
@@ -406,13 +408,28 @@ export default function LiveDetails({
               Your workspace role cannot request analysis.
             </p>
           ) : null}
-          <a
-            className={s.textButton}
-            href={panel === "cleanup" ? "/#cleanup" : "/#duplicates"}
-          >
-            Open {panel === "cleanup" ? "cleanup" : "duplicate review"} in V1
-            <Icon name="external" size={14} />
-          </a>
+          {onWorkspaceNavigate ? (
+            <button
+              type="button"
+              className={s.textButton}
+              onClick={() =>
+                onWorkspaceNavigate(
+                  panel === "cleanup" ? "cleanup" : "duplicates",
+                )
+              }
+            >
+              Open {panel === "cleanup" ? "cleanup" : "duplicate review"}
+              <Icon name="external" size={14} />
+            </button>
+          ) : (
+            <a
+              className={s.textButton}
+              href={panel === "cleanup" ? "/#cleanup" : "/#duplicates"}
+            >
+              Open {panel === "cleanup" ? "cleanup" : "duplicate review"} in V1
+              <Icon name="external" size={14} />
+            </a>
+          )}
         </>
       ) : null}
 
@@ -663,10 +680,21 @@ export default function LiveDetails({
             overview. Open the archive workflow to review live eligibility and
             approvals.
           </div>
-          <a className={`${s.outlineButton} ${s.fullWidth}`} href="/#archive">
-            Open archive in V1
-            <Icon name="external" size={16} />
-          </a>
+          {onWorkspaceNavigate ? (
+            <button
+              type="button"
+              className={`${s.outlineButton} ${s.fullWidth}`}
+              onClick={() => onWorkspaceNavigate("archive")}
+            >
+              Open archive
+              <Icon name="external" size={16} />
+            </button>
+          ) : (
+            <a className={`${s.outlineButton} ${s.fullWidth}`} href="/#archive">
+              Open archive in V1
+              <Icon name="external" size={16} />
+            </a>
+          )}
         </>
       ) : null}
     </>

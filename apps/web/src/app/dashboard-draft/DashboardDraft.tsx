@@ -102,6 +102,10 @@ function CapacityBar({ drive }: { drive: Drive }) {
 type Props = {
   data: DashboardModel;
   mode: "live";
+  embedded?: boolean;
+  initialPanel?: "scan" | null;
+  scanRequestKey?: number;
+  onNavigate?: (screen: string, params?: { id?: string }) => void;
   canRequest?: boolean;
   onRequestScans?: (ids: string[]) => Promise<string>;
   onRequestAnalysis?: () => Promise<string>;
@@ -109,6 +113,10 @@ type Props = {
 };
 export default function DashboardDraft({
   data,
+  embedded = false,
+  initialPanel = null,
+  scanRequestKey = 0,
+  onNavigate,
   canRequest = false,
   onRequestScans,
   onRequestAnalysis,
@@ -125,7 +133,7 @@ export default function DashboardDraft({
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState("");
   const actionPending = useRef(false);
-  const [panel, setPanel] = useState<Panel>(null);
+  const [panel, setPanel] = useState<Panel>(initialPanel);
   const [filter, setFilter] = useState<DriveFilter>("all");
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState("used");
@@ -140,6 +148,9 @@ export default function DashboardDraft({
   const drivesSection = useRef<HTMLElement>(null);
 
   useEffect(() => {
+    if (initialPanel) setPanel(initialPanel);
+  }, [initialPanel, scanRequestKey]);
+  useEffect(() => {
     setActionError("");
     if (panel && !dialog.current?.open) dialog.current?.showModal();
     if (!panel && dialog.current?.open) dialog.current.close();
@@ -150,6 +161,7 @@ export default function DashboardDraft({
     return () => window.clearTimeout(timeout);
   }, [notice]);
   useEffect(() => {
+    if (embedded) return;
     const onKey = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
@@ -162,7 +174,7 @@ export default function DashboardDraft({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [embedded]);
 
   const used = DRIVES.reduce((sum, drive) => sum + drive.usedTB, 0);
   const capacity = DRIVES.reduce((sum, drive) => sum + drive.capacityTB, 0);
@@ -198,7 +210,9 @@ export default function DashboardDraft({
         completed: "Analysis completed",
       }[analysis.status];
   const analysisDetail = analysis.resultsCurrent
-    ? "View the current duplicate and cleanup results in V1."
+    ? onNavigate
+      ? "Review the current duplicate and cleanup results in this workspace."
+      : "View the current duplicate and cleanup results in V1."
     : analysis.status === "failed"
       ? "The last analysis attempt failed. Open details to review the error."
       : analysis.status === "running" || analysis.status === "queued"
@@ -250,6 +264,10 @@ export default function DashboardDraft({
     setActiveNav(id);
     setMobileMenu(false);
     if (id === "cleanup" || id === "archive" || id === "duplicates") {
+      if (onNavigate) {
+        onNavigate(id);
+        return;
+      }
       window.location.assign("/#" + id);
       return;
     }
@@ -290,146 +308,161 @@ export default function DashboardDraft({
   }
 
   return (
-    <div className={s.shell}>
-      <a href="#overview" className={s.skip}>
-        Skip to dashboard
-      </a>
-      <aside className={s.sidebar + (mobileMenu ? " " + s.sidebarOpen : "")}>
-        <a
-          className={s.brand}
-          href="#overview"
-          onClick={() => navigate("overview")}
-        >
-          <DriveOSMark />
-          <span>
-            Drive<span className={s.brandOS}>OS</span>
-            <small>STORAGE, IN ORDER.</small>
-          </span>
-        </a>
-        <div className={s.workspace}>
-          <span className={s.workspaceAvatar}>
-            {data.workspaceName.slice(0, 1)}
-          </span>
-          <span>
-            <strong>{data.workspaceName}</strong>
-            <small>Team workspace</small>
-          </span>
-          <span className={s.workspaceGlyph}>⌘</span>
-        </div>
-        <div className={s.navLabel}>WORKSPACE</div>
-        <nav aria-label="Main navigation">
-          {(
-            [
-              ["overview", "grid", "Overview"],
-              ["drives", "drive", "Drives"],
-              ["activity", "activity", "Activity"],
-              ["agents", "agents", "Agents"],
-            ] as [string, IconName, string][]
-          ).map(([id, icon, label]) => (
-            <button
-              key={id}
-              className={
-                s.navItem + (activeNav === id ? " " + s.navActive : "")
-              }
-              aria-current={activeNav === id ? "page" : undefined}
-              onClick={() => navigate(id)}
-            >
-              <Icon name={icon} size={18} />
-              <span>{label}</span>
-              {id === "drives" ? (
-                <span className={s.navCount}>{DRIVES.length}</span>
-              ) : null}
-              {id === "agents" ? <span className={s.onlineDot} /> : null}
-            </button>
-          ))}
-        </nav>
-        <div className={s.navLabel}>MAINTENANCE</div>
-        <nav aria-label="Maintenance navigation">
-          {(
-            [
-              ["duplicates", "copy", "Duplicates"],
-              ["cleanup", "broom", "Cleanup"],
-              ["archive", "archive", "Archive"],
-            ] as [string, IconName, string][]
-          ).map(([id, icon, label]) => (
-            <button key={id} className={s.navItem} onClick={() => navigate(id)}>
-              <Icon name={icon} size={18} />
-              <span>{label}</span>
-            </button>
-          ))}
-        </nav>
-        <div className={s.sidebarBottom}>
-          <button className={s.agentHealth} onClick={() => setPanel("agents")}>
-            <span className={s.onlineDot} />
-            <span>
-              <strong>{freshAgents.length} agents seen recently</strong>
-              <small>Based on recent agent registrations</small>
-            </span>
-            <Icon name="chevron" size={15} />
-          </button>
-          <button
-            className={s.historyButton}
-            onClick={() => setPanel("history")}
+    <div className={s.shell + (embedded ? " " + s.embedded : "")}>
+      {!embedded ? (
+        <>
+          <a href="#overview" className={s.skip}>
+            Skip to dashboard
+          </a>
+          <aside
+            className={s.sidebar + (mobileMenu ? " " + s.sidebarOpen : "")}
           >
-            <Icon name="clock" size={17} />
-            Job history
-            <Icon name="chevron" size={14} />
-          </button>
-          <div className={s.profile}>
-            <span className={s.avatar}>{data.member.initials}</span>
-            <span>
-              <strong>{data.member.name}</strong>
-              <small>{data.member.role.replaceAll("_", " ")}</small>
-            </span>
-            <button
-              className={s.iconButton}
-              aria-label="Sign out"
-              onClick={() => {
-                void onSignOut?.().catch(() =>
-                  setNotice("Sign out failed. Please retry."),
-                );
-              }}
+            <a
+              className={s.brand}
+              href="#overview"
+              onClick={() => navigate("overview")}
             >
-              <Icon name="external" size={15} />
-            </button>
-          </div>
-        </div>
-      </aside>
-
-      <div className={s.mainShell}>
-        <header className={s.topbar}>
-          <button
-            className={s.mobileToggle}
-            aria-label="Toggle navigation"
-            aria-expanded={mobileMenu}
-            onClick={() => setMobileMenu((value) => !value)}
-          >
-            <Icon name="menu" />
-          </button>
-          <div className={s.breadcrumb}>
-            Workspace <Icon name="chevron" size={13} />
-            <strong>Overview</strong>
-          </div>
-          <div className={s.topActions}>
-            <span className={s.previewTag}>
-              <span />
-              V2 <b>Live workspace</b>
-            </span>
-            <a className={s.textButton} href="/">
-              Open V1 <Icon name="external" size={13} />
+              <DriveOSMark />
+              <span>
+                Drive<span className={s.brandOS}>OS</span>
+                <small>STORAGE, IN ORDER.</small>
+              </span>
             </a>
-            <span className={s.topDivider} />
+            <div className={s.workspace}>
+              <span className={s.workspaceAvatar}>
+                {data.workspaceName.slice(0, 1)}
+              </span>
+              <span>
+                <strong>{data.workspaceName}</strong>
+                <small>Team workspace</small>
+              </span>
+              <span className={s.workspaceGlyph}>⌘</span>
+            </div>
+            <div className={s.navLabel}>WORKSPACE</div>
+            <nav aria-label="Main navigation">
+              {(
+                [
+                  ["overview", "grid", "Overview"],
+                  ["drives", "drive", "Drives"],
+                  ["activity", "activity", "Activity"],
+                  ["agents", "agents", "Agents"],
+                ] as [string, IconName, string][]
+              ).map(([id, icon, label]) => (
+                <button
+                  key={id}
+                  className={
+                    s.navItem + (activeNav === id ? " " + s.navActive : "")
+                  }
+                  aria-current={activeNav === id ? "page" : undefined}
+                  onClick={() => navigate(id)}
+                >
+                  <Icon name={icon} size={18} />
+                  <span>{label}</span>
+                  {id === "drives" ? (
+                    <span className={s.navCount}>{DRIVES.length}</span>
+                  ) : null}
+                  {id === "agents" ? <span className={s.onlineDot} /> : null}
+                </button>
+              ))}
+            </nav>
+            <div className={s.navLabel}>MAINTENANCE</div>
+            <nav aria-label="Maintenance navigation">
+              {(
+                [
+                  ["duplicates", "copy", "Duplicates"],
+                  ["cleanup", "broom", "Cleanup"],
+                  ["archive", "archive", "Archive"],
+                ] as [string, IconName, string][]
+              ).map(([id, icon, label]) => (
+                <button
+                  key={id}
+                  className={s.navItem}
+                  onClick={() => navigate(id)}
+                >
+                  <Icon name={icon} size={18} />
+                  <span>{label}</span>
+                </button>
+              ))}
+            </nav>
+            <div className={s.sidebarBottom}>
+              <button
+                className={s.agentHealth}
+                onClick={() => setPanel("agents")}
+              >
+                <span className={s.onlineDot} />
+                <span>
+                  <strong>{freshAgents.length} agents seen recently</strong>
+                  <small>Based on recent agent registrations</small>
+                </span>
+                <Icon name="chevron" size={15} />
+              </button>
+              <button
+                className={s.historyButton}
+                onClick={() => setPanel("history")}
+              >
+                <Icon name="clock" size={17} />
+                Job history
+                <Icon name="chevron" size={14} />
+              </button>
+              <div className={s.profile}>
+                <span className={s.avatar}>{data.member.initials}</span>
+                <span>
+                  <strong>{data.member.name}</strong>
+                  <small>{data.member.role.replaceAll("_", " ")}</small>
+                </span>
+                <button
+                  className={s.iconButton}
+                  aria-label="Sign out"
+                  onClick={() => {
+                    void onSignOut?.().catch(() =>
+                      setNotice("Sign out failed. Please retry."),
+                    );
+                  }}
+                >
+                  <Icon name="external" size={15} />
+                </button>
+              </div>
+            </div>
+          </aside>
+        </>
+      ) : null}
+
+      <div className={embedded ? undefined : s.mainShell}>
+        {!embedded ? (
+          <header className={s.topbar}>
             <button
-              className={s.iconButton}
-              aria-label="View notifications"
-              onClick={() => setPanel("notifications")}
+              className={s.mobileToggle}
+              aria-label="Toggle navigation"
+              aria-expanded={mobileMenu}
+              onClick={() => setMobileMenu((value) => !value)}
             >
-              <Icon name="bell" size={19} />
-              <i />
+              <Icon name="menu" />
             </button>
-            <span className={s.avatarSmall}>{data.member.initials}</span>
-          </div>
-        </header>
+            <div className={s.breadcrumb}>
+              Workspace <Icon name="chevron" size={13} />
+              <strong>Overview</strong>
+            </div>
+            <div className={s.topActions}>
+              <span className={s.previewTag}>
+                <span />
+                V2 <b>Live workspace</b>
+              </span>
+              <a className={s.textButton} href="/">
+                Open V1 <Icon name="external" size={13} />
+              </a>
+              <span className={s.topDivider} />
+              <button
+                className={s.iconButton}
+                aria-label="View notifications"
+                onClick={() => setPanel("notifications")}
+              >
+                <Icon name="bell" size={19} />
+                <i />
+              </button>
+              <span className={s.avatarSmall}>{data.member.initials}</span>
+            </div>
+          </header>
+        ) : null}
 
         <main className={s.main} id="overview">
           <div className={s.pageHeading}>
@@ -787,7 +820,7 @@ export default function DashboardDraft({
                       placeholder="Find a drive..."
                       aria-label="Search drives"
                     />
-                    <kbd>⌘ K</kbd>
+                    {!embedded && <kbd>⌘ K</kbd>}
                   </label>
                   <label className={s.sortControl}>
                     <span className={s.srOnly}>Sort drives</span>
@@ -1123,6 +1156,14 @@ export default function DashboardDraft({
                 setActionError("");
                 setPanel(next);
               }}
+              onWorkspaceNavigate={
+                onNavigate
+                  ? (screen) => {
+                      setPanel(null);
+                      onNavigate(screen);
+                    }
+                  : undefined
+              }
             />
           </div>
           <div className={s.drawerFoot}>
