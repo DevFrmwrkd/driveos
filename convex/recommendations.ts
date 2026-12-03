@@ -1,9 +1,11 @@
-import { v } from "convex/values";
-import { internalAction, internalMutation, internalQuery, mutation, query } from "./_generated/server";
+import { ConvexError, getConvexSize, v } from "convex/values";
+import { internalAction, internalMutation, mutation, query } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { requireMember, inTenant } from "./access";
 import { protectedFile } from "./jobUtils";
 import { cachedAnalysisIsCurrent } from "./catalogAnalysis";
+import { workspaceSettings } from "./settings";
+import { ANALYSIS_PAGE_BYTES, ANALYSIS_PAGE_ROWS, MAX_ANALYSIS_STAGE_BYTES, beginPublication, findEntry, finishPublication, putEntry, requireWorkspace } from "./analysisWorkspace";
 
 // Cleanup screen recommendations. Only "open" recommendations belong here — once
 // a recommendation has been acted on (a cleanup job was created/approved/run) it
@@ -42,290 +44,376 @@ export const get = query({
   },
 });
 
-// Convex documents cap at ~1 MB, so affectedFileIds is truncated for huge
-// recommendations. affectedBytes always reflects the full set; cleanup jobs for
-// capped recommendations process the listed files (recommendations regenerate
-// after every scan, so the remainder surfaces on the next pass).
-const MAX_REC_FILE_IDS = 4000;
+// Keep the existing 4,000-file selection limit, but store IDs in small scratch
+// chunks. A project can have several aggregates without making every catalog
+// page reread/rewrite several hundred kilobytes per project.
+// Recommendations run after duplicate groups publish, so a limit here never
+// fails the run: project suggestions stop after 1,000 projects, an oversized
+// project or file is skipped, and an audit entry reports the project limits.
+export const MAX_REC_FILE_IDS = 4000;
+const IDS_PER_ENTRY = 256;
+export const MAX_REC_PROJECTS = 1000;
+const PROJECT_PAGE_ROWS = 8;
+const DUPLICATE_LOOKUP_ROWS = 32;
+const MAX_LOOKUP_FILE_BYTES = 64 * 1024;
+const MAX_PROJECT_BYTES = 16 * 1024;
+const MAX_OPEN_CLUSTER_ROWS = 1000;
+const PUBLICATION_HEADROOM_BYTES = 128 * 1024;
+const OVERSIZED = Symbol("oversized"); // A project or file above its metadata limit.
+const recRefs = () => (internal as any).recommendations;
+const workspaceRefs = () => (internal as any).analysisWorkspace;
+const stepArgs = { workspaceId: v.string(), sequence: v.number() };
 
-interface FileAggregate {
-  fileIds: string[];
-  totalBytes: number;
-  count: number;
+type Aggregate = { count: number; totalBytes: number; selectedCount: number; selectedBytes: number };
+type AggregateEdit = { key: string; value: Aggregate; chunks: Map<number, string[]> };
+const emptyAggregate = (): Aggregate => ({ count: 0, totalBytes: 0, selectedCount: 0, selectedBytes: 0 });
+const aggregateKey = (kind: string, projectId: string) => `${kind}:${projectId}`;
+
+async function readAggregate(ctx: any, work: any, key: string): Promise<Aggregate> {
+  return (await findEntry(ctx, String(work._id), "rec-aggregate", key))?.value ?? emptyAggregate();
 }
 
-function newAggregate(): FileAggregate {
-  return { fileIds: [], totalBytes: 0, count: 0 };
+async function editAggregate(ctx: any, work: any, edits: Map<string, AggregateEdit>, key: string): Promise<AggregateEdit> {
+  let edit = edits.get(key);
+  if (!edit) {
+    edit = { key, value: await readAggregate(ctx, work, key), chunks: new Map() };
+    edits.set(key, edit);
+  }
+  return edit;
 }
 
-function addToAggregate(agg: FileAggregate, fileId: string, sizeBytes: number) {
-  if (agg.fileIds.length < MAX_REC_FILE_IDS) agg.fileIds.push(fileId);
-  agg.totalBytes += sizeBytes;
-  agg.count++;
+async function addFile(ctx: any, work: any, edits: Map<string, AggregateEdit>, key: string, file: any, select = true) {
+  if (!Number.isFinite(file.sizeBytes) || file.sizeBytes < 0) return; // A malformed size cannot be suggested.
+  const edit = await editAggregate(ctx, work, edits, key);
+  edit.value.count++;
+  edit.value.totalBytes += file.sizeBytes;
+  if (!select || edit.value.selectedCount >= MAX_REC_FILE_IDS) return;
+  const chunk = Math.floor(edit.value.selectedCount / IDS_PER_ENTRY);
+  let ids = edit.chunks.get(chunk);
+  if (!ids) {
+    ids = ((await findEntry(ctx, String(work._id), "rec-ids", `${key}:${chunk}`))?.value ?? []) as string[];
+    edit.chunks.set(chunk, ids);
+  }
+  ids.push(String(file._id));
+  edit.value.selectedCount++;
+  edit.value.selectedBytes += file.sizeBytes;
 }
 
-// Generation runs per tenant (internal): page that tenant's catalog, reduce to
-// per-category/per-project aggregates, then write through one small mutation.
-export const generateRecommendations = internalAction({
-  args: { tenantId: v.string(), maxFiles: v.optional(v.number()) },
-  handler: async (ctx, args): Promise<{ success: boolean; count: number }> => {
-    const timestamp = Date.now();
-    const settings = await ctx.runQuery(internal.settings.forAnalysis, { tenantId: args.tenantId });
-    const allProjects: any[] = await ctx.runQuery(internal.recommendations.listProjectsForAnalysis, { tenantId: args.tenantId });
-    const projectRules = new Map(allProjects.map(p => [String(p._id), p.cleanupRules]));
+async function flushAggregates(ctx: any, work: any, edits: Map<string, AggregateEdit>) {
+  for (const edit of edits.values()) {
+    for (const [chunk, ids] of edit.chunks) await putEntry(ctx, work, "rec-ids", `${edit.key}:${chunk}`, ids);
+    await putEntry(ctx, work, "rec-aggregate", edit.key, edit.value);
+  }
+}
 
-    const cache = newAggregate();
-    const proxiesByProject = new Map<string, FileAggregate>();
-    const filesByProject = new Map<string, FileAggregate>();
-    const localFinalsByProject = new Map<string, FileAggregate>();
-    const cloudFinalCountByProject = new Map<string, number>();
-    const liveFiles = new Map<string, any>();
+async function selectedIds(ctx: any, work: any, key: string, aggregate: Aggregate): Promise<string[]> {
+  const ids: string[] = [];
+  for (let chunk = 0; chunk < Math.ceil(aggregate.selectedCount / IDS_PER_ENTRY); chunk++) {
+    const row = await findEntry(ctx, String(work._id), "rec-ids", `${key}:${chunk}`);
+    if (!row || !Array.isArray(row.value)) throw new ConvexError("Recommendation staging is incomplete. No complete results were published.");
+    ids.push(...row.value);
+  }
+  if (ids.length !== aggregate.selectedCount || ids.length > MAX_REC_FILE_IDS) throw new ConvexError("Recommendation staging exceeded its file-selection limit.");
+  return ids;
+}
 
-    const byProject = (map: Map<string, FileAggregate>, projectId: string) => {
-      let agg = map.get(projectId);
-      if (!agg) {
-        agg = newAggregate();
-        map.set(projectId, agg);
-      }
-      return agg;
-    };
+async function controlFor(ctx: any, work: any) {
+  const row = await findEntry(ctx, String(work._id), "control", "recommendations");
+  if (!row) throw new ConvexError("Recommendation analysis is not initialized.");
+  return row.value;
+}
 
-    let cursor: string | null = null;
-    let filesRead = 0;
-    while (true) {
-      const page: any = await ctx.runQuery(internal.files.pageForAnalysis, {
-        tenantId: args.tenantId,
-        cursor,
-        numItems: 1000,
-      });
-      filesRead += page.files.length;
-      if (args.maxFiles !== undefined && filesRead > args.maxFiles) throw new Error(`Catalog exceeds the explicit analysis limit of ${args.maxFiles} files. No partial recommendations were published.`);
-      for (const f of page.files) {
-        if (f.deletedAt) continue;
-        liveFiles.set(String(f._id), f);
+function progress(work: any, control?: any) {
+  return { sequence: work.sequence, phase: work.phase, filesRead: work.filesRead, count: control?.recommendationCount ?? 0 };
+}
 
-        const rules = projectRules.get(String(f.projectId));
-        if (settings.cleanupRules.cacheDelete && rules?.cacheDelete !== false && !protectedFile(f) && (f.classification === "CACHE" || f.classification === "RENDER_PREVIEW")) {
-          addToAggregate(cache, f._id, f.sizeBytes);
+async function checkpoint(ctx: any, work: any, control: any) {
+  await putEntry(ctx, work, "control", "recommendations", control);
+  work.sequence++;
+  await ctx.db.patch(work._id, { sequence: work.sequence, cursor: work.cursor, filesRead: work.filesRead, phase: work.phase });
+  return progress(work, control);
+}
+
+async function guardedStep(ctx: any, args: { workspaceId: string; sequence: number }) {
+  const work = await requireWorkspace(ctx, args.workspaceId, "recommendations");
+  if (!Number.isSafeInteger(args.sequence) || args.sequence < 0 || args.sequence > work.sequence) throw new ConvexError("Invalid recommendation checkpoint.");
+  return work;
+}
+
+async function stageOutput(ctx: any, work: any, control: any, value: any) {
+  await putEntry(ctx, work, "rec-output", String(control.recommendationCount).padStart(8, "0"), value);
+  control.recommendationCount++;
+}
+
+function selectionNote(aggregate: Aggregate) {
+  return aggregate.count > aggregate.selectedCount
+    ? ` This suggestion lists ${aggregate.selectedCount.toLocaleString()} files; remaining files can be reviewed after the next analysis.` : "";
+}
+
+async function aggregateRecommendation(ctx: any, work: any, key: string) {
+  const aggregate = await readAggregate(ctx, work, key);
+  return { aggregate, affectedFileIds: await selectedIds(ctx, work, key, aggregate), affectedBytes: aggregate.selectedBytes };
+}
+
+export const initRecommendationWorkspace = internalMutation({
+  args: stepArgs,
+  handler: async (ctx, args): Promise<any> => {
+    const work = await guardedStep(ctx, args);
+    const existing = await findEntry(ctx, args.workspaceId, "control", "recommendations");
+    if (existing) return progress(work, existing.value);
+    if (args.sequence !== work.sequence || work.phase !== "collect") throw new ConvexError("Invalid recommendation initialization.");
+    const settings = await workspaceSettings(ctx, work.tenantId);
+    const control = { settings, timestamp: Date.now(), recommendationCount: 0, projectCount: 0,
+      projectCursor: null, projectsOverLimit: false, oversizedProjects: 0, globalsStaged: false, clusterCursor: null, clustersRead: 0,
+      currentClusterId: null, clusterOffset: 0, clusterPageDone: false, outputCursor: null };
+    return checkpoint(ctx, work, control);
+  },
+});
+
+export const collectRecommendationPage = internalMutation({
+  args: stepArgs,
+  handler: async (ctx, args): Promise<any> => {
+    const work = await guardedStep(ctx, args), control = await controlFor(ctx, work);
+    if (args.sequence < work.sequence || work.phase !== "collect") return progress(work, control);
+    const page = await ctx.db.query("files")
+      .withIndex("by_tenant_active", (q: any) => q.eq("tenantId", work.tenantId).eq("deletedAt", undefined))
+      .paginate({ cursor: work.cursor, numItems: ANALYSIS_PAGE_ROWS, maximumRowsRead: ANALYSIS_PAGE_ROWS, maximumBytesRead: ANALYSIS_PAGE_BYTES });
+    if (work.filesRead + page.page.length > work.maxFiles) throw new ConvexError(`Catalog exceeds the explicit analysis limit of ${work.maxFiles} files. No partial recommendations were published.`);
+    const edits = new Map<string, AggregateEdit>(), projects = new Map<string, any>();
+    for (const file of page.page) {
+      if (file.deletedAt !== undefined || file.tenantId !== work.tenantId) continue;
+      let project: any = null;
+      if (file.projectId) {
+        if (!projects.has(file.projectId)) {
+          const id = ctx.db.normalizeId("projects", file.projectId);
+          const candidate = id ? await ctx.db.get(id) : null;
+          // Skip an oversized project and its files rather than apply its
+          // cleanup rules unread. The projects phase reports the skip.
+          projects.set(file.projectId, candidate && getConvexSize(candidate) > MAX_PROJECT_BYTES ? OVERSIZED
+            : candidate?.tenantId === work.tenantId ? candidate : null);
         }
-        if (f.projectId) {
-          addToAggregate(byProject(filesByProject, f.projectId), f._id, f.sizeBytes);
-          if (settings.cleanupRules.proxyDelete && rules?.proxyDelete !== false && !protectedFile(f) && f.classification === "PROXY") {
-            addToAggregate(byProject(proxiesByProject, f.projectId), f._id, f.sizeBytes);
-          }
-          if (f.classification === "EXPORT_FINAL") {
-            if (f.source === "cloud") {
-              cloudFinalCountByProject.set(f.projectId, (cloudFinalCountByProject.get(f.projectId) || 0) + 1);
-            } else if (f.source === "local") {
-              addToAggregate(byProject(localFinalsByProject, f.projectId), f._id, f.sizeBytes);
+        project = projects.get(file.projectId);
+        if (project === OVERSIZED) continue;
+      }
+      const rules = project?.cleanupRules;
+      if (control.settings.cleanupRules.cacheDelete && rules?.cacheDelete !== false && !protectedFile(file) && ["CACHE", "RENDER_PREVIEW"].includes(file.classification))
+        await addFile(ctx, work, edits, "cache", file);
+      if (!project) continue;
+      const delivered = project.status === "delivered" || project.status === "archived";
+      if (delivered && control.settings.cleanupRules.proxyDelete && rules?.proxyDelete !== false && !protectedFile(file) && file.classification === "PROXY")
+        await addFile(ctx, work, edits, "proxies", file);
+      if (project.status === "delivered" && (project.tier === "hot" || project.storageHealthScore >= 80))
+        await addFile(ctx, work, edits, aggregateKey("project", String(project._id)), file);
+      if ((project.status === "active" || project.status === "review") && file.classification === "EXPORT_FINAL") {
+        if (file.source === "local") await addFile(ctx, work, edits, aggregateKey("local-finals", String(project._id)), file);
+        else if (file.source === "cloud") await addFile(ctx, work, edits, aggregateKey("cloud-finals", String(project._id)), file, false);
+      }
+    }
+    await flushAggregates(ctx, work, edits);
+    work.filesRead += page.page.length;
+    work.cursor = page.continueCursor;
+    if (page.isDone) work.phase = "projects";
+    return checkpoint(ctx, work, control);
+  },
+});
+
+export const stageRecommendationProjects = internalMutation({
+  args: stepArgs,
+  handler: async (ctx, args): Promise<any> => {
+    const work = await guardedStep(ctx, args), control = await controlFor(ctx, work);
+    if (args.sequence < work.sequence || work.phase !== "projects") return progress(work, control);
+    if (!control.globalsStaged) {
+      for (const key of ["cache", "proxies"]) {
+        const selection = await aggregateRecommendation(ctx, work, key);
+        if (selection.aggregate.count > 0) await stageOutput(ctx, work, control, key === "cache" ? {
+          type: "delete_cache", title: "Premiere & DaVinci cache",
+          explanation: `Regenerable cache and peak files from video editing. Selected files total ${(selection.affectedBytes / (1024 ** 3)).toFixed(1)} GB and will rebuild when the active projects reopen.${selectionNote(selection.aggregate)}`,
+          affectedFileIds: selection.affectedFileIds, affectedBytes: selection.affectedBytes, riskLevel: "green", confidence: 1.0,
+        } : {
+          type: "delete_proxies", title: "Proxies of delivered projects",
+          explanation: `Generated proxy files for delivered projects. Verify that originals remain available before removing proxies; no archive or cloud backup is implied. Selected catalog files total ${(selection.affectedBytes / (1024 ** 3)).toFixed(1)} GB.${selectionNote(selection.aggregate)}`,
+          affectedFileIds: selection.affectedFileIds, affectedBytes: selection.affectedBytes, riskLevel: "green", confidence: 0.95,
+        });
+      }
+      control.globalsStaged = true;
+    }
+    const page = await ctx.db.query("projects").withIndex("by_tenant", (q: any) => q.eq("tenantId", work.tenantId))
+      .paginate({ cursor: control.projectCursor, numItems: PROJECT_PAGE_ROWS, maximumRowsRead: PROJECT_PAGE_ROWS, maximumBytesRead: 128 * 1024 });
+    const projects = page.page.slice(0, Math.max(0, MAX_REC_PROJECTS - control.projectCount));
+    if (projects.length < page.page.length) control.projectsOverLimit = true;
+    for (const project of projects) {
+      if (getConvexSize(project) > MAX_PROJECT_BYTES) { control.oversizedProjects = (control.oversizedProjects ?? 0) + 1; continue; }
+      const projectId = String(project._id);
+      if (project.status === "delivered" && (project.tier === "hot" || project.storageHealthScore >= 80)) {
+        const selection = await aggregateRecommendation(ctx, work, aggregateKey("project", projectId));
+        if (project.tier === "hot") await stageOutput(ctx, work, control, {
+          type: "move_to_warm", title: `Staging: Move completed "${project.name}" to Warm`, projectId,
+          explanation: `Project "${project.name}" was marked as completed/delivered, but is currently sitting on your fast, active editing SSDs. Moving it to nearline storage preserves it while freeing up local workspace.${selectionNote(selection.aggregate)}`,
+          affectedFileIds: selection.affectedFileIds, affectedBytes: selection.affectedBytes, riskLevel: "green", confidence: 0.9,
+        });
+        if (project.storageHealthScore >= 80) await stageOutput(ctx, work, control, {
+          type: "archive_project", title: `Archive: Cold archive "${project.name}"`, projectId,
+          explanation: `Project "${project.name}" is fully delivered and has a storage health score of ${project.storageHealthScore}%. It is ready to be written to cold offline archive drives and marked complete.${selectionNote(selection.aggregate)}`,
+          affectedFileIds: selection.affectedFileIds, affectedBytes: selection.affectedBytes, riskLevel: "yellow", confidence: 0.85,
+        });
+      }
+      if (project.status === "active" || project.status === "review") {
+        const local = await readAggregate(ctx, work, aggregateKey("local-finals", projectId));
+        const cloud = await readAggregate(ctx, work, aggregateKey("cloud-finals", projectId));
+        if (local.count > 0 && cloud.count === 0) {
+          const selection = await aggregateRecommendation(ctx, work, aggregateKey("local-finals", projectId));
+          await stageOutput(ctx, work, control, {
+            type: "copy_to_cloud", title: `Backup final exports of "${project.name}" to Cloud`, projectId,
+            explanation: `Project "${project.name}" final exports do not exist on Google Drive. Uploading these masters ensures safe collaborative reviews and client handoffs.${selectionNote(selection.aggregate)}`,
+            affectedFileIds: selection.affectedFileIds, affectedBytes: selection.affectedBytes, riskLevel: "yellow", confidence: 0.9,
+          });
+        }
+      }
+    }
+    control.projectCount += projects.length;
+    control.projectCursor = page.continueCursor;
+    if (page.isDone || control.projectsOverLimit) {
+      work.phase = "duplicates";
+      const notes = [
+        ...(control.projectsOverLimit ? [`Project suggestions (move, archive and cloud backup) cover the first ${MAX_REC_PROJECTS.toLocaleString()} projects; later projects get none from this analysis.`] : []),
+        ...(control.oversizedProjects ? [`${control.oversizedProjects.toLocaleString()} project(s) with oversized metadata were skipped.`] : []),
+      ];
+      // Checkpointed in this transaction, so a replayed step cannot log twice.
+      if (notes.length) await ctx.db.insert("auditLogs", { tenantId: work.tenantId, action: "analysis_limited",
+        entityType: "analysis", message: notes.join(" "), createdAt: Date.now() });
+    }
+    return checkpoint(ctx, work, control);
+  },
+});
+
+// An oversized file is never selected. The caller ends its step after one, so
+// a step still reads a bounded number of bytes.
+async function lookupLiveFile(ctx: any, work: any, value: string) {
+  const id = ctx.db.normalizeId("files", value);
+  const file = id ? await ctx.db.get(id) : null;
+  if (file && getConvexSize(file) > MAX_LOOKUP_FILE_BYTES) return OVERSIZED;
+  return file?.tenantId === work.tenantId && file.deletedAt === undefined ? file : null;
+}
+
+export const collectDuplicateRecommendationPage = internalMutation({
+  args: stepArgs,
+  handler: async (ctx, args): Promise<any> => {
+    const work = await guardedStep(ctx, args), control = await controlFor(ctx, work);
+    if (args.sequence < work.sequence || work.phase !== "duplicates") return progress(work, control);
+    const aggregate = await readAggregate(ctx, work, "duplicates");
+    if (aggregate.selectedCount >= MAX_REC_FILE_IDS || (!control.currentClusterId && control.clustersRead >= MAX_OPEN_CLUSTER_ROWS)) {
+      work.phase = "ready";
+    } else {
+      let cluster: any = null;
+      if (control.currentClusterId) {
+        const id = ctx.db.normalizeId("duplicateClusters", control.currentClusterId);
+        cluster = id ? await ctx.db.get(id) : null;
+      } else {
+        const page = await ctx.db.query("duplicateClusters")
+          .withIndex("by_tenant_status_wasted", (q: any) => q.eq("tenantId", work.tenantId).eq("status", "open"))
+          .order("desc").paginate({ cursor: control.clusterCursor, numItems: 1, maximumRowsRead: 1, maximumBytesRead: ANALYSIS_PAGE_BYTES });
+        cluster = page.page[0] ?? null;
+        control.clusterCursor = page.continueCursor;
+        control.clusterPageDone = page.isDone;
+        control.clustersRead += page.page.length;
+        control.currentClusterId = cluster ? String(cluster._id) : null;
+        control.clusterOffset = 0;
+        if (!cluster && page.isDone) work.phase = "ready";
+      }
+      if (cluster?.tenantId === work.tenantId && cluster.status === "open" && cluster.type === "exact" && typeof cluster.recommendedKeepFileId === "string") {
+        const keep = await lookupLiveFile(ctx, work, cluster.recommendedKeepFileId);
+        if (keep && keep !== OVERSIZED && !keep.pendingCleanupJobId && keep.fullHash && keep.fullHash === cluster.hashKey) {
+          const selected = new Set(await selectedIds(ctx, work, "duplicates", aggregate));
+          const edits = new Map<string, AggregateEdit>();
+          const end = Math.min(cluster.fileIds.length, control.clusterOffset + DUPLICATE_LOOKUP_ROWS);
+          let next = control.clusterOffset;
+          for (const id of cluster.fileIds.slice(control.clusterOffset, end)) {
+            next++;
+            if (id === cluster.recommendedKeepFileId || selected.has(id)) continue;
+            const file = await lookupLiveFile(ctx, work, id);
+            if (file === OVERSIZED) break;
+            if (file?.source === "local" && !file.pendingCleanupJobId && file.fullHash === cluster.hashKey && !protectedFile(file) && selected.size < MAX_REC_FILE_IDS) {
+              await addFile(ctx, work, edits, "duplicates", file);
+              selected.add(id);
             }
           }
-        }
+          await flushAggregates(ctx, work, edits);
+          control.clusterOffset = next;
+        } else control.clusterOffset = cluster.fileIds.length;
+      } else control.clusterOffset = cluster?.fileIds?.length ?? 0;
+      if (!cluster || control.clusterOffset >= cluster.fileIds.length) {
+        control.currentClusterId = null;
+        control.clusterOffset = 0;
+        if (control.clusterPageDone) work.phase = "ready";
       }
-      if (page.isDone) break;
-      cursor = page.continueCursor;
     }
-
-    const openExactClusters: any[] = await ctx.runQuery(internal.recommendations.listOpenExactClusters, {
-      tenantId: args.tenantId,
-    });
-
-    const recommendations = [];
-
-    // --- RECOMMENDED ACTIONS GENERATION ---
-
-    // A) Recommendation: Clean Cache & Renders (Safe Cleanup)
-    if (cache.count > 0) {
-      recommendations.push({
-        type: "delete_cache",
-        title: "Premiere & DaVinci cache",
-        explanation: `Regenerable cache and peak files from video editing. These files can be safely deleted and will rebuild automatically when you reopen the active projects. This will immediately free up ${(cache.totalBytes / (1024 ** 4)).toFixed(2)} TB.`,
-        affectedFileIds: cache.fileIds,
-        affectedBytes: cache.totalBytes,
-        riskLevel: "green",
-        confidence: 1.0,
+    if (work.phase === "ready") {
+      const selection = await aggregateRecommendation(ctx, work, "duplicates");
+      if (selection.aggregate.selectedCount > 0) await stageOutput(ctx, work, control, {
+        type: "remove_duplicate", title: "Remove exact duplicate media files",
+        explanation: `Selected non-protected files match separate catalog copies by full checksum. Keep the reference copies available; this does not verify an archive or cloud backup. Selected files total ${(selection.affectedBytes / (1024 ** 4)).toFixed(2)} TB.`,
+        affectedFileIds: selection.affectedFileIds, affectedBytes: selection.affectedBytes, riskLevel: "green", confidence: 0.98,
       });
     }
-
-    // B) Recommendation: Clean Proxies for Delivered Projects (Safe Cleanup)
-    const deliveredProjects = allProjects.filter((p) => p.status === "delivered" || p.status === "archived");
-    const deliveredProxy = newAggregate();
-    for (const project of deliveredProjects) {
-      const agg = proxiesByProject.get(String(project._id));
-      if (!agg) continue;
-      for (const id of agg.fileIds) {
-        if (deliveredProxy.fileIds.length < MAX_REC_FILE_IDS) deliveredProxy.fileIds.push(id);
-      }
-      deliveredProxy.totalBytes += agg.totalBytes;
-      deliveredProxy.count += agg.count;
-    }
-
-    if (deliveredProxy.count > 0) {
-      recommendations.push({
-        type: "delete_proxies",
-        title: "Proxies of delivered projects",
-        explanation: `Generated proxy files for delivered projects. Verify that originals remain available before removing proxies; no archive or cloud backup is implied. Selected catalog files total ${(deliveredProxy.totalBytes / (1024 ** 3)).toFixed(1)} GB.`,
-        affectedFileIds: deliveredProxy.fileIds,
-        affectedBytes: deliveredProxy.totalBytes,
-        riskLevel: "green",
-        confidence: 0.95,
-      });
-    }
-
-    // C) Recommendation: Remove Exact Duplicates (Safe/Review)
-    if (openExactClusters.length > 0) {
-      let totalWastedBytes = 0;
-      const duplicateFileIds: string[] = [];
-      const selectedIds = new Set<string>();
-      for (const cluster of openExactClusters) {
-        const keepId = cluster.recommendedKeepFileId;
-        const keep = liveFiles.get(keepId);
-        if (!keep || !keep.fullHash || keep.fullHash !== cluster.hashKey) continue;
-        for (const id of cluster.fileIds) {
-          const file = liveFiles.get(id);
-          if (id !== keepId && file?.source === "local" && !protectedFile(file) && !selectedIds.has(id) && duplicateFileIds.length < MAX_REC_FILE_IDS) {
-            duplicateFileIds.push(id);
-            selectedIds.add(id);
-            totalWastedBytes += file.sizeBytes;
-          }
-        }
-      }
-
-      if (duplicateFileIds.length > 0) {
-        recommendations.push({
-          type: "remove_duplicate",
-          title: "Remove exact duplicate media files",
-          explanation: `Selected non-protected files match separate catalog copies by full checksum. Keep the reference copies available; this does not verify an archive or cloud backup. Selected files total ${(totalWastedBytes / (1024 ** 4)).toFixed(2)} TB.`,
-          affectedFileIds: duplicateFileIds,
-          affectedBytes: totalWastedBytes,
-          riskLevel: "green",
-          confidence: 0.98,
-        });
-      }
-    }
-
-    // D) Recommendation: Move Delivered Projects from Hot to Warm Storage (Staging)
-    const hotDeliveredProjects = deliveredProjects.filter((p) => p.tier === "hot" && p.status === "delivered");
-    for (const project of hotDeliveredProjects) {
-      const agg = filesByProject.get(String(project._id)) || newAggregate();
-      recommendations.push({
-        type: "move_to_warm",
-        title: `Staging: Move completed "${project.name}" to Warm`,
-        explanation: `Project "${project.name}" was marked as completed/delivered, but is currently sitting on your fast, active editing SSDs. Moving it to nearline storage preserves it while freeing up local workspace.`,
-        projectId: String(project._id),
-        affectedFileIds: agg.fileIds,
-        affectedBytes: agg.totalBytes,
-        riskLevel: "green",
-        confidence: 0.9,
-      });
-    }
-
-    // E) Recommendation: Archive Completed Projects to Cold Storage (Archive)
-    const readyDeliveredProjects = deliveredProjects.filter((p) => p.status === "delivered" && p.storageHealthScore >= 80);
-    for (const project of readyDeliveredProjects) {
-      const agg = filesByProject.get(String(project._id)) || newAggregate();
-      recommendations.push({
-        type: "archive_project",
-        title: `Archive: Cold archive "${project.name}"`,
-        explanation: `Project "${project.name}" is fully delivered and has a storage health score of ${project.storageHealthScore}%. It is ready to be written to cold offline archive drives and marked complete.`,
-        projectId: String(project._id),
-        affectedFileIds: agg.fileIds,
-        affectedBytes: agg.totalBytes,
-        riskLevel: "yellow",
-        confidence: 0.85,
-      });
-    }
-
-    // F) Recommendation: Backup final exports to the cloud (Sync)
-    const activeProjects = allProjects.filter((p) => p.status === "active" || p.status === "review");
-    for (const project of activeProjects) {
-      const localFinals = localFinalsByProject.get(String(project._id));
-      const cloudFinals = cloudFinalCountByProject.get(String(project._id)) || 0;
-
-      if (localFinals && localFinals.count > 0 && cloudFinals === 0) {
-        recommendations.push({
-          type: "copy_to_cloud",
-          title: `Backup final exports of "${project.name}" to Cloud`,
-          explanation: `Project "${project.name}" final exports do not exist on Google Drive. Uploading these masters ensures safe collaborative reviews and client handoffs.`,
-          projectId: String(project._id),
-          affectedFileIds: localFinals.fileIds,
-          affectedBytes: localFinals.totalBytes,
-          riskLevel: "yellow",
-          confidence: 0.9,
-        });
-      }
-    }
-
-    await ctx.runMutation(internal.recommendations.replaceOpenRecommendations, {
-      tenantId: args.tenantId,
-      timestamp,
-      recommendations,
-    });
-
-    return { success: true, count: recommendations.length };
+    return checkpoint(ctx, work, control);
   },
 });
 
-export const listProjectsForAnalysis = internalQuery({
-  args: { tenantId: v.string() },
-  handler: async (ctx, args) => {
-    return await ctx.db
-      .query("projects")
-      .withIndex("by_tenant", (q) => q.eq("tenantId", args.tenantId))
-      .collect();
+export const beginRecommendationPublication = internalMutation({
+  args: stepArgs,
+  handler: async (ctx, args): Promise<any> => {
+    const work = await guardedStep(ctx, args), control = await controlFor(ctx, work);
+    if (args.sequence < work.sequence || work.phase !== "ready") return progress(work, control);
+    // Publication only rewrites the small cursor/control entry. Reserve its
+    // growth before opening the visibility fence or deleting previous output.
+    if (work.stageBytes > MAX_ANALYSIS_STAGE_BYTES - PUBLICATION_HEADROOM_BYTES)
+      throw new ConvexError("Recommendation staging has insufficient publication headroom. No partial recommendations were published.");
+    await beginPublication(ctx, work);
+    work.phase = "delete";
+    return checkpoint(ctx, work, control);
   },
 });
 
-export const listOpenExactClusters = internalQuery({
-  args: { tenantId: v.string() },
-  handler: async (ctx, args) => {
-    // Bounded: pull the top open clusters by wasted bytes via the indexed range
-    // (never the whole table), then keep the exact ones. The recommendation only
-    // needs the biggest wasters; a cap keeps this safe no matter the cluster count.
-    const clusters = await ctx.db
-      .query("duplicateClusters")
-      .withIndex("by_tenant_status_wasted", (q) => q.eq("tenantId", args.tenantId).eq("status", "open"))
-      .order("desc")
-      .take(1000);
-    return clusters.filter((c) => c.type === "exact");
-  },
-});
-
-export const replaceOpenRecommendations = internalMutation({
-  args: {
-    tenantId: v.string(),
-    timestamp: v.number(),
-    recommendations: v.array(
-      v.object({
-        type: v.string(),
-        title: v.string(),
-        explanation: v.string(),
-        projectId: v.optional(v.string()),
-        affectedFileIds: v.array(v.string()),
-        affectedBytes: v.number(),
-        riskLevel: v.string(),
-        confidence: v.number(),
-      })
-    ),
-  },
-  handler: async (ctx, args) => {
-    // Clear this tenant's open recommendations to regenerate freshly.
-    const openRecommendations = await ctx.db
-      .query("recommendations")
-      .withIndex("by_tenant_status", (q) => q.eq("tenantId", args.tenantId).eq("status", "open"))
-      .collect();
-    for (const rec of openRecommendations) {
-      await ctx.db.delete(rec._id);
+export const publishRecommendationBatch = internalMutation({
+  args: stepArgs,
+  handler: async (ctx, args): Promise<any> => {
+    const work = await guardedStep(ctx, args), control = await controlFor(ctx, work);
+    if (args.sequence < work.sequence || !["delete", "insert"].includes(work.phase)) return progress(work, control);
+    if (work.phase === "delete") {
+      const rows = await ctx.db.query("recommendations")
+        .withIndex("by_tenant_status", (q: any) => q.eq("tenantId", work.tenantId).eq("status", "open")).take(8);
+      for (const row of rows) await ctx.db.delete(row._id);
+      if (rows.length < 8) work.phase = "insert";
+    } else {
+      const page = await ctx.db.query("analysisEntries")
+        .withIndex("by_workspace_kind_key", (q: any) => q.eq("workspaceId", args.workspaceId).eq("kind", "rec-output"))
+        .paginate({ cursor: control.outputCursor, numItems: 8, maximumRowsRead: 8, maximumBytesRead: ANALYSIS_PAGE_BYTES });
+      for (const row of page.page) await ctx.db.insert("recommendations", { ...row.value, tenantId: work.tenantId,
+        status: "open", createdAt: control.timestamp, updatedAt: control.timestamp });
+      control.outputCursor = page.continueCursor;
+      if (page.isDone) { work.phase = "done"; await finishPublication(ctx, work); }
     }
+    return checkpoint(ctx, work, control);
+  },
+});
 
-    for (const rec of args.recommendations) {
-      await ctx.db.insert("recommendations", {
-        ...rec,
-        tenantId: args.tenantId,
-        status: "open",
-        createdAt: args.timestamp,
-        updatedAt: args.timestamp,
-      });
+// The action keeps only a small checkpoint. All catalog reads, aggregation and
+// checkpoints are committed together in bounded, replay-safe mutations.
+export const generateRecommendations = internalAction({
+  args: { tenantId: v.string(), maxFiles: v.optional(v.number()), analysisRunId: v.optional(v.number()), generation: v.optional(v.number()) },
+  handler: async (ctx, args): Promise<{ success: boolean; count: number }> => {
+    const work: any = await ctx.runMutation(workspaceRefs().startWorkspace, { ...args, purpose: "recommendations" });
+    try {
+      let status: any = await ctx.runMutation(recRefs().initRecommendationWorkspace, { workspaceId: String(work._id), sequence: work.sequence });
+      while (status.phase === "collect") status = await ctx.runMutation(recRefs().collectRecommendationPage, { workspaceId: String(work._id), sequence: status.sequence });
+      while (status.phase === "projects") status = await ctx.runMutation(recRefs().stageRecommendationProjects, { workspaceId: String(work._id), sequence: status.sequence });
+      while (status.phase === "duplicates") status = await ctx.runMutation(recRefs().collectDuplicateRecommendationPage, { workspaceId: String(work._id), sequence: status.sequence });
+      if (status.phase === "ready") status = await ctx.runMutation(recRefs().beginRecommendationPublication, { workspaceId: String(work._id), sequence: status.sequence });
+      while (["delete", "insert"].includes(status.phase)) status = await ctx.runMutation(recRefs().publishRecommendationBatch, { workspaceId: String(work._id), sequence: status.sequence });
+      if (status.phase !== "done") throw new ConvexError("Recommendation analysis did not complete.");
+      return { success: true, count: status.count };
+    } finally {
+      await ctx.runMutation(workspaceRefs().discardWorkspace, { workspaceId: String(work._id) });
     }
   },
 });

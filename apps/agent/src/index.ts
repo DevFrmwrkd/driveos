@@ -20,6 +20,7 @@ import { requireCatalogReplay } from "./catalogReplay.js";
 import { BackendRedirectError, postBackendJson } from "./backendHttp.js";
 import { registeredWatchRoot, verifiedCatalogRoot, withoutScanRoot } from "./catalogRoots.js";
 import { watchTransport } from "./watchTransport.js";
+import { JOB_POLL_MIN_MS, JOB_POLL_MAX_MS, nextJobPollDelay, type JobPollResult } from "./jobPolling.js";
 
 dotenv.config({ path: path.resolve(process.cwd(), "apps/web/.env.local") });
 dotenv.config({ path: path.resolve(process.cwd(), ".env.local") });
@@ -832,24 +833,37 @@ async function generateArchiveManifest(projectId: string, rootOverride?: string,
   return { manifestPath, checksum, fileCount: files.length, totalBytes };
 }
 
-async function executeJob(job: any, config: DriveOSConfig): Promise<boolean> {
+type JobExecution = "executed" | "deferred" | "skipped";
+
+async function executeJob(job: any, config: DriveOSConfig): Promise<JobExecution> {
   if (!["approved", "queued", "running"].includes(job.status)) throw new Error("Only approved, queued, or interrupted jobs can run.");
   const scope = `${resolveConvexHttpUrl(config.convexUrl)}|${config.machineName}|${job._id}|${job.action}`;
   const journalPath = path.join(AGENT_HOME, "jobs", `${crypto.createHash("sha256").update(scope).digest("hex")}.json`);
   const executionLock = createProcessLock(`${journalPath}.lock`, { honorLegacyOwner: false });
   if (!await executionLock.acquire()) {
     console.log(`[Agent Queue] Job ${job._id} is active in another local process.`);
-    return false;
+    return job.action === "scan" ? "deferred" : "skipped";
   }
   let heartbeat: NodeJS.Timeout | undefined;
   let claimed = false;
+  let scanLockHeld = false;
   try {
+    // Reserve the machine-wide scanner before claiming the remote job. A
+    // background/manual scan or another job executor can be using it; waiting
+    // for that owner must not consume a lease or turn approval into failure.
+    if (job.action === "scan") {
+      if (!await acquireScanLock()) {
+        console.log(`[Scan Deferred] Job ${job._id} remains queued while another scan is active. ${scanLock.lastFailure || "Retry after the current scan finishes."}`);
+        return "deferred";
+      }
+      scanLockHeld = true;
+    }
     console.log(`[Agent Queue] Executing job ${job._id}: ${job.action}`);
     job.claimToken = crypto.randomUUID();
     const claim = await withRateLimitBackoff(() => syncToConvex("updateJobStatus", { jobId: job._id, status: "running", claimToken: job.claimToken, keepCopyProtocol: 1 }));
     if (claim.claimed !== true) {
       console.log(`[Agent Queue] Job ${job._id} was already claimed or completed — skipped.`);
-      return false;
+      return "skipped";
     }
     claimed = true;
     job.leaseClient = new JobLeaseClient(() => syncToConvex("updateJobStatus", { jobId: job._id, status: "running", claimToken: job.claimToken, keepCopyProtocol: 1 }));
@@ -864,25 +878,25 @@ async function executeJob(job: any, config: DriveOSConfig): Promise<boolean> {
 
     if (job.action === "quarantine") {
       await executeQuarantineJob(job, config, journal);
-      return true;
+      return "executed";
     }
 
     if (job.action === "purge") {
       await executePurgeJob(job, journal);
-      return true;
+      return "executed";
     }
 
     if (job.action === "restore") {
       const quarantineId = job.result?.quarantineId;
       if (!quarantineId) {
         await reportJob(job, { status: "failed", result: { error: "Restore job is missing its quarantine item." } });
-        return true;
+        return "executed";
       }
       const response = await syncToConvex("getQuarantineItem", { quarantineId });
       const item = response.item;
       if (!item) {
         await reportJob(job, { status: "failed", result: { error: "The quarantine item is unavailable on this machine." } });
-        return true;
+        return "executed";
       }
       await renewJobLease(job);
       try {
@@ -890,32 +904,27 @@ async function executeJob(job: any, config: DriveOSConfig): Promise<boolean> {
       } catch (error: any) {
         if (fs.existsSync(item.quarantinePath) || !journal.has(quarantineId)) {
           await reportJob(job, { status: "failed", result: { error: error.message } });
-          return true;
+          return "executed";
         }
         throw error;
       }
       await reportJob(job, { status: "completed", result: { restoredQuarantineIds: [quarantineId] } });
-      return true;
+      return "executed";
     }
 
     if (job.action === "scan") {
       const root = job.result?.rootPath;
       if (!root || !path.isAbsolute(root) || !fs.existsSync(root)) throw new Error("The requested drive is unavailable on this machine.");
-      if (!await acquireScanLock()) throw new Error("Another scan is running. Retry when it finishes.");
-      try {
-        const scan = await performScan(root, loadConfig(), { checkStability: true });
-        if (!scan.partial) await requestScanAnalysis(scan);
-        await reportJob(job, { status: scan.partial ? "failed" : "completed", result: { ...job.result, ...scan } });
-      } finally {
-        await releaseScanLock();
-      }
-      return true;
+      const scan = await performScan(root, loadConfig(), { checkStability: true });
+      if (!scan.partial) await requestScanAnalysis(scan);
+      await reportJob(job, { status: scan.partial ? "failed" : "completed", result: { ...job.result, ...scan } });
+      return "executed";
     }
 
     if (job.action === "generate_manifest") {
       const result = await generateArchiveManifest(job.result?.projectId, job.result?.rootPath, Boolean(job.result?.verify), job.result?.expectedManifestChecksum);
       await reportJob(job, { status: "completed", result });
-      return true;
+      return "executed";
     }
 
     if (job.action === "create_folder_structure") {
@@ -935,7 +944,7 @@ async function executeJob(job: any, config: DriveOSConfig): Promise<boolean> {
       });
       await reportJob(job, { status: "completed", result: { ...result, manifestPath, folderCount: PROJECT_FOLDER_TREE.length, completedAt: Date.now() } });
       console.log(`[Success] Created project folder structure at ${rootPath}.`);
-      return true;
+      return "executed";
     }
 
     throw new Error(`Unsupported agent action: ${job.action}`);
@@ -949,7 +958,8 @@ async function executeJob(job: any, config: DriveOSConfig): Promise<boolean> {
     throw error;
   } finally {
     if (heartbeat) clearInterval(heartbeat);
-    await executionLock.release();
+    try { if (scanLockHeld) await releaseScanLock(); }
+    finally { await executionLock.release(); }
   }
 }
 
@@ -1698,20 +1708,17 @@ program
     // Adaptive job poller. A fixed 60s timer against a metered backend was a real
     // cost leak: an idle agent left running for a week made ~40k pointless calls
     // (verifyMachineToken + rate-limit + a table read every minute). Now the
-    // interval backs off when nothing is queued (60s → up to 30min) and resets
-    // to fast only when a job actually runs. A 429 pauses polling for its
+    // interval backs off when nothing is queued (60s → up to 30min). Known
+    // pending/deferred work retries in a minute. A 429 pauses polling for its
     // Retry-After, so we never hammer a backend that already said "stop".
-    const JOB_POLL_MIN_MS = 60 * 1000;
-    const JOB_POLL_MAX_MS = 30 * 60 * 1000;
     let jobPollDelay = JOB_POLL_MIN_MS;
     let jobsTimer: NodeJS.Timeout;
 
     const scheduleJobPoll = (delay: number) => {
       jobsTimer = setTimeout(async () => {
         try {
-          const executed = await runPendingJobs(loadConfig());
-          // Work found → poll fast again; idle → back off, capped.
-          jobPollDelay = executed > 0 ? JOB_POLL_MIN_MS : Math.min(jobPollDelay * 2, JOB_POLL_MAX_MS);
+          const result = await runPendingJobs(loadConfig());
+          jobPollDelay = nextJobPollDelay(jobPollDelay, result);
         } catch (err: any) {
           if (err instanceof RateLimitedError) {
             jobPollDelay = Math.max(err.retryAfterSeconds * 1000, JOB_POLL_MAX_MS);
@@ -2221,20 +2228,23 @@ program
 // `run-jobs` CLI command and the background scheduler so a Quarantine approved
 // in the web dashboard runs on its own — no manual command needed. Respects the
 // pause flag and never throws: a failed job is marked failed and the rest run.
-async function runPendingJobs(config: DriveOSConfig): Promise<number> {
-  if (loadState().paused) return 0;
+async function runPendingJobs(config: DriveOSConfig): Promise<JobPollResult> {
+  const result: JobPollResult = { executed: 0, deferred: 0, pending: 0 };
+  if (loadState().paused) return result;
   const jobs = await syncToConvex("pollPendingJobs", { machineId: config.machineName, leaseProtocol: 1, keepCopyProtocol: 1 });
-  if ((jobs as any).offline || !Array.isArray(jobs) || jobs.length === 0) return 0;
+  if ((jobs as any).offline || !Array.isArray(jobs) || jobs.length === 0) return result;
 
-  let executed = 0;
+  result.pending = jobs.length;
   for (const job of jobs) {
     try {
-      if (await executeJob(job, config)) executed++;
+      const outcome = await executeJob(job, config);
+      if (outcome === "executed") result.executed++;
+      else if (outcome === "deferred") result.deferred++;
     } catch (err: any) {
       console.error(`[Agent Execution Error] Job ${job._id} failed: ${err.message}`);
     }
   }
-  return executed;
+  return result;
 }
 
 program
@@ -2244,9 +2254,10 @@ program
     const config = loadConfig();
     validateRuntimeConfig(config);
     console.log(`[Agent Queue] Polling pending actions for machine "${config.machineName}"`);
-    const executed = await runPendingJobs(config);
-    if (executed === 0) console.log("[Agent Queue] No pending approved jobs. Queue is idle.");
-    else console.log(`[Agent Queue] Executed ${executed} job(s).`);
+    const result = await runPendingJobs(config);
+    if (result.deferred) console.log(`[Agent Queue] ${result.deferred} scan request(s) remain queued for the next agent poll.`);
+    if (result.executed) console.log(`[Agent Queue] Executed ${result.executed} job(s).`);
+    else if (!result.pending) console.log("[Agent Queue] No pending approved jobs. Queue is idle.");
   });
 
 program

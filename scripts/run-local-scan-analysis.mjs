@@ -1,0 +1,254 @@
+// Run the real agent/HTTP/analysis/approval flow on a fresh anonymous backend.
+// Build shared + agent first, then: node scripts/run-local-scan-analysis.mjs
+// No hosted deployment selection, production functions, or user media are used.
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import net from "node:net";
+import path from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { exportJWK, exportPKCS8, generateKeyPair } from "jose";
+import { installIndexOnlyLifecycle } from "./lib/index-only-lifecycle.mjs";
+
+const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const CLOUD_PORT = 3260, SITE_PORT = 3261, TIMEOUT_MS = 15 * 60_000;
+const backendUrl = `http://127.0.0.1:${CLOUD_PORT}`, siteUrl = `http://127.0.0.1:${SITE_PORT}`;
+const extraction = ["convex", "packages/shared", "package.json", "package-lock.json",
+  "apps/agent/package.json", "apps/desktop/package.json", "apps/web/package.json"];
+const inside = (parent, child) => {
+  const relative = path.relative(parent, child);
+  return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+};
+const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+
+export function cleanLocalEnvironment(source) {
+  const environment = { ...source };
+  for (const key of Object.keys(environment)) {
+    if (/^(?:CONVEX_|NEXT_PUBLIC_|DRIVEOS_|AUTH_|RESEND_|JWT_PRIVATE_KEY$|JWKS$|SITE_URL$|NODE_OPTIONS$)/i.test(key))
+      delete environment[key];
+  }
+  return { ...environment, CONVEX_AGENT_MODE: "anonymous", CONVEX_DISABLE_TELEMETRY: "1" };
+}
+
+export function prepareWorkingBackend(sourceRepository, outputDirectory) {
+  const source = fs.realpathSync(sourceRepository), output = path.resolve(outputDirectory);
+  assert.ok(!inside(source, output) && !inside(output, source), "The disposable app must be outside the checkout");
+  assert.equal(fs.existsSync(output), false, "A fresh app directory is required");
+  const parent = fs.realpathSync(path.dirname(output));
+  assert.ok(!inside(source, parent), "The disposable app parent must be outside the checkout");
+  assert.equal(path.parse(parent).root.toLowerCase(), path.parse(source).root.toLowerCase(), "Keep the disposable app on the source volume");
+  const copied = [];
+  const excluded = name => ["node_modules", "dist", ".convex", ".git"].includes(name) || /^\.env(?:\.|$)/i.test(name);
+  function copy(relative) {
+    const input = path.join(source, relative), target = path.join(output, relative), metadata = fs.lstatSync(input);
+    assert.equal(metadata.isSymbolicLink(), false, `Unexpected source link: ${relative}`);
+    if (metadata.isDirectory()) {
+      fs.mkdirSync(target, { recursive: true });
+      for (const name of fs.readdirSync(input).sort()) if (!excluded(name)) copy(path.join(relative, name));
+    } else {
+      assert.ok(metadata.isFile(), `Unexpected source file type: ${relative}`);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.copyFileSync(input, target, fs.constants.COPYFILE_EXCL);
+      copied.push(relative.split(path.sep).join("/"));
+    }
+  }
+  fs.mkdirSync(output);
+  for (const relative of extraction) copy(relative);
+  const template = fs.readFileSync(path.join(source, "scripts/fixtures/qaScanAnalysisReview.ts.template"));
+  fs.writeFileSync(path.join(output, "convex/qaScanAnalysisReview.ts"), template, { flag: "wx" });
+  fs.symlinkSync(path.join(source, "node_modules"), path.join(output, "node_modules"), process.platform === "win32" ? "junction" : "dir");
+  return { output, copied };
+}
+
+export function verifyAnonymousConfiguration(config, localEnv) {
+  assert.equal(config.deploymentName, "anonymous-agent", "Only an owned anonymous deployment may run");
+  assert.equal(config.ports?.cloud, CLOUD_PORT);
+  assert.equal(config.ports?.site, SITE_PORT);
+  assert.ok(typeof config.adminKey === "string" && config.adminKey.length > 0);
+  const values = Object.fromEntries(localEnv.split(/\r?\n/).filter(line => /^[A-Z_]+=/.test(line)).map(line => {
+    const separator = line.indexOf("="); return [line.slice(0, separator), line.slice(separator + 1).trim()];
+  }));
+  assert.match(values.CONVEX_DEPLOYMENT || "", /^anonymous:/);
+  assert.equal(values.CONVEX_URL, backendUrl);
+  assert.equal(values.CONVEX_SITE_URL, siteUrl);
+}
+
+async function freePort(port) {
+  const server = net.createServer();
+  await new Promise((resolve, reject) => { server.once("error", reject); server.listen(port, "127.0.0.1", resolve); });
+  await new Promise(resolve => server.close(resolve));
+}
+
+export async function runLocalScanAnalysis() {
+  const area = fs.mkdtempSync(path.join(path.dirname(repository), "driveos-scan-analysis-e2e-"));
+  const app = path.join(area, "app"), evidence = path.join(area, "evidence"), data = path.join(area, "data");
+  fs.mkdirSync(evidence); fs.mkdirSync(data);
+  const environment = cleanLocalEnvironment(process.env);
+  const cli = path.join(repository, "node_modules/convex/bin/main.js");
+  const owned = [], secrets = ["DriveOS-local-QA-2026!"], logs = { backend: "", functional: "", memory: "" };
+  let backend, config, watchdog, functionalDirectory;
+  const summary = { status: "failed", app, evidence, backendUrl, siteUrl, timeoutMinutes: 15 };
+  function collectSecrets() {
+    try { const value = JSON.parse(fs.readFileSync(path.join(app, ".convex/local/default/config.json"), "utf8")); secrets.push(value.adminKey, value.instanceSecret); } catch {}
+    if (functionalDirectory && inside(data, functionalDirectory)) {
+      try { secrets.push(JSON.parse(fs.readFileSync(path.join(functionalDirectory, "agent-home/driveos-config.json"), "utf8")).authToken); } catch {}
+    }
+  }
+  function redact(value) {
+    collectSecrets();
+    let text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+    for (const secret of new Set(secrets)) if (typeof secret === "string" && secret.length) text = text.split(secret).join("<redacted>");
+    return text;
+  }
+  function groupExists(pid) { try { process.kill(-pid, 0); return true; } catch (error) { if (error.code === "ESRCH") return false; throw error; } }
+  function signalGroup(pid, signal) { try { process.kill(-pid, signal); } catch (error) { if (error.code !== "ESRCH") throw error; } }
+  async function stopChild(child) {
+    if (!child.pid) return true;
+    assert.ok(Number.isInteger(child.pid) && child.pid > 0, "Expected an owned child process");
+    if (process.platform === "win32") {
+      if (child.exitCode === null && child.signalCode === null)
+        spawnSync("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore", timeout: 20_000 });
+    } else {
+      signalGroup(child.pid, "SIGINT");
+    }
+    for (let step = 0; step < 100; step++) {
+      if ((child.exitCode !== null || child.signalCode !== null) && (process.platform === "win32" || !groupExists(child.pid))) return true;
+      await delay(100);
+    }
+    if (process.platform !== "win32" && groupExists(child.pid)) signalGroup(child.pid, "SIGKILL");
+    for (let step = 0; step < 50; step++) {
+      if ((child.exitCode !== null || child.signalCode !== null) && (process.platform === "win32" || !groupExists(child.pid))) return true;
+      await delay(100);
+    }
+    return false;
+  }
+  const lifecycle = installIndexOnlyLifecycle({
+    async stop() {
+      let stopped = true;
+      for (const child of [...owned].reverse()) stopped = (await stopChild(child)) && stopped;
+      if (backend?.pid) {
+        let released = false;
+        for (let attempt = 0; attempt < 100; attempt++) {
+          try { await freePort(CLOUD_PORT); await freePort(SITE_PORT); released = true; break; }
+          catch { await delay(100); }
+        }
+        stopped = released && stopped;
+      }
+      return stopped;
+    },
+    onInterrupt(signal) {
+      summary.status = "failed"; summary.interruptedBy = signal;
+      summary.error = summary.timedOut ? "The local scan-analysis run exceeded fifteen minutes" : `Interrupted by ${signal}`;
+    },
+    save(result) {
+      summary.ownedProcessesStopped = result.stopped;
+      if (!result.stopped || result.error) { summary.status = "failed"; summary.cleanupError = String(result.error?.message || "Owned process tree or local listeners did not stop"); }
+      for (const [name, text] of Object.entries(logs)) fs.writeFileSync(path.join(evidence, `${name}.log`), redact(text), { mode: 0o600 });
+      fs.writeFileSync(path.join(evidence, "summary.json"), redact(summary) + "\n", { mode: 0o600 });
+      process.stdout.write(`Local scan-analysis results: ${path.join(evidence, "summary.json")}\n`);
+    },
+  });
+  function child(args, kind, cwd, env = environment) {
+    lifecycle.throwIfInterrupted();
+    const processChild = spawn(process.execPath, args, { cwd, env, windowsHide: true,
+      detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });
+    owned.push(processChild);
+    const capture = bytes => {
+      logs[kind] = (logs[kind] + bytes).slice(-2_000_000);
+      if (kind === "functional") {
+        const match = logs.functional.match(/One-click scan\/analysis evidence: ([^\r\n]+)/);
+        if (match) functionalDirectory = path.resolve(match[1]);
+      }
+    };
+    processChild.stdout.on("data", capture); processChild.stderr.on("data", capture);
+    processChild.once("error", error => { processChild.startError = error; logs[kind] += String(error); });
+    return processChild;
+  }
+  async function waitFor(read, ready, label, timeout = 180_000) {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      lifecycle.throwIfInterrupted();
+      if (backend?.startError) throw backend.startError;
+      if (backend && (backend.exitCode !== null || backend.signalCode !== null)) throw new Error(`Owned backend exited before ${label}`);
+      try { const value = await lifecycle.run(read); if (ready(value)) return value; } catch { lifecycle.throwIfInterrupted(); }
+      await lifecycle.run(() => delay(250));
+    }
+    throw new Error(`Timed out waiting for ${label}; inspect local redacted diagnostics`);
+  }
+  async function getJson(url) {
+    const response = await fetch(url, { redirect: "error", signal: AbortSignal.any([lifecycle.signal, AbortSignal.timeout(5000)]) });
+    assert.ok(response.ok); return response.json();
+  }
+  try {
+    watchdog = setTimeout(() => { summary.timedOut = true; process.emit("SIGTERM"); }, TIMEOUT_MS);
+    await lifecycle.run(() => freePort(CLOUD_PORT)); await lifecycle.run(() => freePort(SITE_PORT));
+    assert.ok(fs.statSync(cli).isFile(), "Install locked dependencies first");
+    assert.ok(fs.statSync(path.join(repository, "apps/agent/dist/index.js")).isFile(), "Build the agent before running local integration tests");
+    summary.sources = prepareWorkingBackend(repository, app).copied;
+    backend = child([cli, "dev", "--tail-logs", "disable", "--typecheck", "enable", "--local-cloud-port", String(CLOUD_PORT), "--local-site-port", String(SITE_PORT)], "backend", app);
+    config = await waitFor(() => {
+      const value = JSON.parse(fs.readFileSync(path.join(app, ".convex/local/default/config.json"), "utf8"));
+      verifyAnonymousConfiguration(value, fs.readFileSync(path.join(app, ".env.local"), "utf8")); return value;
+    }, Boolean, "owned anonymous configuration");
+    secrets.push(config.adminKey, config.instanceSecret);
+    await waitFor(async () => {
+      const response = await fetch(`${backendUrl}/instance_name`, { redirect: "error", signal: AbortSignal.any([lifecycle.signal, AbortSignal.timeout(5000)]) });
+      return response.ok ? response.text() : "";
+    }, value => value === config.deploymentName, "owned loopback backend identity");
+    await waitFor(() => logs.backend, value => /Convex functions ready!/.test(value), "working-tree backend functions");
+    await waitFor(() => getJson(`${siteUrl}/.well-known/openid-configuration`), value => value.issuer === siteUrl, "owned loopback HTTP site");
+    const keys = await generateKeyPair("RS256", { extractable: true });
+    const privateKey = (await exportPKCS8(keys.privateKey)).trimEnd().replace(/\n/g, " ");
+    secrets.push(privateKey);
+    const changes = [{ name: "JWT_PRIVATE_KEY", value: privateKey },
+      { name: "JWKS", value: JSON.stringify({ keys: [{ use: "sig", ...await exportJWK(keys.publicKey) }] }) },
+      { name: "SITE_URL", value: siteUrl }, { name: "DRIVEOS_AUTO_ANALYSIS", value: "false" }];
+    // Same local administration API used by the installed Convex CLI. Its URL
+    // is fixed above and verified against our fresh anonymous configuration.
+    const configured = await fetch(`${backendUrl}/api/update_environment_variables`, { method: "POST", redirect: "error",
+      signal: AbortSignal.any([lifecycle.signal, AbortSignal.timeout(20_000)]),
+      headers: { Authorization: `Convex ${config.adminKey}`, "Content-Type": "application/json" }, body: JSON.stringify({ changes }) });
+    assert.ok(configured.ok, `Local auth configuration failed with HTTP ${configured.status}`);
+    await configured.body?.cancel();
+    await waitFor(() => getJson(`${siteUrl}/.well-known/jwks.json`), value => Array.isArray(value.keys) && value.keys.length === 1, "ephemeral local auth keys");
+    const functional = child([path.join(repository, "scripts/test-local-scan-analysis.mjs")], "functional", repository,
+      { ...environment, DRIVEOS_TEST_URL: backendUrl, DRIVEOS_TEST_SITE_URL: siteUrl,
+        DRIVEOS_TEST_ANALYSIS_FIXTURE: app, DRIVEOS_TEST_DIRECTORY: data });
+    const outcome = await lifecycle.run(() => new Promise((resolve, reject) => {
+      functional.once("error", reject); functional.once("close", (code, signal) => resolve({ code, signal }));
+    }));
+    assert.equal(outcome.code, 0, `Functional harness exited unsuccessfully (${outcome.code ?? outcome.signal}); inspect redacted local diagnostics`);
+    assert.ok(functionalDirectory && inside(data, functionalDirectory), "Expected owned functional evidence inside this run's data directory");
+    const functionalSummary = JSON.parse(fs.readFileSync(path.join(functionalDirectory, "summary.json"), "utf8"));
+    assert.ok(functionalSummary.results.length > 0 && functionalSummary.results.every(result => result.status === "passed"), "Every real functional check must pass");
+    const memory = child([path.join(repository, "scripts/test-local-analysis-memory.mjs")], "memory", repository,
+      { ...environment, DRIVEOS_TEST_URL: backendUrl, DRIVEOS_TEST_ANALYSIS_FIXTURE: app, DRIVEOS_TEST_DIRECTORY: data });
+    const memoryOutcome = await lifecycle.run(() => new Promise((resolve, reject) => {
+      memory.once("error", reject); memory.once("close", (code, signal) => resolve({ code, signal }));
+    }));
+    assert.equal(memoryOutcome.code, 0, `Memory harness failed (${memoryOutcome.code ?? memoryOutcome.signal}); inspect redacted local diagnostics`);
+    summary.memory = JSON.parse(fs.readFileSync(path.join(data, "memory-summary.json"), "utf8"));
+    summary.status = "passed"; summary.checksPassed = functionalSummary.results.length;
+    summary.functionalEvidence = functionalDirectory;
+    process.stdout.write(`PASS ${summary.checksPassed} real agent, HTTP, analysis and approval checks\n`);
+  } catch (error) {
+    process.exitCode ||= 1; summary.status = "failed"; summary.error = String(error?.stack || error);
+    process.stderr.write(`FAIL ${redact(error?.message || String(error))}\n`);
+  } finally {
+    clearTimeout(watchdog);
+    const stopped = await lifecycle.cleanup();
+    if (!stopped.stopped || stopped.error) process.exitCode ||= 1;
+    lifecycle.dispose();
+  }
+  return summary;
+}
+
+function invokedAsMain() {
+  try { return process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return false; }
+}
+if (invokedAsMain()) {
+  if (process.argv.length !== 2) { process.stderr.write("Usage: node scripts/run-local-scan-analysis.mjs\n"); process.exitCode = 1; }
+  else await runLocalScanAnalysis();
+}
