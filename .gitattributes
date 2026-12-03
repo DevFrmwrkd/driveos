@@ -2,3 +2,4 @@
 # lines contain a required space; they are patch syntax, not source whitespace.
 rollouts/catalog-index-only/index-only.patch text eol=lf -whitespace
 rollouts/catalog-analysis-memory/analysis-memory.patch text eol=lf -whitespace
+rollouts/catalog-analysis-memory/*.json text eol=lf
