@@ -47,15 +47,19 @@ export const get = query({
 // Keep the existing 4,000-file selection limit, but store IDs in small scratch
 // chunks. A project can have several aggregates without making every catalog
 // page reread/rewrite several hundred kilobytes per project.
+// Recommendations run after duplicate groups publish, so a limit here never
+// fails the run: project suggestions stop after 1,000 projects, an oversized
+// project or file is skipped, and an audit entry reports the project limits.
 export const MAX_REC_FILE_IDS = 4000;
 const IDS_PER_ENTRY = 256;
-const MAX_REC_PROJECTS = 1000;
+export const MAX_REC_PROJECTS = 1000;
 const PROJECT_PAGE_ROWS = 8;
 const DUPLICATE_LOOKUP_ROWS = 32;
 const MAX_LOOKUP_FILE_BYTES = 64 * 1024;
 const MAX_PROJECT_BYTES = 16 * 1024;
 const MAX_OPEN_CLUSTER_ROWS = 1000;
 const PUBLICATION_HEADROOM_BYTES = 128 * 1024;
+const OVERSIZED = Symbol("oversized"); // A project or file above its metadata limit.
 const recRefs = () => (internal as any).recommendations;
 const workspaceRefs = () => (internal as any).analysisWorkspace;
 const stepArgs = { workspaceId: v.string(), sequence: v.number() };
@@ -79,7 +83,7 @@ async function editAggregate(ctx: any, work: any, edits: Map<string, AggregateEd
 }
 
 async function addFile(ctx: any, work: any, edits: Map<string, AggregateEdit>, key: string, file: any, select = true) {
-  if (!Number.isFinite(file.sizeBytes) || file.sizeBytes < 0) throw new ConvexError("A catalog file has an invalid size. No complete recommendations were published.");
+  if (!Number.isFinite(file.sizeBytes) || file.sizeBytes < 0) return; // A malformed size cannot be suggested.
   const edit = await editAggregate(ctx, work, edits, key);
   edit.value.count++;
   edit.value.totalBytes += file.sizeBytes;
@@ -160,7 +164,7 @@ export const initRecommendationWorkspace = internalMutation({
     if (args.sequence !== work.sequence || work.phase !== "collect") throw new ConvexError("Invalid recommendation initialization.");
     const settings = await workspaceSettings(ctx, work.tenantId);
     const control = { settings, timestamp: Date.now(), recommendationCount: 0, projectCount: 0,
-      projectCursor: null, globalsStaged: false, clusterCursor: null, clustersRead: 0,
+      projectCursor: null, projectsOverLimit: false, oversizedProjects: 0, globalsStaged: false, clusterCursor: null, clustersRead: 0,
       currentClusterId: null, clusterOffset: 0, clusterPageDone: false, outputCursor: null };
     return checkpoint(ctx, work, control);
   },
@@ -183,10 +187,13 @@ export const collectRecommendationPage = internalMutation({
         if (!projects.has(file.projectId)) {
           const id = ctx.db.normalizeId("projects", file.projectId);
           const candidate = id ? await ctx.db.get(id) : null;
-          if (candidate && getConvexSize(candidate) > MAX_PROJECT_BYTES) throw new ConvexError("A project exceeds the bounded analysis metadata limit. No complete recommendations were published.");
-          projects.set(file.projectId, candidate?.tenantId === work.tenantId ? candidate : null);
+          // Skip an oversized project and its files rather than apply its
+          // cleanup rules unread. The projects phase reports the skip.
+          projects.set(file.projectId, candidate && getConvexSize(candidate) > MAX_PROJECT_BYTES ? OVERSIZED
+            : candidate?.tenantId === work.tenantId ? candidate : null);
         }
         project = projects.get(file.projectId);
+        if (project === OVERSIZED) continue;
       }
       const rules = project?.cleanupRules;
       if (control.settings.cleanupRules.cacheDelete && rules?.cacheDelete !== false && !protectedFile(file) && ["CACHE", "RENDER_PREVIEW"].includes(file.classification))
@@ -232,9 +239,10 @@ export const stageRecommendationProjects = internalMutation({
     }
     const page = await ctx.db.query("projects").withIndex("by_tenant", (q: any) => q.eq("tenantId", work.tenantId))
       .paginate({ cursor: control.projectCursor, numItems: PROJECT_PAGE_ROWS, maximumRowsRead: PROJECT_PAGE_ROWS, maximumBytesRead: 128 * 1024 });
-    if (control.projectCount + page.page.length > MAX_REC_PROJECTS) throw new ConvexError(`Recommendation analysis exceeds the explicit project limit of ${MAX_REC_PROJECTS}. No partial recommendations were published.`);
-    for (const project of page.page) {
-      if (getConvexSize(project) > MAX_PROJECT_BYTES) throw new ConvexError("A project exceeds the bounded analysis metadata limit. No complete recommendations were published.");
+    const projects = page.page.slice(0, Math.max(0, MAX_REC_PROJECTS - control.projectCount));
+    if (projects.length < page.page.length) control.projectsOverLimit = true;
+    for (const project of projects) {
+      if (getConvexSize(project) > MAX_PROJECT_BYTES) { control.oversizedProjects = (control.oversizedProjects ?? 0) + 1; continue; }
       const projectId = String(project._id);
       if (project.status === "delivered" && (project.tier === "hot" || project.storageHealthScore >= 80)) {
         const selection = await aggregateRecommendation(ctx, work, aggregateKey("project", projectId));
@@ -262,17 +270,28 @@ export const stageRecommendationProjects = internalMutation({
         }
       }
     }
-    control.projectCount += page.page.length;
+    control.projectCount += projects.length;
     control.projectCursor = page.continueCursor;
-    if (page.isDone) work.phase = "duplicates";
+    if (page.isDone || control.projectsOverLimit) {
+      work.phase = "duplicates";
+      const notes = [
+        ...(control.projectsOverLimit ? [`Project suggestions (move, archive and cloud backup) cover the first ${MAX_REC_PROJECTS.toLocaleString()} projects; later projects get none from this analysis.`] : []),
+        ...(control.oversizedProjects ? [`${control.oversizedProjects.toLocaleString()} project(s) with oversized metadata were skipped.`] : []),
+      ];
+      // Checkpointed in this transaction, so a replayed step cannot log twice.
+      if (notes.length) await ctx.db.insert("auditLogs", { tenantId: work.tenantId, action: "analysis_limited",
+        entityType: "analysis", message: notes.join(" "), createdAt: Date.now() });
+    }
     return checkpoint(ctx, work, control);
   },
 });
 
+// An oversized file is never selected. The caller ends its step after one, so
+// a step still reads a bounded number of bytes.
 async function lookupLiveFile(ctx: any, work: any, value: string) {
   const id = ctx.db.normalizeId("files", value);
   const file = id ? await ctx.db.get(id) : null;
-  if (file && getConvexSize(file) > MAX_LOOKUP_FILE_BYTES) throw new ConvexError("A file exceeds the bounded recommendation lookup metadata limit. No complete recommendations were published.");
+  if (file && getConvexSize(file) > MAX_LOOKUP_FILE_BYTES) return OVERSIZED;
   return file?.tenantId === work.tenantId && file.deletedAt === undefined ? file : null;
 }
 
@@ -303,20 +322,23 @@ export const collectDuplicateRecommendationPage = internalMutation({
       }
       if (cluster?.tenantId === work.tenantId && cluster.status === "open" && cluster.type === "exact" && typeof cluster.recommendedKeepFileId === "string") {
         const keep = await lookupLiveFile(ctx, work, cluster.recommendedKeepFileId);
-        if (keep && !keep.pendingCleanupJobId && keep.fullHash && keep.fullHash === cluster.hashKey) {
+        if (keep && keep !== OVERSIZED && !keep.pendingCleanupJobId && keep.fullHash && keep.fullHash === cluster.hashKey) {
           const selected = new Set(await selectedIds(ctx, work, "duplicates", aggregate));
           const edits = new Map<string, AggregateEdit>();
           const end = Math.min(cluster.fileIds.length, control.clusterOffset + DUPLICATE_LOOKUP_ROWS);
+          let next = control.clusterOffset;
           for (const id of cluster.fileIds.slice(control.clusterOffset, end)) {
+            next++;
             if (id === cluster.recommendedKeepFileId || selected.has(id)) continue;
             const file = await lookupLiveFile(ctx, work, id);
+            if (file === OVERSIZED) break;
             if (file?.source === "local" && !file.pendingCleanupJobId && file.fullHash === cluster.hashKey && !protectedFile(file) && selected.size < MAX_REC_FILE_IDS) {
               await addFile(ctx, work, edits, "duplicates", file);
               selected.add(id);
             }
           }
           await flushAggregates(ctx, work, edits);
-          control.clusterOffset = end;
+          control.clusterOffset = next;
         } else control.clusterOffset = cluster.fileIds.length;
       } else control.clusterOffset = cluster?.fileIds?.length ?? 0;
       if (!cluster || control.clusterOffset >= cluster.fileIds.length) {

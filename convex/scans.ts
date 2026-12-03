@@ -3,7 +3,7 @@ import { internalAction, internalMutation, internalQuery, mutation, query } from
 import type { MutationCtx } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { requireMember, requireRole } from "./access";
-import { analysisStateForTenant, canPublishAnalysis, catalogGeneration, catalogAnalysisIsCurrent, analysisFollowUpDelay,
+import { analysisStateForTenant, canPublishAnalysis, catalogGeneration, catalogAnalysisIsCurrent, analysisFollowUpDelay, duplicateResultsAreCurrent,
   hasRequestedRestoreAnalysis, hasRequestedScanAnalysis, invalidateAnalysisInputs, ownsAnalysisRun, ANALYSIS_MIN_INTERVAL_MS } from "./catalogAnalysis";
 
 const configuredManualLimit = Number(process.env.DRIVEOS_MANUAL_ANALYSIS_MAX_FILES || 250000);
@@ -146,11 +146,19 @@ async function analysisStatusForState(ctx: any, state: any) {
     : state.analysisFunctionId || state.lastRunAt + ANALYSIS_OWNER_GRACE_MS <= Date.now());
   const status = stopped ? "failed" : state?.scheduled ? state.analysisClaimed ? "running" : "queued"
     : state?.analysisStatus === "completed" && !current ? "stale" : state?.analysisStatus ?? (current ? "idle" : "stale");
+  const error = stopped ? "The analysis worker stopped before it finished. Run analysis again."
+    : state?.analysisError ?? (status === "stale" ? "The catalog has changed since the last analysis." : null);
+  // A run that stopped after it began rewriting results leaves its fence up.
+  // Say which results stay hidden instead of only repeating the failure.
+  const partial = state?.resultBuildRunId && (status === "failed" || status === "stale")
+    ? duplicateResultsAreCurrent(state)
+      ? " Duplicate Center shows the rebuilt duplicate groups. Cleanup suggestions stay hidden until analysis runs again."
+      : " Partly rebuilt duplicate and cleanup results stay hidden until analysis runs again."
+    : "";
   return { status, catalogCurrent: current, lastRunAt: state?.lastRunAt || null,
     completedAt: state?.analysisCompletedAt ?? null,
     validatedAt: state?.analysisValidatedAt ?? null,
-    error: stopped ? "The analysis worker stopped before it finished. Run analysis again."
-      : state?.analysisError ?? (status === "stale" ? "The catalog has changed since the last analysis." : null),
+    error: partial ? `${error ?? "The last analysis did not finish."}${partial}` : error,
     maxFiles: MANUAL_ANALYSIS_MAX_FILES };
 }
 

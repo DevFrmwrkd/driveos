@@ -8,6 +8,7 @@ interface CatalogAnalysisState {
   scanAnalysisRequestVersion?: number;
   scanAnalysisResolvedVersion?: number;
   resultBuildRunId?: string;
+  duplicateResultGeneration?: number;
   restoreAnalysisRequestVersion?: number;
   restoreAnalysisResolvedVersion?: number;
 }
@@ -46,6 +47,14 @@ export function catalogAnalysisIsCurrent(state: CatalogAnalysisState | null | un
   return !state?.resultBuildRunId && catalogGeneration(state) <= (state?.analyzedGeneration ?? 0);
 }
 
+// Duplicate groups publish before recommendations. Once every group for the
+// current generation is written and pruned, the Duplicate Center may show them
+// while recommendations are still rebuilding, or after recommendations failed.
+export function duplicateResultsAreCurrent(state: CatalogAnalysisState | null | undefined): boolean {
+  return catalogAnalysisIsCurrent(state) ||
+    (state?.duplicateResultGeneration !== undefined && state.duplicateResultGeneration === catalogGeneration(state));
+}
+
 export async function analysisStateForTenant(ctx: any, tenantId: string) {
   return await ctx.db.query("analysisState").withIndex("by_tenant", (q: any) => q.eq("tenantId", tenantId)).first();
 }
@@ -67,6 +76,21 @@ export async function invalidateAnalysisInputs(ctx: any, tenantId: string) {
 // readers do not fan out over every recommendation/cluster to discover ghosts.
 export async function cachedAnalysisIsCurrent(ctx: any, tenantId: string): Promise<boolean> {
   return catalogAnalysisIsCurrent(await analysisStateForTenant(ctx, tenantId));
+}
+
+export async function cachedDuplicatesAreCurrent(ctx: any, tenantId: string): Promise<boolean> {
+  return duplicateResultsAreCurrent(await analysisStateForTenant(ctx, tenantId));
+}
+
+// The publication fence hides partly rebuilt results until a complete analysis
+// clears it. It blocks cleanup approval only while its builder can still write.
+// A failed, canceled or expired build leaves its partial results hidden, but
+// approval stays available because it revalidates every file and keep copy.
+export async function publicationInProgress(ctx: any, state: CatalogAnalysisState | null | undefined): Promise<boolean> {
+  if (!state?.resultBuildRunId) return false;
+  const id = ctx.db.normalizeId("analysisWorkspaces", state.resultBuildRunId);
+  const work = id ? await ctx.db.get(id) : null;
+  return work?.status === "active" && work.deadline > Date.now();
 }
 
 export function canPublishAnalysis(state: CatalogAnalysisState | null | undefined, capturedGeneration: number | undefined): boolean {

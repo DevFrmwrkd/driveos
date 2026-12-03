@@ -131,6 +131,9 @@ export default defineSchema({
     analysisFunctionId: v.optional(v.id("_scheduled_functions")),
     analysisClaimed: v.optional(v.boolean()),
     resultBuildRunId: v.optional(v.string()),
+    // Generation whose duplicate groups are completely published (see
+    // duplicateResultsAreCurrent). Cleared when a new group rewrite starts.
+    duplicateResultGeneration: v.optional(v.number()),
     analysisMode: v.optional(v.union(v.literal("manual"), v.literal("scan"), v.literal("restore"), v.literal("automatic"))),
     analysisStatus: v.optional(v.union(v.literal("queued"), v.literal("running"), v.literal("completed"), v.literal("failed"), v.literal("stale"))),
     analysisError: v.optional(v.string()),

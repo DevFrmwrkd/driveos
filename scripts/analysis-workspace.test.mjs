@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import ts from "typescript";
+import { getConvexSize } from "convex/values";
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const nodeRequire = createRequire(import.meta.url);
@@ -109,16 +110,65 @@ test("bounded duplicate collection checkpoints compact members without changing 
   assert.equal(cluster.wastedBytes, 1290);
 });
 
-test("oversized groups and catalog limits fail before publication and preserve previous results", async () => {
-  for (const [files, maximum, error] of [[1025, 2000, /1024-member/], [65, 64, /explicit analysis limit of 64/]]) {
-    const f = fixture(files);
-    const old = f.add("duplicateClusters", { tenantId: f.tenantId, hashKey: "old", type: "exact", status: "open", fileIds: [], fileCount: 2 });
-    let work = await f.start({ maxFiles: maximum });
-    await assert.rejects(async () => { while (work.phase === "collect") work = await f.step("collectDuplicatePage", work); }, error);
-    assert.deepEqual(f.table("duplicateClusters"), [old]);
-    assert.equal(f.rows.get(f.state._id).resultBuildRunId, undefined);
-    assert.equal(f.table("files").length, files);
-  }
+test("catalog limits fail before publication and preserve previous results", async () => {
+  const f = fixture(65);
+  const old = f.add("duplicateClusters", { tenantId: f.tenantId, hashKey: "old", type: "exact", status: "open", fileIds: [], fileCount: 2 });
+  let work = await f.start({ maxFiles: 64 });
+  await assert.rejects(async () => { while (work.phase === "collect") work = await f.step("collectDuplicatePage", work); }, /explicit analysis limit of 64/);
+  assert.deepEqual(f.table("duplicateClusters"), [old]);
+  assert.equal(f.rows.get(f.state._id).resultBuildRunId, undefined);
+  assert.equal(f.table("files").length, 65);
+});
+
+async function publishAll(f, extra) {
+  let work = await f.start(extra);
+  for (const [phase, name] of [["collect", "collectDuplicatePage"], ["publish", "publishDuplicatePage"], ["prune", "pruneDuplicatePage"]])
+    while (work.phase === phase) work = await f.step(name, work);
+  assert.equal(work.phase, "done");
+  return work;
+}
+const copy = (f, patch) => f.add("files", { tenantId: f.tenantId, name: "copy", path: "/qa/copy", sizeBytes: 10, modifiedAtFile: 1,
+  source: "local", storageTier: "hot", riskLevel: "green", isRaw: false, isFinal: false, ...patch });
+
+test("empty files and malformed hashes stay ungrouped without failing the real duplicates", async () => {
+  // QA reproduction: 1,025 empty files share the empty-content hash next to one 50 GB pair.
+  const f = fixture();
+  for (let index = 0; index < 1025; index++) copy(f, { name: `empty-${index}`, path: `/qa/empty/${index}`, sizeBytes: 0, quickHash: "d41d8cd98f00b204e9800998ecf8427e", fullHash: "d41d8cd98f00b204e9800998ecf8427e" });
+  const pair = [copy(f, { path: "/qa/a/master.mov", sizeBytes: 50 * 1024 ** 3, fullHash: "master" }), copy(f, { path: "/qa/b/master.mov", sizeBytes: 50 * 1024 ** 3, fullHash: "master" })];
+  for (const path of ["/qa/bad/1", "/qa/bad/2"]) copy(f, { path, fullHash: "x".repeat(513) });
+  const old = f.add("duplicateClusters", { tenantId: f.tenantId, hashKey: "d41d8cd98f00b204e9800998ecf8427e", type: "exact", status: "open", fileIds: [], fileCount: 1025 });
+  const work = await publishAll(f);
+  const clusters = f.table("duplicateClusters");
+  assert.deepEqual(clusters.map(cluster => cluster.hashKey), ["master"], "The previous empty-file group is pruned");
+  assert.ok(!clusters.some(cluster => cluster._id === old._id));
+  assert.deepEqual([...clusters[0].fileIds].sort(), pair.map(file => file._id).sort());
+  assert.equal(clusters[0].wastedBytes, 50 * 1024 ** 3);
+  assert.equal(f.state.resultBuildRunId, undefined);
+  assert.equal(f.state.duplicateResultGeneration, work.generation);
+});
+
+test("an oversized group lists its most trusted copies and keeps the recommended keep copy", async () => {
+  const f = fixture(), copies = [];
+  // The cold-archive copy arrives early and must survive every later replacement.
+  for (let index = 0; index < 600; index++) copies.push(copy(f, { path: `/qa/same/${index}`, modifiedAtFile: index + 1, fullHash: "same",
+    ...(index === 5 ? { storageTier: "cold" } : {}) }));
+  await publishAll(f);
+  const [cluster] = f.table("duplicateClusters");
+  assert.equal(cluster.fileIds.length, duplicates.MAX_DUPLICATE_MEMBERS);
+  assert.equal(cluster.fileCount, cluster.fileIds.length, "Cleanup keeps counts in step with the listed copies");
+  assert.equal(cluster.recommendedKeepFileId, copies[5]._id);
+  const expected = [copies[5], ...copies.slice(600 - (duplicates.MAX_DUPLICATE_MEMBERS - 1))].map(file => file._id);
+  assert.deepEqual([...cluster.fileIds].sort(), expected.sort());
+  assert.equal(cluster.totalBytes, 10 * cluster.fileCount);
+  assert.equal(cluster.wastedBytes, 10 * (cluster.fileCount - 1));
+  assert.match(cluster.explanation, new RegExp(`lists the ${duplicates.MAX_DUPLICATE_MEMBERS} most trusted copies; ${600 - duplicates.MAX_DUPLICATE_MEMBERS} more`));
+});
+
+test("a page touching 64 full duplicate groups stays inside the page write budget", () => {
+  // Real Convex IDs are 32 characters; the hash is at its accepted maximum.
+  const member = { id: "k".repeat(32), score: 180.123456789, projectId: "p".repeat(32) };
+  const aggregate = { type: "exact", hash: "h".repeat(512), count: 1_000_000, members: Array.from({ length: duplicates.MAX_DUPLICATE_MEMBERS }, () => member) };
+  assert.ok(64 * getConvexSize(aggregate) <= duplicates.DUPLICATE_PAGE_WRITE_BYTES, `${64 * getConvexSize(aggregate)} bytes`);
 });
 
 test("owned steps reject canceled, failed, completed, missing and replaced scheduled parents", async () => {

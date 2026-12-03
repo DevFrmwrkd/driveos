@@ -60,11 +60,18 @@ const settings = load(path.join(repository, "convex/settings.ts"));
 const projects = load(path.join(repository, "convex/projects.ts"));
 const cleanup = load(path.join(repository, "convex/cleanup.ts"));
 const analysisWorkspace = load(path.join(repository, "convex/analysisWorkspace.ts"));
-const { catalogAnalysisIsCurrent } = load(path.join(repository, "convex/catalogAnalysis.ts"));
+const { catalogAnalysisIsCurrent, duplicateResultsAreCurrent } = load(path.join(repository, "convex/catalogAnalysis.ts"));
 
-test("an unchanged catalog hides partial publication and blocks cached cleanup approval", async () => {
+function addBuild(f, patch) {
+  const build = { _id: "analysisWorkspaces:build", tenantId: f.ctx.tenantId, purpose: "recommendations", status: "active", deadline: Date.now() + 60_000, ...patch };
+  f.tables.analysisWorkspaces.push(build);
+  f.documents.set(build._id, build);
+  return build;
+}
+
+test("an unchanged catalog hides partial publication and blocks cached cleanup approval while its build is active", async () => {
   const f = fixture(3, 3);
-  f.state.resultBuildRunId = "workspace:partial";
+  f.state.resultBuildRunId = addBuild(f)._id;
   assert.equal(catalogAnalysisIsCurrent(f.state), false);
   assert.deepEqual(await duplicates.list.handler(f.ctx, {}), []);
   assert.equal(await duplicates.getCluster.handler(f.ctx, { clusterId: f.cluster._id }), null);
@@ -72,6 +79,24 @@ test("an unchanged catalog hides partial publication and blocks cached cleanup a
   const before = structuredClone([...f.documents.values()]);
   await assert.rejects(cleanup.queueQuarantine.handler(f.ctx, { fileIds: [f.live._id] }), /being rebuilt/);
   assert.deepEqual([...f.documents.values()], before, "A cached client cannot approve partially rebuilt results");
+});
+
+test("a stopped build keeps partial results hidden without blocking cleanup approval", async () => {
+  for (const build of [null, { deadline: Date.now() - 1 }, { status: "discarding" }]) {
+    const f = fixture(3, 3);
+    f.state.resultBuildRunId = build ? addBuild(f, build)._id : "analysisWorkspaces:discarded";
+    assert.deepEqual(await duplicates.list.handler(f.ctx, {}), []);
+    assert.deepEqual(await recommendations.list.handler(f.ctx, {}), []);
+    // Approval reaches per-file validation instead of waiting on a build that cannot finish.
+    await assert.rejects(cleanup.queueQuarantine.handler(f.ctx, { fileIds: [f.deleted._id] }), /no longer available/);
+  }
+});
+
+test("complete duplicate groups stay visible only for their own generation", () => {
+  assert.equal(duplicateResultsAreCurrent({ catalogGeneration: 3, analyzedGeneration: 2, resultBuildRunId: "w", duplicateResultGeneration: 3 }), true);
+  assert.equal(duplicateResultsAreCurrent({ catalogGeneration: 4, analyzedGeneration: 2, resultBuildRunId: "w", duplicateResultGeneration: 3 }), false);
+  assert.equal(duplicateResultsAreCurrent({ catalogGeneration: 3, analyzedGeneration: 3, resultBuildRunId: "w" }), false);
+  assert.equal(duplicateResultsAreCurrent({ catalogGeneration: 3, analyzedGeneration: 3 }), true);
 });
 
 test("only the matching owner completing the captured generation releases publication", async () => {
@@ -215,6 +240,59 @@ function useActualAnalysisConsumers(f, handlers = scansOff) {
   };
   return { actions, catalogReads };
 }
+
+test("a recommendations failure after duplicate publication keeps rebuilt groups visible and approval available", async t => {
+  const time = clock(t), f = fixture(3, 3, scansOff);
+  Object.assign(f.state, { scheduled: false, dirtyCount: 0 });
+  const pair = ["/a/master.mov", "/b/master.mov"].map((filePath, index) => {
+    const file = { _id: `files:pair-${index}`, tenantId: f.ctx.tenantId, name: "master.mov", path: filePath, sizeBytes: 50 * 1024 ** 3,
+      source: "local", fullHash: "f".repeat(64), modifiedAtFile: 1, storageTier: "hot", riskLevel: "green", classification: "OTHER", isRaw: false, isFinal: false };
+    f.tables.files.push(file); f.documents.set(file._id, file); return file;
+  });
+  useActualAnalysisConsumers(f);
+  const mutate = f.ctx.runMutation;
+  f.ctx.runMutation = async (reference, args) => {
+    if (reference === "collectRecommendationPage") throw new Error("Analysis exceeded its bounded runtime.");
+    return mutate(reference, args);
+  };
+  assert.equal((await scansOff.requestAnalysis.handler(f.ctx, {})).scheduled, true);
+  await assert.rejects(f.runScheduled(0), /bounded runtime/);
+  const status = await scansOff.analysisStatus.handler(f.ctx, {});
+  assert.equal(status.status, "failed");
+  assert.match(status.error, /bounded runtime/);
+  assert.match(status.error, /Duplicate Center shows the rebuilt duplicate groups\. Cleanup suggestions stay hidden until analysis runs again\./);
+  assert.ok(f.state.resultBuildRunId, "Previous recommendations are not shown next to the rebuilt groups");
+  assert.deepEqual((await duplicates.list.handler(f.ctx, {})).map(group => [...group.fileIds].sort()), [pair.map(file => file._id)]);
+  assert.deepEqual(await recommendations.list.handler(f.ctx, {}), []);
+  await assert.rejects(cleanup.queueQuarantine.handler(f.ctx, { fileIds: [f.deleted._id] }), /no longer available/);
+
+  // The next complete analysis clears the fence and publishes both result sets.
+  f.ctx.runMutation = mutate;
+  time.set(time.now + 5 * MINUTE);
+  assert.equal((await scansOff.requestAnalysis.handler(f.ctx, {})).scheduled, true);
+  await f.runScheduled(1);
+  assert.equal(f.state.resultBuildRunId, undefined);
+  assert.equal((await scansOff.analysisStatus.handler(f.ctx, {})).status, "completed");
+  assert.equal((await duplicates.list.handler(f.ctx, {})).length, 1);
+  assert.ok((await recommendations.list.handler(f.ctx, {})).some(rec => rec.type === "remove_duplicate"));
+});
+
+test("a failed duplicate rewrite hides its partial groups and says so", async t => {
+  clock(t);
+  const f = fixture(3, 3, scansOff);
+  Object.assign(f.state, { scheduled: false, dirtyCount: 0 });
+  useActualAnalysisConsumers(f);
+  const mutate = f.ctx.runMutation;
+  f.ctx.runMutation = async (reference, args) => {
+    if (reference === "pruneDuplicatePage") throw new Error("Analysis exceeded its bounded runtime.");
+    return mutate(reference, args);
+  };
+  await scansOff.requestAnalysis.handler(f.ctx, {});
+  await assert.rejects(f.runScheduled(0), /bounded runtime/);
+  assert.match((await scansOff.analysisStatus.handler(f.ctx, {})).error, /Partly rebuilt duplicate and cleanup results stay hidden until analysis runs again\./);
+  assert.deepEqual(await duplicates.list.handler(f.ctx, {}), []);
+  assert.deepEqual(await recommendations.list.handler(f.ctx, {}), []);
+});
 
 function addProject(f, patch = {}) {
   const project = { _id: "projects:1", tenantId: f.ctx.tenantId, ownerId: "qa", name: "QA Project",

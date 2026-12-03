@@ -63,13 +63,18 @@ export async function beginPublication(ctx: any, work: any): Promise<void> {
   if (!state) throw new ConvexError("Analysis publication requires its catalog state.");
   if (!work.owned && state.resultBuildRunId && state.resultBuildRunId !== String(work._id))
     throw new ConvexError("Incomplete results require a full analysis before rebuilding standalone results.");
-  await ctx.db.patch(state._id, { resultBuildRunId: String(work._id) });
+  // Rewriting duplicate groups also hides the previous complete group set.
+  await ctx.db.patch(state._id, { resultBuildRunId: String(work._id),
+    ...(work.purpose === "duplicates" ? { duplicateResultGeneration: undefined } : {}) });
 }
 
 export async function finishPublication(ctx: any, work: any): Promise<void> {
   await requireWorkspace(ctx, String(work._id), work.purpose);
-  if (work.owned) return; // The parent publishes duplicate + recommendation results together.
   const state = await analysisStateForTenant(ctx, work.tenantId);
+  // Every duplicate group for this generation is now written and pruned. The
+  // groups may be shown even if the recommendations that follow fail.
+  if (state && work.purpose === "duplicates") await ctx.db.patch(state._id, { duplicateResultGeneration: work.generation });
+  if (work.owned) return; // The parent publishes duplicate + recommendation results together.
   if (state && !state.scheduled && state.resultBuildRunId === String(work._id) && catalogGeneration(state) === work.generation)
     await ctx.db.patch(state._id, { resultBuildRunId: undefined });
 }

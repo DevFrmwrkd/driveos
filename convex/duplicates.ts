@@ -3,7 +3,7 @@ import { internalAction, internalMutation, internalQuery, mutation, query } from
 import { internal } from "./_generated/api";
 import { requireMember, inTenant } from "./access";
 import { protectedFile } from "./jobUtils";
-import { cachedAnalysisIsCurrent } from "./catalogAnalysis";
+import { cachedDuplicatesAreCurrent } from "./catalogAnalysis";
 import { resolvedByCleanup, unmarkedUserDecision, USER_RESOLUTION } from "./duplicateResolution";
 import { ANALYSIS_PAGE_ROWS, ANALYSIS_PAGE_BYTES, requireWorkspace, findEntry, putEntry, beginPublication, finishPublication } from "./analysisWorkspace";
 
@@ -14,7 +14,7 @@ export const list = query({
   args: {},
   handler: async (ctx) => {
     const { tenantId } = await requireMember(ctx);
-    if (!await cachedAnalysisIsCurrent(ctx, tenantId)) return [];
+    if (!await cachedDuplicatesAreCurrent(ctx, tenantId)) return [];
     // Only this tenant's open clusters appear in the Duplicate Center. Indexed +
     // capped: fetch the top clusters by wasted bytes and resolve a bounded number
     // of files per cluster (an uncapped version crashed once catalogs grew).
@@ -68,7 +68,7 @@ export const getCluster = query({
   args: { clusterId: v.string() },
   handler: async (ctx, args) => {
     const { tenantId } = await requireMember(ctx);
-    if (!await cachedAnalysisIsCurrent(ctx, tenantId)) return null;
+    if (!await cachedDuplicatesAreCurrent(ctx, tenantId)) return null;
     const id = ctx.db.normalizeId("duplicateClusters", args.clusterId);
     if (!id) return null;
     const cluster = inTenant(await ctx.db.get(id), tenantId);
@@ -108,7 +108,14 @@ function getTrustScore(file: TrustFile) {
   return score;
 }
 
-const MAX_DUPLICATE_MEMBERS = 1024;
+// A group lists at most this many copies: its most trusted ones, so the
+// recommended keep copy is always listed. Cleaning the listed copies resolves
+// the group, and the next analysis reopens it with the remaining copies. At 512
+// members a page touching 64 full groups stays near 3.1 MiB, inside the page
+// write budget below; 1,024 members would need about 6.2 MiB.
+export const MAX_DUPLICATE_MEMBERS = 512;
+export const DUPLICATE_PAGE_WRITE_BYTES = 4 * 1024 * 1024;
+const MAX_DUPLICATE_HASH_LENGTH = 512;
 
 // Each transaction owns a bounded catalog page and its durable checkpoint.
 // Actions never retain a catalog-sized map, full file objects, or stale-ID set.
@@ -125,26 +132,38 @@ export const collectDuplicatePage = internalMutation({
     if (filesRead > work.maxFiles) throw new Error(`Catalog exceeds the explicit analysis limit of ${work.maxFiles} files. No partial duplicate results were published.`);
     const aggregates = new Map<string, { entry: any; value: any; wasCandidate: boolean }>();
     for (const file of page.page) {
+      // Every empty file has the same content hash, and removing one frees no space.
+      if (!(file.sizeBytes > 0)) continue;
       const type = file.fullHash ? "exact" : file.quickHash ? "likely" : null;
       if (!type) continue;
       const hash = (file.fullHash || file.quickHash)!;
-      if (hash.length > 512) throw new Error("Duplicate hash exceeds the 512-character analysis limit. No complete results were published.");
+      // A malformed hash cannot match a real copy. Leave that file ungrouped
+      // instead of failing every result for the tenant.
+      if (hash.length > MAX_DUPLICATE_HASH_LENGTH) continue;
       const key = `${type}:${hash}`;
       let staged = aggregates.get(key);
       if (!staged) {
         const entry = await findEntry(ctx, args.workspaceId, "duplicate", key);
-        staged = { entry, value: entry?.value ?? { type, hash, members: [] }, wasCandidate: (entry?.value.members.length ?? 0) >= 2 };
+        staged = { entry, value: entry?.value ?? { type, hash, count: 0, members: [] }, wasCandidate: (entry?.value.members.length ?? 0) >= 2 };
         aggregates.set(key, staged);
       }
       const aggregate = staged.value;
-      if (aggregate.members.length >= MAX_DUPLICATE_MEMBERS)
-        throw new Error(`A duplicate group exceeds the explicit ${MAX_DUPLICATE_MEMBERS}-member analysis limit. No partial duplicate results were published.`);
-      aggregate.members.push({ id: String(file._id), score: getTrustScore(file as any), ...(file.projectId ? { projectId: file.projectId } : {}) });
+      const member = { id: String(file._id), score: getTrustScore(file as any), ...(file.projectId ? { projectId: file.projectId } : {}) };
+      aggregate.count = (aggregate.count ?? aggregate.members.length) + 1;
+      if (aggregate.members.length < MAX_DUPLICATE_MEMBERS) aggregate.members.push(member);
+      else {
+        // Replace the least trusted listed copy. The most trusted copy is
+        // never the one replaced, so the recommended keep copy stays listed.
+        let lowest = 0;
+        for (let index = 1; index < aggregate.members.length; index++)
+          if (aggregate.members[index].score < aggregate.members[lowest].score) lowest = index;
+        if (member.score > aggregate.members[lowest].score) aggregate.members[lowest] = member;
+      }
     }
     let writtenBytes = 0;
     for (const [key, staged] of aggregates) {
       writtenBytes += getConvexSize(staged.value);
-      if (writtenBytes > 4 * 1024 * 1024) throw new Error("Duplicate page exceeds the bounded staging-write budget. No complete results were published.");
+      if (writtenBytes > DUPLICATE_PAGE_WRITE_BYTES) throw new Error("Duplicate page exceeds the bounded staging-write budget. No complete results were published.");
       await putEntry(ctx, work, "duplicate", key, staged.value, staged.entry);
       // A second compact entry is created only when this hash becomes a real
       // group. Publication never pages through all singleton hashes. Aggregate
@@ -193,14 +212,19 @@ export const publishDuplicatePage = internalMutation({
       if (!keep || keep.tenantId !== work.tenantId || keep.deletedAt !== undefined ||
           (aggregate.type === "exact" ? keep.fullHash : keep.fullHash ? undefined : keep.quickHash) !== aggregate.hash)
         throw new Error("A duplicate keeper changed during analysis. Run analysis again.");
+      // Counts and bytes describe the listed copies, which cleanup keeps in step
+      // with fileIds. A capped group says how many copies it does not list.
       const wastedBytes = keep.sizeBytes * (members.length - 1);
+      const unlisted = Math.max(0, (aggregate.count ?? members.length) - members.length);
+      const capNote = unlisted > 0
+        ? ` This group lists the ${members.length.toLocaleString()} most trusted copies; ${unlisted.toLocaleString()} more are listed after these are cleaned up.` : "";
       await writeCluster(ctx, work.tenantId, { type: aggregate.type, hashKey: aggregate.hash,
         fileIds: members.map((member: any) => member.id), projectIds: Array.from(new Set(members.map((member: any) => member.projectId).filter(Boolean))),
         totalBytes: keep.sizeBytes * members.length, wastedBytes, fileCount: members.length, recommendedKeepFileId: String(keep._id),
         riskLevel: aggregate.type === "exact" ? keep.riskLevel : "yellow",
-        explanation: aggregate.type === "exact"
+        explanation: (aggregate.type === "exact"
           ? `Found ${members.length} exact duplicates of "${keep.name}" across different locations. Wasting ${(wastedBytes / (1024 ** 3)).toFixed(1)} GB. Keep recommended: "${keep.path}"`
-          : `Found ${members.length} likely duplicates of "${keep.name}" based on quick hashing. Needs review.`,
+          : `Found ${members.length} likely duplicates of "${keep.name}" based on quick hashing. Needs review.`) + capNote,
       }, Date.now(), args.workspaceId);
       count++;
     }

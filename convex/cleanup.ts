@@ -8,7 +8,7 @@ import { decideJobLease, jobAvailableToAgent, withoutClaimToken } from "./jobLea
 import { cleanupPathIdentity, KEEP_COPY_PROTOCOL, KEEP_COPY_REVIEW, keepCopyReservedIds, purgeItemMetadata, requiresKeepCopy, validKeepCopyProof } from "./keepCopy";
 import { CLEANUP_RESOLUTION, cleanupMayResolve, resolvedByCleanup, unmarkedUserDecision, USER_RESOLUTION } from "./duplicateResolution";
 import { requestRestoreAnalysis } from "./scans";
-import { analysisStateForTenant } from "./catalogAnalysis";
+import { analysisStateForTenant, publicationInProgress } from "./catalogAnalysis";
 
 const EDITORS = ["admin", "producer", "editor", "assistant_editor"];
 const ACTIVE_QUARANTINE = new Set(["quarantined", "pending_restore", "pending_purge"]);
@@ -160,8 +160,10 @@ async function validatedFiles(ctx: any, tenantId: string, ids: string[]) {
 async function queueFiles(ctx: any, member: any, ids: string[], purgeAfter = false, recommendationId?: string,
   selectedRecommendationIds: string[] = recommendationId ? [recommendationId] : []) {
   if (purgeAfter && member.role !== "admin") throw new ConvexError("Only admins can permanently delete files.");
-  const analysis = await analysisStateForTenant(ctx, member.tenantId);
-  if (analysis?.resultBuildRunId) throw new ConvexError("Analysis results are being rebuilt. Wait for analysis to finish before approving cleanup.");
+  // A stopped build leaves its fence (partial results stay hidden) but no longer
+  // blocks approval; validatedFiles rechecks every file and keep copy below.
+  if (await publicationInProgress(ctx, await analysisStateForTenant(ctx, member.tenantId)))
+    throw new ConvexError("Analysis results are being rebuilt. Wait for analysis to finish before approving cleanup.");
   const files = await validatedFiles(ctx, member.tenantId, ids);
   const groups = new Map<string, any[]>();
   for (const file of files) groups.set(file.machineId, [...(groups.get(file.machineId) ?? []), file]);

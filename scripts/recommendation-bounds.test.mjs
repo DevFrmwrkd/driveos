@@ -266,13 +266,23 @@ test("page replay is idempotent and a changed generation rejects the next checkp
   assert.deepEqual(f.rows("recommendations").map(x => x._id), [previous._id]);
 });
 
-test("oversized duplicate lookup metadata fails before replacing previous recommendations", async () => {
+test("oversized duplicate lookup metadata is skipped without failing recommendations", async () => {
   const f = fixture(), previous = f.old(), keep = f.file({ fullHash: hash });
-  const heavy = f.file({ fullHash: hash, metadata: { padding: "x".repeat(70 * 1024) } });
+  const padding = { metadata: { padding: "x".repeat(70 * 1024) } };
+  const heavy = f.file({ fullHash: hash, ...padding }), after = f.file({ fullHash: hash, sizeBytes: 7 });
   f.add("duplicateClusters", { tenantId: f.ctx.tenantId, status: "open", type: "exact", hashKey: hash,
-    recommendedKeepFileId: keep._id, fileIds: [keep._id, heavy._id], wastedBytes: 10 });
-  await assert.rejects(f.generate(), /bounded recommendation lookup metadata limit/);
-  assert.deepEqual(f.rows("recommendations").map(x => x._id), [previous._id]);
+    recommendedKeepFileId: keep._id, fileIds: [keep._id, heavy._id, after._id], wastedBytes: 10 });
+  // An oversized keep copy skips its whole group.
+  const otherHash = "e".repeat(64), heavyKeep = f.file({ fullHash: otherHash, ...padding }), orphan = f.file({ fullHash: otherHash });
+  f.add("duplicateClusters", { tenantId: f.ctx.tenantId, status: "open", type: "exact", hashKey: otherHash,
+    recommendedKeepFileId: heavyKeep._id, fileIds: [heavyKeep._id, orphan._id], wastedBytes: 5 });
+  assert.equal((await f.generate()).count, 1);
+  const rows = f.rows("recommendations");
+  assert.ok(!rows.some(x => x._id === previous._id));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].type, "remove_duplicate");
+  assert.deepEqual(rows[0].affectedFileIds, [after._id]);
+  assert.equal(rows[0].affectedBytes, 7);
   assert.equal(f.row(f.stateId).resultBuildRunId, undefined);
 });
 
@@ -293,10 +303,38 @@ test("unchanged-generation publication stays hidden and replay cannot double-ins
   assert.equal((await handlers.recommendations.list.handler(f.ctx, {})).length, 1);
 });
 
-test("too many projects fail visibly without replacing the previous published output", async () => {
-  const f = fixture(), previous = f.old();
-  for (let i = 0; i < 1001; i++) f.project();
-  await assert.rejects(f.generate(), /project limit of 1000/);
-  assert.deepEqual(f.rows("recommendations").map(x => x._id), [previous._id]);
+test("more than 1,000 projects cap project suggestions instead of failing and log the limit", async () => {
+  const f = fixture(), previous = f.old(), projects = [];
+  for (let i = 0; i < handlers.recommendations.MAX_REC_PROJECTS + 1; i++) projects.push(f.project({ status: "delivered", tier: "hot" }));
+  const result = await f.generate();
+  assert.equal(result.count, handlers.recommendations.MAX_REC_PROJECTS);
+  const rows = f.rows("recommendations");
+  assert.ok(!rows.some(x => x._id === previous._id));
+  assert.ok(rows.every(x => x.type === "move_to_warm"));
+  assert.deepEqual(new Set(rows.map(x => x.projectId)), new Set(projects.slice(0, -1).map(x => x._id)));
+  const [audit] = f.rows("auditLogs");
+  assert.equal(audit.action, "analysis_limited");
+  assert.match(audit.message, /cover the first 1,000 projects/);
+  assert.equal(f.row(f.stateId).resultBuildRunId, undefined);
+});
+
+test("exactly 1,000 projects are all analyzed without a limit entry", async () => {
+  const f = fixture();
+  for (let i = 0; i < handlers.recommendations.MAX_REC_PROJECTS; i++) f.project({ status: "delivered", tier: "hot" });
+  assert.equal((await f.generate()).count, handlers.recommendations.MAX_REC_PROJECTS);
+  assert.deepEqual(f.rows("auditLogs"), []);
+});
+
+test("an oversized project and its files are skipped without failing recommendations", async () => {
+  const f = fixture();
+  const heavy = f.project({ status: "delivered", tier: "hot", notes: "x".repeat(17 * 1024) });
+  const normal = f.project({ status: "delivered", tier: "hot" });
+  f.file({ projectId: heavy._id, classification: "CACHE", sizeBytes: 5 });
+  const cache = f.file({ projectId: normal._id, classification: "CACHE", sizeBytes: 9 });
+  await f.generate();
+  const rows = f.rows("recommendations");
+  assert.deepEqual(rows.find(x => x.type === "delete_cache").affectedFileIds, [cache._id]);
+  assert.deepEqual(rows.filter(x => x.type === "move_to_warm").map(x => x.projectId), [normal._id]);
+  assert.match(f.rows("auditLogs")[0].message, /1 project\(s\) with oversized metadata were skipped/);
   assert.equal(f.row(f.stateId).resultBuildRunId, undefined);
 });
