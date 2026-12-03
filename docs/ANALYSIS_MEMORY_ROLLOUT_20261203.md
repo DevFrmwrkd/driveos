@@ -45,3 +45,9 @@ Before deployment, compare fresh production modules with the recorded baseline a
 Keep the historical failed run intact. A real authenticated Request analysis action is the appropriate way to start the replacement run: it preserves role checks, cooldown, run ownership and the configured file budget. Do not impersonate a teammate, clear the error to imply success, or call a standalone analyzer to bypass those controls. The result is verified only when the new run reports completed/current or an explicit safe limit outcome.
 
 Rollback requires a forward-compatible backend. After a successful new run, the scratch tables and publication fields are part of the stored schema; do not blindly push the earlier schema over them.
+
+## Resumable throughput follow-up
+
+The production run completed duplicate analysis of all246,622 active tenant files and published11,974 groups. The fixed eight-row recommendation step was progressing too slowly for the orchestration runtime, so the collector now uses64-row pages with at most eight distinct project document lookups per transaction. Pages containing more projects resume from an atomic offset; only processed rows advance file-budget counters. Shared-project and unassigned files process a full page. Existing eight-row cursors resume with an absent offset treated as zero; no job restart or owner manipulation is needed.
+
+The follow-up profile records its verified predecessor (PR73,55-module set) in manifest.previousArtifact. Before updating production, compare against that deployed predecessor rather than the historical53-module baseline. Exactly one deployed source file changes; the remaining six analysis changes and every protected baseline file are preserved. Review tests cover legacy continuation, heavy projects, partial-page replay, budget/generation rollback and64-row throughput.

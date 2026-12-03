@@ -53,9 +53,10 @@ export const get = query({
 export const MAX_REC_FILE_IDS = 4000;
 const IDS_PER_ENTRY = 256;
 export const MAX_REC_PROJECTS = 1000;
-// Each file may dereference a different project before its size can be checked.
+// Resume a partially processed file page before its ninth distinct project read.
 // Eight maximum-size project documents fit below the transaction read budget.
-export const RECOMMENDATION_FILE_PAGE_ROWS = 8;
+export const RECOMMENDATION_FILE_PAGE_ROWS = 64;
+const MAX_PROJECT_LOOKUPS_PER_STEP = 8;
 const PROJECT_PAGE_ROWS = 8;
 const DUPLICATE_LOOKUP_ROWS = 32;
 const MAX_LOOKUP_FILE_BYTES = 64 * 1024;
@@ -168,7 +169,7 @@ export const initRecommendationWorkspace = internalMutation({
     const settings = await workspaceSettings(ctx, work.tenantId);
     const control = { settings, timestamp: Date.now(), recommendationCount: 0, projectCount: 0,
       projectCursor: null, projectsOverLimit: false, oversizedProjects: 0, globalsStaged: false, clusterCursor: null, clustersRead: 0,
-      currentClusterId: null, clusterOffset: 0, clusterPageDone: false, outputCursor: null };
+      currentClusterId: null, clusterOffset: 0, clusterPageDone: false, outputCursor: null, filePageOffset: 0 };
     return checkpoint(ctx, work, control);
   },
 });
@@ -181,9 +182,16 @@ export const collectRecommendationPage = internalMutation({
     const page = await ctx.db.query("files")
       .withIndex("by_tenant_active", (q: any) => q.eq("tenantId", work.tenantId).eq("deletedAt", undefined))
       .paginate({ cursor: work.cursor, numItems: RECOMMENDATION_FILE_PAGE_ROWS, maximumRowsRead: RECOMMENDATION_FILE_PAGE_ROWS, maximumBytesRead: ANALYSIS_PAGE_BYTES });
-    if (work.filesRead + page.page.length > work.maxFiles) throw new ConvexError(`Catalog exceeds the explicit analysis limit of ${work.maxFiles} files. No partial recommendations were published.`);
+    const offset = control.filePageOffset ?? 0;
+    if (!Number.isSafeInteger(offset) || offset < 0 || (offset > 0 && offset >= page.page.length))
+      throw new ConvexError("Invalid recommendation file-page checkpoint.");
     const edits = new Map<string, AggregateEdit>(), projects = new Map<string, any>();
-    for (const file of page.page) {
+    let nextOffset = offset;
+    for (; nextOffset < page.page.length; nextOffset++) {
+      const file = page.page[nextOffset];
+      if (file.projectId && !projects.has(file.projectId) && projects.size >= MAX_PROJECT_LOOKUPS_PER_STEP) break;
+      if (work.filesRead + nextOffset - offset + 1 > work.maxFiles)
+        throw new ConvexError(`Catalog exceeds the explicit analysis limit of ${work.maxFiles} files. No partial recommendations were published.`);
       if (file.deletedAt !== undefined || file.tenantId !== work.tenantId) continue;
       let project: any = null;
       if (file.projectId) {
@@ -213,9 +221,13 @@ export const collectRecommendationPage = internalMutation({
       }
     }
     await flushAggregates(ctx, work, edits);
-    work.filesRead += page.page.length;
-    work.cursor = page.continueCursor;
-    if (page.isDone) work.phase = "projects";
+    if (nextOffset === offset && page.page.length) throw new ConvexError("Recommendation collection made no progress.");
+    work.filesRead += nextOffset - offset;
+    control.filePageOffset = nextOffset === page.page.length ? 0 : nextOffset;
+    if (nextOffset === page.page.length) {
+      work.cursor = page.continueCursor;
+      if (page.isDone) work.phase = "projects";
+    }
     return checkpoint(ctx, work, control);
   },
 });

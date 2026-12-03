@@ -363,17 +363,86 @@ test("distinct maximum-size projects stay within each transaction read budget wi
   }
   const normal = f.project({ status: "delivered", tier: "hot" });
   const cache = f.file({ projectId: normal._id, classification: "CACHE", sizeBytes: 9 });
-  const { status } = await f.ready();
+  const { work, status: initial } = await f.start();
+  let status = initial;
+  const processed = [];
+  while (status.phase === "collect") {
+    const previous = status.filesRead;
+    const args = { workspaceId: work._id, sequence: status.sequence };
+    status = await f.ctx.runMutation("recommendations:collectRecommendationPage", args);
+    processed.push(status.filesRead - previous);
+    assert.deepEqual(await f.ctx.runMutation("recommendations:collectRecommendationPage", args), status);
+    assert.equal(f.row(work._id).cursor, status.phase === "collect" ? null : "25");
+  }
+  assert.deepEqual(processed, [8, 8, 8, 1]);
   assert.equal(status.filesRead, oversizedProjects + 1, "Skipped project metadata must not skip catalogue progress.");
   const collected = f.pages.filter(page => page.table === "files");
-  assert.deepEqual(collected.map(page => page.count), [8, 8, 8, 1]);
-  assert.equal(collected.reduce((count, page) => count + page.count, 0), oversizedProjects + 1);
-  assert.ok(collected.every(page => page.maximumRowsRead === 8));
+  assert.deepEqual(collected.map(page => page.count), [25, 25, 25, 25]);
+  assert.ok(collected.every(page => page.maximumRowsRead === 64));
   const mutations = f.transactionReads.filter(call => call.reference === "recommendations:collectRecommendationPage");
   assert.equal(Math.max(...mutations.map(call => call.projectPointReads)), 8);
   assert.ok(f.transactionReads.every(call => call.bytes <= 16 * 1024 * 1024));
+  while (status.phase === "projects") status = await f.ctx.runMutation("recommendations:stageRecommendationProjects", { workspaceId: work._id, sequence: status.sequence });
   const output = f.rows("analysisEntries").filter(entry => entry.kind === "rec-output").map(entry => entry.value);
   assert.deepEqual(output.find(rec => rec.type === "delete_cache").affectedFileIds, [cache._id]);
   assert.deepEqual(output.filter(rec => rec.type === "move_to_warm").map(rec => rec.projectId), [normal._id]);
   assert.match(f.rows("auditLogs")[0].message, /24 project\(s\) with oversized metadata were skipped/);
+});
+
+test("shared-project and unassigned catalogue pages process 64 files in one checkpoint", async () => {
+  for (const sharedProject of [false, true]) {
+    const f = fixture(), project = sharedProject ? f.project() : null;
+    for (let index = 0; index < 65; index++) f.file({ classification: "CACHE", ...(project ? { projectId: project._id } : {}) });
+    const { work, status } = await f.start();
+    const first = await f.ctx.runMutation("recommendations:collectRecommendationPage", { workspaceId: work._id, sequence: status.sequence });
+    assert.equal(first.filesRead, 64);
+    assert.equal(f.row(work._id).cursor, "64");
+    assert.equal(f.rows("analysisEntries").find(row => row.kind === "control").value.filePageOffset, 0);
+    assert.equal(f.transactionReads.at(-1).projectPointReads, sharedProject ? 1 : 0);
+  }
+});
+
+test("mid-page budget and generation failures preserve the committed prefix", async () => {
+  for (const failure of ["budget", "generation"]) {
+    const f = fixture(), previous = f.old();
+    for (let index = 0; index < 10; index++) {
+      const project = f.project();
+      f.file({ classification: "CACHE", projectId: project._id });
+    }
+    const { work, status } = await f.start();
+    const first = await f.ctx.runMutation("recommendations:collectRecommendationPage", { workspaceId: work._id, sequence: status.sequence });
+    assert.equal(first.filesRead, 8);
+    assert.equal(f.row(work._id).cursor, null);
+    const control = () => f.rows("analysisEntries").find(row => row.kind === "control").value;
+    assert.equal(control().filePageOffset, 8);
+    if (failure === "budget") await f.ctx.db.patch(work._id, { maxFiles: 9 });
+    else await f.ctx.db.patch(f.stateId, { catalogGeneration: 2 });
+    await assert.rejects(f.ctx.runMutation("recommendations:collectRecommendationPage", { workspaceId: work._id, sequence: first.sequence }), failure === "budget" ? /explicit analysis limit of 9/ : /catalog changed/i);
+    assert.equal(f.row(work._id).filesRead, 8);
+    assert.equal(control().filePageOffset, 8);
+    assert.equal(f.rows("analysisEntries").find(row => row.kind === "rec-aggregate" && row.key === "cache").value.count, 8);
+    assert.deepEqual(f.rows("recommendations").map(row => row._id), [previous._id]);
+  }
+});
+
+test("legacy eight-row checkpoints resume without a file-page offset", async () => {
+  const f = fixture();
+  for (let index = 0; index < 72; index++) f.file({ classification: "CACHE" });
+  const { work, status } = await f.start();
+  await f.ctx.db.patch(work._id, { cursor: "8", filesRead: 8 });
+  const liveWork = f.row(work._id), originalIds = f.rows("files").slice(0, 8).map(row => row._id);
+  await handlers.analysisWorkspace.putEntry(f.ctx, liveWork, "rec-aggregate", "cache", { count: 8, totalBytes: 80, selectedCount: 8, selectedBytes: 80 });
+  await handlers.analysisWorkspace.putEntry(f.ctx, liveWork, "rec-ids", "cache:0", originalIds);
+  const control = f.rows("analysisEntries").find(row => row.kind === "control");
+  const value = { ...control.value }; delete value.filePageOffset;
+  await f.ctx.db.patch(control._id, { value });
+  const next = await f.ctx.runMutation("recommendations:collectRecommendationPage", { workspaceId: work._id, sequence: status.sequence });
+  assert.equal(next.filesRead, 72);
+  assert.equal(next.phase, "projects");
+  assert.equal(f.row(work._id).cursor, "72");
+  assert.equal(f.rows("analysisEntries").find(row => row.kind === "rec-aggregate" && row.key === "cache").value.count, 72);
+  const ids = f.rows("analysisEntries").find(row => row.kind === "rec-ids" && row.key === "cache:0").value;
+  assert.equal(ids.length, 72);
+  assert.equal(new Set(ids).size, 72);
+  assert.deepEqual(ids.slice(0, 8), originalIds);
 });
