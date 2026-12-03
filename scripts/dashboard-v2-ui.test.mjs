@@ -340,3 +340,28 @@ test("existing V1 workflows remain explicit links and sign-out uses the supplied
   await settle();
   assert.equal(signs, 1);
 });
+
+
+test("embedded overview reuses V2 navigation without duplicate shell controls", () => {
+  const destinations = [];
+  const ui = harness(makeDashboardModel(inputs()), { embedded: true, onNavigate: screen => destinations.push(screen) });
+  const tree = ui.render();
+  assert.equal(all(tree, "aside").length, 0);
+  assert.ok(!all(tree, "a").some(link => text(link).includes("Open V1")));
+  assert.equal(all(tree, "button").filter(node => text(node).trim() === "Scan & analyze").length, 1);
+  const details = ui.details("analysis", { onWorkspaceNavigate: screen => destinations.push(screen) });
+  assert.ok(!all(details, "a").some(link => link.props.href === "/#duplicates"));
+  click(details, "Open duplicate review");
+  assert.deepEqual(destinations, ["duplicates"]);
+  const archive = ui.details("archive", { onWorkspaceNavigate: screen => destinations.push(screen) });
+  click(archive, "Open archive");
+  assert.deepEqual(destinations, ["duplicates", "archive"]);
+});
+
+test("embedded overview can open a scan drawer on the initial global scan intent", () => {
+  const ui = harness(makeDashboardModel(inputs()), { embedded: true, initialPanel: "scan", scanRequestKey: 1 });
+  const tree = ui.render();
+  assert.ok(all(tree, "dialog").length === 1);
+  assert.match(text(tree), /Choose local drives/);
+  assert.equal(button(tree, "Request  scans").props.disabled, true);
+});

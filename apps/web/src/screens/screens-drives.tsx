@@ -224,11 +224,11 @@ type AnyRecord = Record<string, any>;
     </Modal>;
   }
 
-  function DriveDetail({ params, go, toast, requestScan, requestAnalysis, actionBusy }: ScreenProps) {
+  function DriveDetail({ params, go, toast, requestScan, requestAnalysis, actionBusy, tenantId }: ScreenProps) {
     const catalog = useQuery(api.files.list, { driveId: params.id, limit: 200 });
     const d = DB.driveById[params.id];
     if (!d) return <div className="page-inner"><div className="card card-pad muted">Drive not found.</div></div>;
-    const files = (catalog || []).filter((f: any) => !f.deletedAt);
+    const files = (catalog || []).filter((f: any) => !f.deletedAt && (!tenantId || f.tenantId === tenantId));
     const indexedBytes = files.reduce((sum: number, f: any) => sum + f.sizeBytes, 0);
     const types = groupCatalogFiles(files, (f) => f.classification || "UNKNOWN");
     const folders = groupCatalogFiles(files, (f) => f.path.replace(/\\/g, "/").split("/").slice(0, -1).join("/")).slice(0, 6);

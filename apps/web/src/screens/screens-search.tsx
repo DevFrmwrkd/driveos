@@ -48,7 +48,7 @@ type RoleMeta = Record<string, [string, string, string]>;
 
   const ROLE_META: RoleMeta = { working: ["ok", "Working copy", "hdd"], duplicate: ["warn", "Stale duplicate", "copy"], archive: ["auto", "Archive copy", "archive"] };
 
-  function SearchScreen({ go, toast }: ScreenProps) {
+  function SearchScreen({ go, toast, boundedSearch = false }: ScreenProps) {
     const [q, setQ] = React.useState("");
     const ref = React.useRef<HTMLInputElement | null>(null);
     React.useEffect(() => { if (ref.current) ref.current.focus(); }, []);
@@ -62,7 +62,7 @@ type RoleMeta = Record<string, [string, string, string]>;
     const hasResults = projHits.length > 0 || driveHits.length > 0 || fileHits.length > 0;
 
     return h("div", { className: "page-inner", style: { maxWidth: 920 } },
-      h(PageHead, { eyebrow: "System", title: "Search", desc: "Find any file, hash, project, drive, or folder across every tracked volume and the cloud." }),
+      h(PageHead, { eyebrow: "System", title: "Search", desc: boundedSearch ? "Search loaded project and drive names, plus a bounded sample of catalogue files." : "Find any file, hash, project, drive, or folder across every tracked volume and the cloud." }),
 
       // big search
       h("div", { className: "card fade-up", style: { marginBottom: "var(--gap)" } },
@@ -73,7 +73,7 @@ type RoleMeta = Record<string, [string, string, string]>;
 
       // hint when nothing typed yet
       !ql && h("div", { className: "muted", style: { fontSize: 13, padding: "4px 2px" } },
-        "Type a file name, path, project, drive, or hash to search across everything DriveOS has indexed."),
+        boundedSearch ? "Type a name, path or hash. File matches cover the loaded sample of up to 200 records; project and drive matches use workspace metadata." : "Type a file name, path, project, drive, or hash to search across everything DriveOS has indexed."),
 
       // project / drive / file matches
       (projHits.length > 0 || driveHits.length > 0 || fileHits.length > 0) && h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--gap)" } },
@@ -102,7 +102,7 @@ type RoleMeta = Record<string, [string, string, string]>;
 
       // no results
       ql && !hasResults &&
-        h("div", { className: "card" }, h("div", { className: "empty" }, h("div", { className: "empty-ico" }, h(Icon, { name: "search", size: 24 })), h("h3", null, "No matches for “" + q + "”"), h("div", { className: "muted" }, "Try a filename, project, drive, or a fingerprint hash."))));
+        h("div", { className: "card" }, h("div", { className: "empty" }, h("div", { className: "empty-ico" }, h(Icon, { name: "search", size: 24 })), h("h3", null, (boundedSearch ? "No loaded matches for “" : "No matches for “") + q + "”"), h("div", { className: "muted" }, "Try a filename, project, drive, or a fingerprint hash."))));
   }
 
 
