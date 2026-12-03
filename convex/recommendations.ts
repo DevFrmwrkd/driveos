@@ -53,6 +53,9 @@ export const get = query({
 export const MAX_REC_FILE_IDS = 4000;
 const IDS_PER_ENTRY = 256;
 export const MAX_REC_PROJECTS = 1000;
+// Each file may dereference a different project before its size can be checked.
+// Eight maximum-size project documents fit below the transaction read budget.
+export const RECOMMENDATION_FILE_PAGE_ROWS = 8;
 const PROJECT_PAGE_ROWS = 8;
 const DUPLICATE_LOOKUP_ROWS = 32;
 const MAX_LOOKUP_FILE_BYTES = 64 * 1024;
@@ -177,7 +180,7 @@ export const collectRecommendationPage = internalMutation({
     if (args.sequence < work.sequence || work.phase !== "collect") return progress(work, control);
     const page = await ctx.db.query("files")
       .withIndex("by_tenant_active", (q: any) => q.eq("tenantId", work.tenantId).eq("deletedAt", undefined))
-      .paginate({ cursor: work.cursor, numItems: ANALYSIS_PAGE_ROWS, maximumRowsRead: ANALYSIS_PAGE_ROWS, maximumBytesRead: ANALYSIS_PAGE_BYTES });
+      .paginate({ cursor: work.cursor, numItems: RECOMMENDATION_FILE_PAGE_ROWS, maximumRowsRead: RECOMMENDATION_FILE_PAGE_ROWS, maximumBytesRead: ANALYSIS_PAGE_BYTES });
     if (work.filesRead + page.page.length > work.maxFiles) throw new ConvexError(`Catalog exceeds the explicit analysis limit of ${work.maxFiles} files. No partial recommendations were published.`);
     const edits = new Map<string, AggregateEdit>(), projects = new Map<string, any>();
     for (const file of page.page) {

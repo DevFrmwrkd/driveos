@@ -1,0 +1,48 @@
+{
+  "formatVersion": 1,
+  "name": "catalog-analysis-memory",
+  "baseCommit": "58f43a1580ad713c3222defa28a09070ce42b3bc",
+  "baseProfile": "catalog-index-only",
+  "baseProfilePatchSha256": "b2d2c5133e6c074041be416b87b67f85c0addfbcc0855dcb81ee77f3941cce76",
+  "deploymentReady": false,
+  "requiresFreshBaselineVerification": true,
+  "patchSha256": "b581b0666531cbe12a0268331915829614f21a4481f7076d6129beccee54b7d1",
+  "baselineEvidenceSha256": "27d7367a663dab105f0d383c0db94457e216844fb1c6c74e67e4974d9d6dc97e",
+  "changedFiles": [
+    {
+      "path": "convex/analysisWorkspace.ts",
+      "beforeSha256": null,
+      "afterSha256": "1042f29ce867019bc6545604cc1d473a2eaefd8820b6d8214bc73d1267c8717f"
+    },
+    {
+      "path": "convex/catalogAnalysis.ts",
+      "beforeSha256": "9429b97e46d597b9be9c190cdb657b870d6c3ef5fe315d7defaf93acbae7a8b4",
+      "afterSha256": "f77e1b5e98639e03c1468a4ef7dd2bee5cd9a099d54779a8d170d201e850ea3b"
+    },
+    {
+      "path": "convex/cleanup.ts",
+      "beforeSha256": "ed8c72eebfe74a845220d0148b4c1600b859cf1f12779ca7f46dbc2f0e164a7a",
+      "afterSha256": "6d117387f7406b07521f5ef6ed3dcc0152a1de2a54a3d2a69173c2f10d089b13"
+    },
+    {
+      "path": "convex/duplicates.ts",
+      "beforeSha256": "b6bfa1c9fbfe44c59bcc5abd4feefaa5601e4f9cec0c7ab30a9210b00cd4dfdc",
+      "afterSha256": "32f62e430f8df446f331bb8122ff0d650f3115c41b62da5e9efdefdaee0984d4"
+    },
+    {
+      "path": "convex/recommendations.ts",
+      "beforeSha256": "8136061a7b276ab3694dad7fdde4266a97751848571e28d45d92fb468d18bdc3",
+      "afterSha256": "fc69b3c704a7374cd47a02e31d42cfbe2264d0124d17b709d42e14e64dbf063a"
+    },
+    {
+      "path": "convex/scans.ts",
+      "beforeSha256": "2971d9e6cf19117a317ea0bb3f973b2b35ec7db1cc920b9e69c7d8ff4eba7b60",
+      "afterSha256": "6cd9685116d48ad90d41c53e6e81c4db75f47a335be1d7a498f1334206f06834"
+    },
+    {
+      "path": "convex/schema.ts",
+      "beforeSha256": "bdfbb4a528d09a06c3261cc2d5422344cfa9ab5e6062fb16861d5d2b680aa7f6",
+      "afterSha256": "8c587b310813cb42f7260bd3f6d51292054fc86ed3db1b36843fa6c276965c08"
+    }
+  ]
+}
