@@ -9,7 +9,7 @@ import { getConvexSize } from "convex/values";
 
 // Run actual recommendation/workspace handlers and protection rules. The fake
 // database enforces bounded pagination, index ordering and mutation rollback.
-const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const repository = process.env.DRIVEOS_TEST_BACKEND_ROOT || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const nodeRequire = createRequire(import.meta.url), modules = new Map();
 const internal = new Proxy({}, { get: (_, module) => new Proxy({}, { get: (_, name) => `${String(module)}:${String(name)}` }) });
 function load(filename) {
@@ -43,7 +43,7 @@ const indexFields = {
 
 function fixture() {
   let tables = new Map(), sequence = 0, currentMutation = "";
-  const jobs = new Map(), scheduled = [], mutationArgs = [], pages = [], maximumEntries = [];
+  const jobs = new Map(), scheduled = [], mutationArgs = [], pages = [], maximumEntries = [], transactionReads = [];
   const getRows = table => tables.get(table) ?? [];
   const row = id => getRows(id.split(":")[0]).find(row => row._id === id);
   const add = (table, values) => {
@@ -51,10 +51,19 @@ function fixture() {
     if (!tables.has(table)) tables.set(table, []);
     tables.get(table).push(document); return document;
   };
-  let filePointReads = 0, maxDuplicateFilePointReads = 0;
+  let filePointReads = 0, maxDuplicateFilePointReads = 0, projectPointReads = 0, readBytes = 0;
+  const chargeRead = documents => {
+    if (!currentMutation) return;
+    for (const document of documents) if (document) readBytes += getConvexSize(document);
+    assert.ok(readBytes <= 16 * 1024 * 1024, `Transaction read limit exceeded in ${currentMutation}: ${readBytes} bytes`);
+  };
   const db = {
     normalizeId: (table, id) => typeof id === "string" && id.startsWith(`${table}:`) ? id : null,
-    get: async id => { if (id.startsWith("files:")) filePointReads++; return structuredClone(row(id) ?? null); },
+    get: async id => {
+      if (id.startsWith("files:")) filePointReads++;
+      if (id.startsWith("projects:")) projectPointReads++;
+      const document = row(id) ?? null; chargeRead([document]); return structuredClone(document);
+    },
     insert: async (table, value) => { if (table === "analysisEntries") maximumEntries.push(getConvexSize(value)); return add(table, value)._id; },
     patch: async (id, patch) => {
       const document = row(id); assert.ok(document, `Missing fixture row ${id}`);
@@ -86,7 +95,7 @@ function fixture() {
           if (configure) configure(index); return chain;
         },
         order: direction => { descending = direction === "desc"; return chain; },
-        take: async count => structuredClone(sorted().slice(0, count)),
+        take: async count => { const result = sorted().slice(0, count); chargeRead(result); return structuredClone(result); },
         first: async () => (await chain.take(1))[0] ?? null,
         collect: async () => {
           assert.ok(!["files", "projects", "duplicateClusters"].includes(table), `Unbounded collection of ${table}`);
@@ -102,6 +111,7 @@ function fixture() {
             result.push(document); bytes += getConvexSize(document);
           }
           pages.push({ table, count: result.length, bytes, maximumRowsRead: options.maximumRowsRead });
+          chargeRead(result);
           return { page: structuredClone(result), isDone: offset + result.length >= rows.length, continueCursor: String(offset + result.length) };
         },
       };
@@ -120,10 +130,14 @@ function fixture() {
   ctx.runMutation = async (reference, args) => {
     mutationArgs.push({ reference, bytes: getConvexSize(args), keys: Object.keys(args) });
     const before = structuredClone(tables), previousMutation = currentMutation;
-    currentMutation = reference; filePointReads = 0;
+    currentMutation = reference; filePointReads = 0; projectPointReads = 0; readBytes = 0;
     try { return await dispatch(reference, args); }
     catch (error) { tables = before; throw error; }
-    finally { if (reference === "recommendations:collectDuplicateRecommendationPage") maxDuplicateFilePointReads = Math.max(maxDuplicateFilePointReads, filePointReads); currentMutation = previousMutation; }
+    finally {
+      transactionReads.push({ reference, bytes: readBytes, projectPointReads });
+      if (reference === "recommendations:collectDuplicateRecommendationPage") maxDuplicateFilePointReads = Math.max(maxDuplicateFilePointReads, filePointReads);
+      currentMutation = previousMutation;
+    }
   };
   ctx.runQuery = async () => { throw new Error("The analysis action must not transfer catalog arrays."); };
   const state = add("analysisState", { tenantId: ctx.tenantId, catalogGeneration: 1, analyzedGeneration: 1,
@@ -148,7 +162,7 @@ function fixture() {
     }
     assert.equal(status.phase, "ready"); return { work: started.work, status };
   };
-  return { ctx, add, row, rows: getRows, stateId: state._id, file, project, old, generate, start, ready, pages, mutationArgs,
+  return { ctx, add, row, rows: getRows, stateId: state._id, file, project, old, generate, start, ready, pages, mutationArgs, transactionReads,
     get maxEntryBytes() { return Math.max(0, ...maximumEntries); }, get maxDuplicateFilePointReads() { return maxDuplicateFilePointReads; } };
 }
 
@@ -163,7 +177,7 @@ test("recommendations stream beyond their selection cap without transferring cat
   assert.equal(rec.affectedBytes, 4000 * 4001 / 2);
   assert.match(rec.explanation, /remaining files/i);
   assert.equal(f.pages.filter(p => p.table === "files").reduce((n, p) => n + p.count, 0), 4097);
-  assert.ok(f.pages.filter(p => p.table === "files").every(p => p.count <= 64));
+  assert.ok(f.pages.filter(p => p.table === "files").every(p => p.count <= handlers.recommendations.RECOMMENDATION_FILE_PAGE_ROWS));
   assert.ok(f.mutationArgs.every(call => call.bytes < 1024));
   assert.ok(f.maxEntryBytes < 192 * 1024);
   assert.equal(f.row(f.stateId).resultBuildRunId, undefined);
@@ -257,10 +271,10 @@ test("page replay is idempotent and a changed generation rejects the next checkp
   const { work, status } = await f.start();
   const args = { workspaceId: work._id, sequence: status.sequence };
   const first = await f.ctx.runMutation("recommendations:collectRecommendationPage", args);
-  assert.equal(first.filesRead, 64);
+  assert.equal(first.filesRead, handlers.recommendations.RECOMMENDATION_FILE_PAGE_ROWS);
   assert.deepEqual(await f.ctx.runMutation("recommendations:collectRecommendationPage", args), first);
   const aggregate = f.rows("analysisEntries").find(x => x.kind === "rec-aggregate" && x.key === "cache");
-  assert.equal(aggregate.value.count, 64);
+  assert.equal(aggregate.value.count, handlers.recommendations.RECOMMENDATION_FILE_PAGE_ROWS);
   await f.ctx.db.patch(f.stateId, { catalogGeneration: 2 });
   await assert.rejects(f.ctx.runMutation("recommendations:collectRecommendationPage", { workspaceId: work._id, sequence: first.sequence }), /catalog changed/i);
   assert.deepEqual(f.rows("recommendations").map(x => x._id), [previous._id]);
@@ -337,4 +351,29 @@ test("an oversized project and its files are skipped without failing recommendat
   assert.deepEqual(rows.filter(x => x.type === "move_to_warm").map(x => x.projectId), [normal._id]);
   assert.match(f.rows("auditLogs")[0].message, /1 project\(s\) with oversized metadata were skipped/);
   assert.equal(f.row(f.stateId).resultBuildRunId, undefined);
+});
+
+test("distinct maximum-size projects stay within each transaction read budget without losing file progress", async () => {
+  const f = fixture();
+  const oversizedProjects = 24;
+  for (let index = 0; index < oversizedProjects; index++) {
+    const project = f.project({ status: "delivered", tier: "hot", notes: "x".repeat(900 * 1024) });
+    assert.ok(getConvexSize(project) < 1024 * 1024, "The regression uses valid project document sizes.");
+    f.file({ projectId: project._id, classification: "CACHE", sizeBytes: 5 });
+  }
+  const normal = f.project({ status: "delivered", tier: "hot" });
+  const cache = f.file({ projectId: normal._id, classification: "CACHE", sizeBytes: 9 });
+  const { status } = await f.ready();
+  assert.equal(status.filesRead, oversizedProjects + 1, "Skipped project metadata must not skip catalogue progress.");
+  const collected = f.pages.filter(page => page.table === "files");
+  assert.deepEqual(collected.map(page => page.count), [8, 8, 8, 1]);
+  assert.equal(collected.reduce((count, page) => count + page.count, 0), oversizedProjects + 1);
+  assert.ok(collected.every(page => page.maximumRowsRead === 8));
+  const mutations = f.transactionReads.filter(call => call.reference === "recommendations:collectRecommendationPage");
+  assert.equal(Math.max(...mutations.map(call => call.projectPointReads)), 8);
+  assert.ok(f.transactionReads.every(call => call.bytes <= 16 * 1024 * 1024));
+  const output = f.rows("analysisEntries").filter(entry => entry.kind === "rec-output").map(entry => entry.value);
+  assert.deepEqual(output.find(rec => rec.type === "delete_cache").affectedFileIds, [cache._id]);
+  assert.deepEqual(output.filter(rec => rec.type === "move_to_warm").map(rec => rec.projectId), [normal._id]);
+  assert.match(f.rows("auditLogs")[0].message, /24 project\(s\) with oversized metadata were skipped/);
 });

@@ -31,7 +31,7 @@ export function cleanLocalEnvironment(source) {
   return { ...environment, CONVEX_AGENT_MODE: "anonymous", CONVEX_DISABLE_TELEMETRY: "1" };
 }
 
-export function prepareWorkingBackend(sourceRepository, outputDirectory) {
+export function prepareWorkingBackend(sourceRepository, outputDirectory, options = {}) {
   const source = fs.realpathSync(sourceRepository), output = path.resolve(outputDirectory);
   assert.ok(!inside(source, output) && !inside(output, source), "The disposable app must be outside the checkout");
   assert.equal(fs.existsSync(output), false, "A fresh app directory is required");
@@ -55,7 +55,7 @@ export function prepareWorkingBackend(sourceRepository, outputDirectory) {
   }
   fs.mkdirSync(output);
   for (const relative of extraction) copy(relative);
-  const template = fs.readFileSync(path.join(source, "scripts/fixtures/qaScanAnalysisReview.ts.template"));
+  const template = fs.readFileSync(options.qaFixturePath || path.join(source, "scripts/fixtures/qaScanAnalysisReview.ts.template"));
   fs.writeFileSync(path.join(output, "convex/qaScanAnalysisReview.ts"), template, { flag: "wx" });
   fs.symlinkSync(path.join(source, "node_modules"), path.join(output, "node_modules"), process.platform === "win32" ? "junction" : "dir");
   return { output, copied };
@@ -80,7 +80,10 @@ async function freePort(port) {
   await new Promise(resolve => server.close(resolve));
 }
 
-export async function runLocalScanAnalysis() {
+export async function runLocalScanAnalysis({ backendSource = repository, memoryOnly = false } = {}) {
+  assert.ok(path.isAbsolute(backendSource), "The backend source must be an absolute local path");
+  backendSource = fs.realpathSync(backendSource);
+  assert.equal(typeof memoryOnly, "boolean");
   const area = fs.mkdtempSync(path.join(path.dirname(repository), "driveos-scan-analysis-e2e-"));
   const app = path.join(area, "app"), evidence = path.join(area, "evidence"), data = path.join(area, "data");
   fs.mkdirSync(evidence); fs.mkdirSync(data);
@@ -88,7 +91,7 @@ export async function runLocalScanAnalysis() {
   const cli = path.join(repository, "node_modules/convex/bin/main.js");
   const owned = [], secrets = ["DriveOS-local-QA-2026!"], logs = { backend: "", functional: "", memory: "" };
   let backend, config, watchdog, functionalDirectory;
-  const summary = { status: "failed", app, evidence, backendUrl, siteUrl, timeoutMinutes: 15 };
+  const summary = { status: "failed", app, evidence, backendSource, memoryOnly, backendUrl, siteUrl, timeoutMinutes: 15 };
   function collectSecrets() {
     try { const value = JSON.parse(fs.readFileSync(path.join(app, ".convex/local/default/config.json"), "utf8")); secrets.push(value.adminKey, value.instanceSecret); } catch {}
     if (functionalDirectory && inside(data, functionalDirectory)) {
@@ -184,8 +187,8 @@ export async function runLocalScanAnalysis() {
     watchdog = setTimeout(() => { summary.timedOut = true; process.emit("SIGTERM"); }, TIMEOUT_MS);
     await lifecycle.run(() => freePort(CLOUD_PORT)); await lifecycle.run(() => freePort(SITE_PORT));
     assert.ok(fs.statSync(cli).isFile(), "Install locked dependencies first");
-    assert.ok(fs.statSync(path.join(repository, "apps/agent/dist/index.js")).isFile(), "Build the agent before running local integration tests");
-    summary.sources = prepareWorkingBackend(repository, app).copied;
+    if (!memoryOnly) assert.ok(fs.statSync(path.join(repository, "apps/agent/dist/index.js")).isFile(), "Build the agent before running local integration tests");
+    summary.sources = prepareWorkingBackend(backendSource, app, { qaFixturePath: path.join(repository, "scripts/fixtures/qaScanAnalysisReview.ts.template") }).copied;
     backend = child([cli, "dev", "--tail-logs", "disable", "--typecheck", "enable", "--local-cloud-port", String(CLOUD_PORT), "--local-site-port", String(SITE_PORT)], "backend", app);
     config = await waitFor(() => {
       const value = JSON.parse(fs.readFileSync(path.join(app, ".convex/local/default/config.json"), "utf8"));
@@ -212,16 +215,19 @@ export async function runLocalScanAnalysis() {
     assert.ok(configured.ok, `Local auth configuration failed with HTTP ${configured.status}`);
     await configured.body?.cancel();
     await waitFor(() => getJson(`${siteUrl}/.well-known/jwks.json`), value => Array.isArray(value.keys) && value.keys.length === 1, "ephemeral local auth keys");
-    const functional = child([path.join(repository, "scripts/test-local-scan-analysis.mjs")], "functional", repository,
-      { ...environment, DRIVEOS_TEST_URL: backendUrl, DRIVEOS_TEST_SITE_URL: siteUrl,
-        DRIVEOS_TEST_ANALYSIS_FIXTURE: app, DRIVEOS_TEST_DIRECTORY: data });
-    const outcome = await lifecycle.run(() => new Promise((resolve, reject) => {
-      functional.once("error", reject); functional.once("close", (code, signal) => resolve({ code, signal }));
-    }));
-    assert.equal(outcome.code, 0, `Functional harness exited unsuccessfully (${outcome.code ?? outcome.signal}); inspect redacted local diagnostics`);
-    assert.ok(functionalDirectory && inside(data, functionalDirectory), "Expected owned functional evidence inside this run's data directory");
-    const functionalSummary = JSON.parse(fs.readFileSync(path.join(functionalDirectory, "summary.json"), "utf8"));
-    assert.ok(functionalSummary.results.length > 0 && functionalSummary.results.every(result => result.status === "passed"), "Every real functional check must pass");
+    let functionalSummary = { results: [] };
+    if (!memoryOnly) {
+      const functional = child([path.join(repository, "scripts/test-local-scan-analysis.mjs")], "functional", repository,
+        { ...environment, DRIVEOS_TEST_URL: backendUrl, DRIVEOS_TEST_SITE_URL: siteUrl,
+          DRIVEOS_TEST_ANALYSIS_FIXTURE: app, DRIVEOS_TEST_DIRECTORY: data });
+      const outcome = await lifecycle.run(() => new Promise((resolve, reject) => {
+        functional.once("error", reject); functional.once("close", (code, signal) => resolve({ code, signal }));
+      }));
+      assert.equal(outcome.code, 0, `Functional harness exited unsuccessfully (${outcome.code ?? outcome.signal}); inspect redacted local diagnostics`);
+      assert.ok(functionalDirectory && inside(data, functionalDirectory), "Expected owned functional evidence inside this run's data directory");
+      functionalSummary = JSON.parse(fs.readFileSync(path.join(functionalDirectory, "summary.json"), "utf8"));
+      assert.ok(functionalSummary.results.length > 0 && functionalSummary.results.every(result => result.status === "passed"), "Every real functional check must pass");
+    }
     const memory = child([path.join(repository, "scripts/test-local-analysis-memory.mjs")], "memory", repository,
       { ...environment, DRIVEOS_TEST_URL: backendUrl, DRIVEOS_TEST_ANALYSIS_FIXTURE: app, DRIVEOS_TEST_DIRECTORY: data });
     const memoryOutcome = await lifecycle.run(() => new Promise((resolve, reject) => {
@@ -231,7 +237,7 @@ export async function runLocalScanAnalysis() {
     summary.memory = JSON.parse(fs.readFileSync(path.join(data, "memory-summary.json"), "utf8"));
     summary.status = "passed"; summary.checksPassed = functionalSummary.results.length;
     summary.functionalEvidence = functionalDirectory;
-    process.stdout.write(`PASS ${summary.checksPassed} real agent, HTTP, analysis and approval checks\n`);
+    process.stdout.write(memoryOnly ? "PASS isolated bounded-memory analysis checks\n" : `PASS ${summary.checksPassed} real agent, HTTP, analysis and approval checks\n`);
   } catch (error) {
     process.exitCode ||= 1; summary.status = "failed"; summary.error = String(error?.stack || error);
     process.stderr.write(`FAIL ${redact(error?.message || String(error))}\n`);
@@ -249,6 +255,9 @@ function invokedAsMain() {
   catch { return false; }
 }
 if (invokedAsMain()) {
-  if (process.argv.length !== 2) { process.stderr.write("Usage: node scripts/run-local-scan-analysis.mjs\n"); process.exitCode = 1; }
-  else await runLocalScanAnalysis();
+  const args = process.argv.slice(2);
+  if (!args.length) await runLocalScanAnalysis();
+  else if (args.length === 3 && args[0] === "--backend-source" && path.isAbsolute(args[1]) && args[2] === "--memory-only")
+    await runLocalScanAnalysis({ backendSource: args[1], memoryOnly: true });
+  else { process.stderr.write("Usage: node scripts/run-local-scan-analysis.mjs [--backend-source <absolute-local-path> --memory-only]\n"); process.exitCode = 1; }
 }

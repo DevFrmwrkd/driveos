@@ -7,7 +7,7 @@ import test from "node:test";
 import ts from "typescript";
 import { getConvexSize } from "convex/values";
 
-const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const repository = process.env.DRIVEOS_TEST_BACKEND_ROOT || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const nodeRequire = createRequire(import.meta.url);
 const modules = new Map();
 const internal = new Proxy({}, { get: (_target, table) => new Proxy({}, { get: (_object, name) => `${String(table)}:${String(name)}` }) });

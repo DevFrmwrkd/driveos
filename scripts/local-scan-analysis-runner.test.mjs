@@ -56,6 +56,14 @@ test("preparation copies current working sources and only disposable QA fixtures
   assert.equal(fs.existsSync(path.join(output, "convex/qaScanAnalysisReview.ts")), true);
   assert.equal(fs.existsSync(path.join(source, "convex/qaScanAnalysisReview.ts")), false);
   assert.equal(fs.realpathSync(path.join(output, "node_modules")), fs.realpathSync(path.join(source, "node_modules")));
+  // A pinned release candidate need not contain testing code. The runner can
+  // insert its trusted QA template into the disposable app alone.
+  const externalFixture = path.join(area, "external-local-qa.ts.template");
+  fs.writeFileSync(externalFixture, "// external disposable QA helper\n");
+  const externalOutput = path.join(area, "external-app");
+  prepareWorkingBackend(source, externalOutput, { qaFixturePath: externalFixture });
+  assert.equal(fs.readFileSync(path.join(externalOutput, "convex/qaScanAnalysisReview.ts"), "utf8"), "// external disposable QA helper\n");
+  assert.equal(fs.existsSync(path.join(source, "convex/qaScanAnalysisReview.ts")), false);
   assert.throws(() => prepareWorkingBackend(source, output), /fresh app directory/);
   assert.throws(() => prepareWorkingBackend(source, path.join(source, "inside-app")), /outside the checkout/);
 });

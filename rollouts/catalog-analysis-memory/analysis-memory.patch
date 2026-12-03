@@ -1,0 +1,1429 @@
+diff --git a/convex/analysisWorkspace.ts b/convex/analysisWorkspace.ts
+new file mode 100644
+index 0000000..706b29c
+--- /dev/null
++++ b/convex/analysisWorkspace.ts
+@@ -0,0 +1,151 @@
++import { ConvexError, getConvexSize, v } from "convex/values";
++import { internalMutation } from "./_generated/server";
++import { internal } from "./_generated/api";
++import { analysisStateForTenant, catalogGeneration, ownsAnalysisRun } from "./catalogAnalysis";
++
++export const ANALYSIS_PAGE_ROWS = 64;
++export const ANALYSIS_PAGE_BYTES = 256 * 1024;
++export const MAX_ANALYSIS_ENTRY_BYTES = 192 * 1024;
++export const MAX_ANALYSIS_STAGE_BYTES = 256 * 1024 * 1024;
++export const MAX_ANALYSIS_ENTRIES = 300000;
++const WORKSPACE_LIFETIME_MS = 20 * 60 * 1000;
++const CLEANUP_DELAY_MS = 30 * 60 * 1000;
++const cleanupReference = () => (internal as any).analysisWorkspace.discardWorkspace;
++
++function boundedLimit(value: number | undefined) {
++  return value === undefined ? 250000 : Number.isSafeInteger(value) && value >= 1 && value <= 1000000
++    ? value : (() => { throw new ConvexError("Invalid explicit analysis file limit."); })();
++}
++
++export async function requireWorkspace(ctx: any, workspaceId: string, purpose?: string): Promise<any> {
++  const id = ctx.db.normalizeId("analysisWorkspaces", workspaceId);
++  const work = id ? await ctx.db.get(id) : null;
++  if (!work || work.status !== "active" || (purpose && work.purpose !== purpose))
++    throw new ConvexError("Analysis workspace is no longer active.");
++  if (Date.now() > work.deadline) throw new ConvexError("Analysis exceeded its bounded runtime. No complete results were published.");
++  const state = await analysisStateForTenant(ctx, work.tenantId);
++  if (catalogGeneration(state) !== work.generation)
++    throw new ConvexError("The catalog changed during analysis. Run Scan & Analyze again after scanning finishes.");
++  if (work.owned ? !ownsAnalysisRun(state, work.analysisRunId) : Boolean(state?.scheduled))
++    throw new ConvexError("Analysis workspace owner was superseded or canceled.");
++  if (work.ownerFunctionId) {
++    const owner = await ctx.db.system.get(work.ownerFunctionId);
++    if (state?.analysisFunctionId !== work.ownerFunctionId || !owner || !["pending", "inProgress"].includes(owner.state?.kind))
++      throw new ConvexError("Analysis workspace owner was superseded or canceled.");
++  }
++  return work;
++}
++
++export async function findEntry(ctx: any, workspaceId: string, kind: string, key: string): Promise<any> {
++  return await ctx.db.query("analysisEntries").withIndex("by_workspace_kind_key", (q: any) =>
++    q.eq("workspaceId", workspaceId).eq("kind", kind).eq("key", key)).first();
++}
++
++export async function putEntry(ctx: any, work: any, kind: string, key: string, value: any, knownEntry?: any): Promise<any> {
++  if (kind.length > 64 || key.length > 1024) throw new ConvexError("Analysis staging key exceeds its bounded size.");
++  const bytes = getConvexSize(value) + key.length * 3 + kind.length * 3 + 192;
++  if (bytes > MAX_ANALYSIS_ENTRY_BYTES) throw new ConvexError("An analysis aggregate exceeded its bounded size. No complete results were published.");
++  const existing = knownEntry === undefined ? await findEntry(ctx, String(work._id), kind, key) : knownEntry;
++  const nextBytes = work.stageBytes - (existing?.bytes ?? 0) + bytes;
++  const nextEntries = work.entryCount + (existing ? 0 : 1);
++  if (nextBytes > MAX_ANALYSIS_STAGE_BYTES || nextEntries > MAX_ANALYSIS_ENTRIES)
++    throw new ConvexError("Analysis exceeded its staging budget. No complete results were published.");
++  if (existing) await ctx.db.patch(existing._id, { value, bytes });
++  else await ctx.db.insert("analysisEntries", { workspaceId: String(work._id), tenantId: work.tenantId, kind, key, value, bytes });
++  work.stageBytes = nextBytes; work.entryCount = nextEntries;
++  await ctx.db.patch(work._id, { stageBytes: nextBytes, entryCount: nextEntries });
++  return value;
++}
++
++export async function beginPublication(ctx: any, work: any): Promise<void> {
++  await requireWorkspace(ctx, String(work._id), work.purpose);
++  const state = await analysisStateForTenant(ctx, work.tenantId);
++  if (!state) throw new ConvexError("Analysis publication requires its catalog state.");
++  if (!work.owned && state.resultBuildRunId && state.resultBuildRunId !== String(work._id))
++    throw new ConvexError("Incomplete results require a full analysis before rebuilding standalone results.");
++  // Rewriting duplicate groups also hides the previous complete group set.
++  await ctx.db.patch(state._id, { resultBuildRunId: String(work._id),
++    ...(work.purpose === "duplicates" ? { duplicateResultGeneration: undefined } : {}) });
++}
++
++export async function finishPublication(ctx: any, work: any): Promise<void> {
++  await requireWorkspace(ctx, String(work._id), work.purpose);
++  const state = await analysisStateForTenant(ctx, work.tenantId);
++  // Every duplicate group for this generation is now written and pruned. The
++  // groups may be shown even if the recommendations that follow fail.
++  if (state && work.purpose === "duplicates") await ctx.db.patch(state._id, { duplicateResultGeneration: work.generation });
++  if (work.owned) return; // The parent publishes duplicate + recommendation results together.
++  if (state && !state.scheduled && state.resultBuildRunId === String(work._id) && catalogGeneration(state) === work.generation)
++    await ctx.db.patch(state._id, { resultBuildRunId: undefined });
++}
++
++export const startWorkspace = internalMutation({
++  args: { tenantId: v.string(), purpose: v.string(), maxFiles: v.optional(v.number()), analysisRunId: v.optional(v.number()), generation: v.optional(v.number()) },
++  handler: async (ctx, args): Promise<any> => {
++    if (!args.tenantId || !["duplicates", "recommendations"].includes(args.purpose)) throw new ConvexError("Invalid analysis workspace scope.");
++    let state = await analysisStateForTenant(ctx, args.tenantId);
++    const generation = args.generation ?? catalogGeneration(state);
++    if (generation !== catalogGeneration(state)) throw new ConvexError("The catalog changed before analysis started.");
++    if (args.analysisRunId !== undefined && !ownsAnalysisRun(state, args.analysisRunId)) throw new ConvexError("Analysis owner is no longer current.");
++    if (args.analysisRunId === undefined && state?.scheduled && !ownsAnalysisRun(state, undefined)) throw new ConvexError("Another analysis owner is active.");
++    if (!state) {
++      const value = { tenantId: args.tenantId, catalogGeneration: generation, analyzedGeneration: generation, dirtyCount: 0, scheduled: false, lastRunAt: 0 };
++      state = { ...value, _id: await ctx.db.insert("analysisState", value) };
++    }
++    if (!state.scheduled) {
++      // Standalone internal callers share the same publication marker. They
++      // must not rebuild different result types concurrently and release one
++      // another's fence while either result set is still incomplete.
++      const otherPurpose = args.purpose === "duplicates" ? "recommendations" : "duplicates";
++      const other = await ctx.db.query("analysisWorkspaces").withIndex("by_tenant_purpose_status", q =>
++        q.eq("tenantId", args.tenantId).eq("purpose", otherPurpose).eq("status", "active")).take(3);
++      for (const work of other) {
++        if (!work.owned && work.generation === generation && work.deadline > Date.now())
++          throw new ConvexError("Another standalone analysis workspace is already active.");
++        await ctx.db.patch(work._id, { status: "discarding" });
++        await ctx.scheduler.runAfter(0, cleanupReference(), { workspaceId: String(work._id) });
++      }
++    }
++    const previous = await ctx.db.query("analysisWorkspaces").withIndex("by_tenant_purpose_status", q =>
++      q.eq("tenantId", args.tenantId).eq("purpose", args.purpose).eq("status", "active")).take(3);
++    for (const work of previous) {
++      const sameOwner = work.analysisRunId === args.analysisRunId && work.generation === generation && work.owned === Boolean(state.scheduled)
++        && work.ownerFunctionId === (state.scheduled ? state.analysisFunctionId : undefined);
++      if (sameOwner && work.deadline > Date.now()) {
++        if (!work.owned) throw new ConvexError("Another standalone analysis workspace is already active.");
++        return work;
++      }
++      await ctx.db.patch(work._id, { status: "discarding" });
++      await ctx.scheduler.runAfter(0, cleanupReference(), { workspaceId: String(work._id) });
++    }
++    const now = Date.now();
++    const value = { tenantId: args.tenantId, purpose: args.purpose, generation, ...(args.analysisRunId === undefined ? {} : { analysisRunId: args.analysisRunId }),
++      owned: Boolean(state.scheduled), ...(state.scheduled && state.analysisFunctionId ? { ownerFunctionId: state.analysisFunctionId } : {}),
++      maxFiles: boundedLimit(args.maxFiles), cursor: null, sequence: 0, filesRead: 0,
++      stageBytes: 0, entryCount: 0, phase: "collect", status: "active", deadline: now + WORKSPACE_LIFETIME_MS, expiresAt: now + CLEANUP_DELAY_MS };
++    const id = await ctx.db.insert("analysisWorkspaces", value);
++    await ctx.scheduler.runAfter(CLEANUP_DELAY_MS, cleanupReference(), { workspaceId: String(id) });
++    return { ...value, _id: id };
++  },
++});
++
++// Run-scoped scratch only. An expired/canceled worker can discard its own
++// staging, but can never clear publication fences or delete catalog documents.
++export const discardWorkspace = internalMutation({
++  args: { workspaceId: v.string() },
++  handler: async (ctx, args) => {
++    const id = ctx.db.normalizeId("analysisWorkspaces", args.workspaceId);
++    const work = id ? await ctx.db.get(id) : null;
++    if (!work) return { done: true };
++    await ctx.db.patch(work._id, { status: "discarding" });
++    const page = await ctx.db.query("analysisEntries").withIndex("by_workspace_kind_key", q => q.eq("workspaceId", args.workspaceId))
++      .paginate({ cursor: null, numItems: ANALYSIS_PAGE_ROWS, maximumBytesRead: ANALYSIS_PAGE_BYTES });
++    for (const row of page.page) await ctx.db.delete(row._id);
++    if (!page.isDone) {
++      await ctx.scheduler.runAfter(0, cleanupReference(), args);
++      return { done: false };
++    }
++    await ctx.db.delete(work._id);
++    return { done: true };
++  },
++});
+diff --git a/convex/catalogAnalysis.ts b/convex/catalogAnalysis.ts
+index 251cf74..824f6c6 100644
+--- a/convex/catalogAnalysis.ts
++++ b/convex/catalogAnalysis.ts
+@@ -7,6 +7,8 @@ interface CatalogAnalysisState {
+   analysisFunctionId?: string;
+   scanAnalysisRequestVersion?: number;
+   scanAnalysisResolvedVersion?: number;
++  resultBuildRunId?: string;
++  duplicateResultGeneration?: number;
+ }
+ 
+ export const ANALYSIS_DEBOUNCE_MS = 5 * 60 * 1000;
+@@ -32,7 +34,17 @@ export function catalogGeneration(state: CatalogAnalysisState | null | undefined
+ }
+ 
+ export function catalogAnalysisIsCurrent(state: CatalogAnalysisState | null | undefined): boolean {
+-  return catalogGeneration(state) <= (state?.analyzedGeneration ?? 0);
++  // Publication is batched. Even an unchanged catalog must not expose a mix of
++  // old and newly rebuilt rows, or let a cached client approve partial results.
++  return !state?.resultBuildRunId && catalogGeneration(state) <= (state?.analyzedGeneration ?? 0);
++}
++
++// Duplicate groups publish before recommendations. Once every group for the
++// current generation is written and pruned, the Duplicate Center may show them
++// while recommendations are still rebuilding, or after recommendations failed.
++export function duplicateResultsAreCurrent(state: CatalogAnalysisState | null | undefined): boolean {
++  return catalogAnalysisIsCurrent(state) ||
++    (state?.duplicateResultGeneration !== undefined && state.duplicateResultGeneration === catalogGeneration(state));
+ }
+ 
+ export async function analysisStateForTenant(ctx: any, tenantId: string) {
+@@ -58,6 +70,21 @@ export async function cachedAnalysisIsCurrent(ctx: any, tenantId: string): Promi
+   return catalogAnalysisIsCurrent(await analysisStateForTenant(ctx, tenantId));
+ }
+ 
++export async function cachedDuplicatesAreCurrent(ctx: any, tenantId: string): Promise<boolean> {
++  return duplicateResultsAreCurrent(await analysisStateForTenant(ctx, tenantId));
++}
++
++// The publication fence hides partly rebuilt results until a complete analysis
++// clears it. It blocks cleanup approval only while its builder can still write.
++// A failed, canceled or expired build leaves its partial results hidden, but
++// approval stays available because it revalidates every file and keep copy.
++export async function publicationInProgress(ctx: any, state: CatalogAnalysisState | null | undefined): Promise<boolean> {
++  if (!state?.resultBuildRunId) return false;
++  const id = ctx.db.normalizeId("analysisWorkspaces", state.resultBuildRunId);
++  const work = id ? await ctx.db.get(id) : null;
++  return work?.status === "active" && work.deadline > Date.now();
++}
++
+ export function canPublishAnalysis(state: CatalogAnalysisState | null | undefined, capturedGeneration: number | undefined): boolean {
+   // An older in-flight action has no generation receipt. It must not clear an
+   // invalidation created by a newer deletion.
+diff --git a/convex/cleanup.ts b/convex/cleanup.ts
+index b12420b..36d73bf 100644
+--- a/convex/cleanup.ts
++++ b/convex/cleanup.ts
+@@ -7,9 +7,21 @@ import { classifyFile } from "../packages/shared/src/index";
+ import { decideJobLease, jobAvailableToAgent, withoutClaimToken } from "./jobLease";
+ import { cleanupPathIdentity, KEEP_COPY_PROTOCOL, KEEP_COPY_REVIEW, keepCopyReservedIds, purgeItemMetadata, requiresKeepCopy, validKeepCopyProof } from "./keepCopy";
+ 
++import { analysisStateForTenant, publicationInProgress } from "./catalogAnalysis";
++
+ const EDITORS = ["admin", "producer", "editor", "assistant_editor"];
+ const ACTIVE_QUARANTINE = new Set(["quarantined", "pending_restore", "pending_purge"]);
+ 
++// Quick and full hash strings may coincide. Only the one exact cluster can
++// authorize or track a verified-copy cleanup; legacy duplicate rows fail closed.
++async function exactClusterForHash(ctx: any, tenantId: string, hash: string) {
++  const bucket = await ctx.db.query("duplicateClusters").withIndex("by_tenant_hashKey", (q: any) =>
++    q.eq("tenantId", tenantId).eq("hashKey", hash)).take(3);
++  const exact = bucket.filter((cluster: any) => cluster.type === "exact");
++  if (bucket.length >= 3 || exact.length > 1) throw new ConvexError("Ambiguous duplicate hash records require administrator review before cleanup.");
++  return exact[0] ?? null;
++}
++
+ export const listJobs = query({ args: {}, handler: async ctx => {
+   const { tenantId } = await requireMember(ctx);
+   const jobs = await ctx.db.query("cleanupJobs").withIndex("by_tenant", q => q.eq("tenantId", tenantId)).order("desc").take(200);
+@@ -111,9 +123,7 @@ async function validatedFiles(ctx: any, tenantId: string, ids: string[]) {
+     }
+     if (!regenerable) {
+       if (!file.fullHash) throw new ConvexError(`A verified duplicate is required before cleaning ${file.name}.`);
+-      if (!clusters.has(file.fullHash)) clusters.set(file.fullHash,
+-        await ctx.db.query("duplicateClusters").withIndex("by_tenant_hashKey", (q: any) =>
+-          q.eq("tenantId", tenantId).eq("hashKey", file.fullHash)).first());
++      if (!clusters.has(file.fullHash)) clusters.set(file.fullHash, await exactClusterForHash(ctx, tenantId, file.fullHash));
+       const cluster = clusters.get(file.fullHash);
+       const keepIds: string[] = cluster ? [cluster.recommendedKeepFileId, ...cluster.fileIds]
+         .filter((keepId: string | undefined): keepId is string => Boolean(keepId) && keepId !== String(file._id) && !selected.has(keepId!)) : [];
+@@ -149,6 +159,10 @@ async function validatedFiles(ctx: any, tenantId: string, ids: string[]) {
+ async function queueFiles(ctx: any, member: any, ids: string[], purgeAfter = false, recommendationId?: string,
+   selectedRecommendationIds: string[] = recommendationId ? [recommendationId] : []) {
+   if (purgeAfter && member.role !== "admin") throw new ConvexError("Only admins can permanently delete files.");
++  // A failed build leaves partial results hidden. Only an active publication
++  // blocks new approval; existing per-file and keep-copy checks remain below.
++  if (await publicationInProgress(ctx, await analysisStateForTenant(ctx, member.tenantId)))
++    throw new ConvexError("Analysis results are being rebuilt. Wait for analysis to finish before approving cleanup.");
+   const files = await validatedFiles(ctx, member.tenantId, ids);
+   const groups = new Map<string, any[]>();
+   for (const file of files) groups.set(file.machineId, [...(groups.get(file.machineId) ?? []), file]);
+@@ -160,7 +174,7 @@ async function queueFiles(ctx: any, member: any, ids: string[], purgeAfter = fal
+   for (const file of files) {
+     if (!file.fullHash || visitedHashes.has(file.fullHash)) continue;
+     visitedHashes.add(file.fullHash);
+-    const cluster = await ctx.db.query("duplicateClusters").withIndex("by_tenant_hashKey", (q: any) => q.eq("tenantId", member.tenantId).eq("hashKey", file.fullHash)).first();
++    const cluster = await exactClusterForHash(ctx, member.tenantId, file.fullHash);
+     if (cluster && cluster.fileIds.some((id: string) => ids.includes(id))) {
+       clusterIds.add(String(cluster._id));
+       if (cluster.status === "open") await ctx.db.patch(cluster._id, { status: "queued", updatedAt: Date.now() });
+@@ -656,9 +670,9 @@ export const updateJobStatus = internalMutation({ args: {
+       createdItems.push(purgeItemMetadata({ ...itemData, _id: qid }));
+       await ctx.db.patch(file._id, { deletedAt: now, pendingCleanupJobId: undefined });
+       if (file.fullHash) {
+-        const cluster = await ctx.db.query("duplicateClusters").withIndex("by_tenant_hashKey", q => q.eq("tenantId", tenantId).eq("hashKey", file.fullHash!)).first();
++        const cluster = await exactClusterForHash(ctx, tenantId, file.fullHash);
+         if (cluster?.fileIds.includes(qf.fileId)) {
+-          const remaining = cluster.fileIds.filter(id => id !== qf.fileId);
++          const remaining = cluster.fileIds.filter((id: string) => id !== qf.fileId);
+           const perFileBytes = cluster.fileCount ? cluster.totalBytes / cluster.fileCount : file.sizeBytes;
+           await ctx.db.patch(cluster._id, { fileIds: remaining, fileCount: remaining.length,
+             totalBytes: perFileBytes * remaining.length, wastedBytes: perFileBytes * Math.max(0, remaining.length - 1),
+diff --git a/convex/duplicates.ts b/convex/duplicates.ts
+index c3824f8..4fe8b8e 100644
+--- a/convex/duplicates.ts
++++ b/convex/duplicates.ts
+@@ -1,9 +1,10 @@
+-import { v } from "convex/values";
++import { getConvexSize, v } from "convex/values";
+ import { internalAction, internalMutation, internalQuery, mutation, query } from "./_generated/server";
+ import { internal } from "./_generated/api";
+ import { requireMember, inTenant } from "./access";
+ import { protectedFile } from "./jobUtils";
+-import { cachedAnalysisIsCurrent } from "./catalogAnalysis";
++import { cachedDuplicatesAreCurrent } from "./catalogAnalysis";
++import { ANALYSIS_PAGE_ROWS, ANALYSIS_PAGE_BYTES, requireWorkspace, findEntry, putEntry, beginPublication, finishPublication } from "./analysisWorkspace";
+ 
+ // Mirrors the agent-side protection list: these classifications are never auto-quarantined.
+ const PROTECTED_CLASSIFICATIONS = new Set(["RAW", "EXPORT_FINAL", "PROJECT_FILE", "ADMIN", "ARCHIVE_MANIFEST"]);
+@@ -12,7 +13,7 @@ export const list = query({
+   args: {},
+   handler: async (ctx) => {
+     const { tenantId } = await requireMember(ctx);
+-    if (!await cachedAnalysisIsCurrent(ctx, tenantId)) return [];
++    if (!await cachedDuplicatesAreCurrent(ctx, tenantId)) return [];
+     // Only this tenant's open clusters appear in the Duplicate Center. Indexed +
+     // capped: fetch the top clusters by wasted bytes and resolve a bounded number
+     // of files per cluster (an uncapped version crashed once catalogs grew).
+@@ -66,7 +67,7 @@ export const getCluster = query({
+   args: { clusterId: v.string() },
+   handler: async (ctx, args) => {
+     const { tenantId } = await requireMember(ctx);
+-    if (!await cachedAnalysisIsCurrent(ctx, tenantId)) return null;
++    if (!await cachedDuplicatesAreCurrent(ctx, tenantId)) return null;
+     const id = ctx.db.normalizeId("duplicateClusters", args.clusterId);
+     if (!id) return null;
+     const cluster = inTenant(await ctx.db.get(id), tenantId);
+@@ -87,25 +88,16 @@ export const getCluster = query({
+   },
+ });
+ 
+-// Trimmed file record the detection action accumulates in memory.
+-interface AnalysisFile {
+-  _id: string;
++interface TrustFile {
+   path: string;
+-  name: string;
+-  sizeBytes: number;
+   modifiedAtFile: number;
+-  quickHash?: string;
+-  fullHash?: string;
+   storageTier: string;
+   source: string;
+   isRaw: boolean;
+   isFinal: boolean;
+-  projectId?: string;
+-  riskLevel: string;
+-  deletedAt?: number;
+ }
+ 
+-function getTrustScore(file: AnalysisFile) {
++function getTrustScore(file: TrustFile) {
+   let score = 0;
+   if (file.storageTier === "cold") score += 100; // archive drives are trusted
+   if (file.source === "cloud") score += 80;     // cloud copy is highly trusted
+@@ -115,103 +107,159 @@ function getTrustScore(file: AnalysisFile) {
+   return score;
+ }
+ 
+-function buildCluster(type: "exact" | "likely", hash: string, files: AnalysisFile[]) {
+-  files.sort((a, b) => getTrustScore(b) - getTrustScore(a));
+-  const keepFile = files[0];
+-  const sizeBytes = keepFile.sizeBytes;
+-  const wastedBytes = sizeBytes * (files.length - 1);
+-  const explanation = type === "exact"
+-    ? `Found ${files.length} exact duplicates of "${keepFile.name}" across different locations. Wasting ${(wastedBytes / (1024 ** 3)).toFixed(1)} GB. Keep recommended: "${keepFile.path}"`
+-    : `Found ${files.length} likely duplicates of "${keepFile.name}" based on quick hashing. Needs review.`;
+-  return {
+-    type,
+-    hashKey: hash,
+-    fileIds: files.map((f) => f._id),
+-    projectIds: Array.from(new Set(files.map((f) => f.projectId).filter(Boolean) as string[])),
+-    totalBytes: sizeBytes * files.length,
+-    wastedBytes,
+-    fileCount: files.length,
+-    recommendedKeepFileId: keepFile._id,
+-    riskLevel: type === "exact" ? keepFile.riskLevel : "yellow",
+-    explanation,
+-  };
+-}
+-
+-// Detection runs per tenant (internal): page that tenant's catalog, accumulate
+-// hash groups in memory, then upsert clusters through small batched mutations.
+-export const runDuplicateDetection = internalAction({
+-  args: { tenantId: v.string(), maxFiles: v.optional(v.number()) },
+-  handler: async (ctx, args): Promise<{ success: boolean; clusterCount: number }> => {
+-    const exactGroups = new Map<string, AnalysisFile[]>();
+-    const likelyGroups = new Map<string, AnalysisFile[]>();
++// A group lists at most this many copies: its most trusted ones, so the
++// recommended keep copy is always listed. Cleaning the listed copies resolves
++// the group, and the next analysis reopens it with the remaining copies. At 512
++// members a page touching 64 full groups stays near 3.1 MiB, inside the page
++// write budget below; 1,024 members would need about 6.2 MiB.
++export const MAX_DUPLICATE_MEMBERS = 512;
++export const DUPLICATE_PAGE_WRITE_BYTES = 4 * 1024 * 1024;
++const MAX_DUPLICATE_HASH_LENGTH = 512;
+ 
+-    let cursor: string | null = null;
+-    let filesRead = 0;
+-    while (true) {
+-      const page: any = await ctx.runQuery(internal.files.pageForAnalysis, {
+-        tenantId: args.tenantId,
+-        cursor,
+-        numItems: 1000,
++// Each transaction owns a bounded catalog page and its durable checkpoint.
++// Actions never retain a catalog-sized map, full file objects, or stale-ID set.
++export const collectDuplicatePage = internalMutation({
++  args: { workspaceId: v.string(), sequence: v.number() },
++  handler: async (ctx, args): Promise<any> => {
++    const work = await requireWorkspace(ctx, args.workspaceId, "duplicates");
++    if (work.phase !== "collect" || work.sequence !== args.sequence) return work;
++    const page = await ctx.db.query("files").withIndex("by_tenant_active", q =>
++      q.eq("tenantId", work.tenantId).eq("deletedAt", undefined)).paginate({
++        cursor: work.cursor, numItems: ANALYSIS_PAGE_ROWS, maximumBytesRead: ANALYSIS_PAGE_BYTES,
+       });
+-      filesRead += page.files.length;
+-      if (args.maxFiles !== undefined && filesRead > args.maxFiles) throw new Error(`Catalog exceeds the explicit analysis limit of ${args.maxFiles} files. No partial duplicate results were published.`);
+-      for (const f of page.files as AnalysisFile[]) {
+-        if (f.deletedAt) continue; // quarantined/soft-deleted files never re-cluster
+-        if (f.fullHash) {
+-          const group = exactGroups.get(f.fullHash) || [];
+-          group.push(f);
+-          exactGroups.set(f.fullHash, group);
+-        } else if (f.quickHash) {
+-          const group = likelyGroups.get(f.quickHash) || [];
+-          group.push(f);
+-          likelyGroups.set(f.quickHash, group);
+-        }
++    const filesRead = work.filesRead + page.page.length;
++    if (filesRead > work.maxFiles) throw new Error(`Catalog exceeds the explicit analysis limit of ${work.maxFiles} files. No partial duplicate results were published.`);
++    const aggregates = new Map<string, { entry: any; value: any; wasCandidate: boolean }>();
++    for (const file of page.page) {
++      // Every empty file has the same content hash, and removing one frees no space.
++      if (!(file.sizeBytes > 0)) continue;
++      const type = file.fullHash ? "exact" : file.quickHash ? "likely" : null;
++      if (!type) continue;
++      const hash = (file.fullHash || file.quickHash)!;
++      // A malformed hash cannot match a real copy. Leave that file ungrouped
++      // instead of failing every result for the tenant.
++      if (hash.length > MAX_DUPLICATE_HASH_LENGTH) continue;
++      const key = `${type}:${hash}`;
++      let staged = aggregates.get(key);
++      if (!staged) {
++        const entry = await findEntry(ctx, args.workspaceId, "duplicate", key);
++        staged = { entry, value: entry?.value ?? { type, hash, count: 0, members: [] }, wasCandidate: (entry?.value.members.length ?? 0) >= 2 };
++        aggregates.set(key, staged);
++      }
++      const aggregate = staged.value;
++      const member = { id: String(file._id), score: getTrustScore(file as any), ...(file.projectId ? { projectId: file.projectId } : {}) };
++      aggregate.count = (aggregate.count ?? aggregate.members.length) + 1;
++      if (aggregate.members.length < MAX_DUPLICATE_MEMBERS) aggregate.members.push(member);
++      else {
++        // Replace the least trusted listed copy. The most trusted copy is
++        // never the one replaced, so the recommended keep copy stays listed.
++        let lowest = 0;
++        for (let index = 1; index < aggregate.members.length; index++)
++          if (aggregate.members[index].score < aggregate.members[lowest].score) lowest = index;
++        if (member.score > aggregate.members[lowest].score) aggregate.members[lowest] = member;
+       }
+-      if (page.isDone) break;
+-      cursor = page.continueCursor;
+-    }
+-
+-    const clusters = [];
+-    for (const [hash, files] of exactGroups) {
+-      if (files.length > 1) clusters.push(buildCluster("exact", hash, files));
+     }
+-    for (const [hash, files] of likelyGroups) {
+-      if (files.length > 1) clusters.push(buildCluster("likely", hash, files));
++    let writtenBytes = 0;
++    for (const [key, staged] of aggregates) {
++      writtenBytes += getConvexSize(staged.value);
++      if (writtenBytes > DUPLICATE_PAGE_WRITE_BYTES) throw new Error("Duplicate page exceeds the bounded staging-write budget. No complete results were published.");
++      await putEntry(ctx, work, "duplicate", key, staged.value, staged.entry);
++      // A second compact entry is created only when this hash becomes a real
++      // group. Publication never pages through all singleton hashes. Aggregate
++      // plus candidate entries cannot exceed the number of catalog files.
++      if (!staged.wasCandidate && staged.value.members.length >= 2)
++        await putEntry(ctx, work, "duplicate-candidate", key, true, null);
+     }
++    const patch = { filesRead, sequence: work.sequence + 1, cursor: page.isDone ? null : page.continueCursor, phase: page.isDone ? "publish" : "collect" };
++    await ctx.db.patch(work._id, patch);
++    return { ...work, ...patch };
++  },
++});
+ 
+-    const timestamp = Date.now();
+-    for (let i = 0; i < clusters.length; i += 50) {
+-      await ctx.runMutation(internal.duplicates.upsertClusters, {
+-        tenantId: args.tenantId,
+-        clusters: clusters.slice(i, i + 50),
+-        timestamp,
+-      });
+-    }
++async function writeCluster(ctx: any, tenantId: string, cluster: any, timestamp: number, workspaceId?: string) {
++  const bucket = await ctx.db.query("duplicateClusters").withIndex("by_tenant_hashKey", (q: any) =>
++    q.eq("tenantId", tenantId).eq("hashKey", cluster.hashKey)).take(3);
++  const matching = bucket.filter((row: any) => row.type === cluster.type);
++  if (bucket.length >= 3 || matching.length > 1) throw new Error("Ambiguous duplicate hash records require administrator review.");
++  const existing = matching[0];
++  if (existing) {
++    await ctx.db.patch(existing._id, { fileIds: cluster.fileIds, projectIds: cluster.projectIds,
++      totalBytes: cluster.totalBytes, wastedBytes: cluster.wastedBytes, fileCount: cluster.fileCount,
++      recommendedKeepFileId: cluster.recommendedKeepFileId, explanation: cluster.explanation,
++      ...(workspaceId ? { seenWorkspaceId: workspaceId } : {}),
++      updatedAt: timestamp });
++  } else await ctx.db.insert("duplicateClusters", { ...cluster, tenantId, status: "open", createdAt: timestamp, updatedAt: timestamp,
++    ...(workspaceId ? { seenWorkspaceId: workspaceId } : {}) });
++}
+ 
+-    // Drop this tenant's clusters whose hash no longer maps to duplicates.
+-    const validHashKeys = new Set(clusters.map((c) => c.hashKey));
+-    const staleIds: string[] = [];
+-    let clusterCursor: string | null = null;
+-    while (true) {
+-      const page: any = await ctx.runQuery(internal.duplicates.pageClusterKeys, {
+-        tenantId: args.tenantId,
+-        cursor: clusterCursor,
+-        numItems: 1000,
+-      });
+-      for (const c of page.clusters) {
+-        if (!validHashKeys.has(c.hashKey)) staleIds.push(c._id);
+-      }
+-      if (page.isDone) break;
+-      clusterCursor = page.continueCursor;
++export const publishDuplicatePage = internalMutation({
++  args: { workspaceId: v.string(), sequence: v.number() },
++  handler: async (ctx, args): Promise<any> => {
++    const work = await requireWorkspace(ctx, args.workspaceId, "duplicates");
++    if (work.phase !== "publish" || work.sequence !== args.sequence) return work;
++    await beginPublication(ctx, work);
++    const page = await ctx.db.query("analysisEntries").withIndex("by_workspace_kind_key", q =>
++      q.eq("workspaceId", args.workspaceId).eq("kind", "duplicate-candidate")).paginate({ cursor: work.cursor, numItems: 4, maximumBytesRead: ANALYSIS_PAGE_BYTES });
++    let count = work.resultCount ?? 0;
++    for (const entry of page.page) {
++      const aggregate = (await findEntry(ctx, args.workspaceId, "duplicate", entry.key))?.value;
++      if (!aggregate || aggregate.members.length < 2) throw new Error("Duplicate staging is incomplete. Run analysis again.");
++      const members = [...aggregate.members].sort((a: any, b: any) => b.score - a.score);
++      const keeperId = ctx.db.normalizeId("files", members[0].id);
++      const keep = keeperId ? await ctx.db.get(keeperId) : null;
++      if (!keep || keep.tenantId !== work.tenantId || keep.deletedAt !== undefined ||
++          (aggregate.type === "exact" ? keep.fullHash : keep.fullHash ? undefined : keep.quickHash) !== aggregate.hash)
++        throw new Error("A duplicate keeper changed during analysis. Run analysis again.");
++      // Counts and bytes describe the listed copies, which cleanup keeps in step
++      // with fileIds. A capped group says how many copies it does not list.
++      const wastedBytes = keep.sizeBytes * (members.length - 1);
++      const unlisted = Math.max(0, (aggregate.count ?? members.length) - members.length);
++      const capNote = unlisted > 0
++        ? ` This group lists the ${members.length.toLocaleString()} most trusted copies; ${unlisted.toLocaleString()} more are listed after these are cleaned up.` : "";
++      await writeCluster(ctx, work.tenantId, { type: aggregate.type, hashKey: aggregate.hash,
++        fileIds: members.map((member: any) => member.id), projectIds: Array.from(new Set(members.map((member: any) => member.projectId).filter(Boolean))),
++        totalBytes: keep.sizeBytes * members.length, wastedBytes, fileCount: members.length, recommendedKeepFileId: String(keep._id),
++        riskLevel: aggregate.type === "exact" ? keep.riskLevel : "yellow",
++        explanation: (aggregate.type === "exact"
++          ? `Found ${members.length} exact duplicates of "${keep.name}" across different locations. Wasting ${(wastedBytes / (1024 ** 3)).toFixed(1)} GB. Keep recommended: "${keep.path}"`
++          : `Found ${members.length} likely duplicates of "${keep.name}" based on quick hashing. Needs review.`) + capNote,
++      }, Date.now(), args.workspaceId);
++      count++;
+     }
+-    for (let i = 0; i < staleIds.length; i += 200) {
+-      await ctx.runMutation(internal.duplicates.deleteClusters, {
+-        clusterIds: staleIds.slice(i, i + 200),
+-        tenantId: args.tenantId,
+-      });
++    const patch = { resultCount: count, sequence: work.sequence + 1, cursor: page.isDone ? null : page.continueCursor, phase: page.isDone ? "prune" : "publish" };
++    await ctx.db.patch(work._id, patch); return { ...work, ...patch };
++  },
++});
++
++export const pruneDuplicatePage = internalMutation({
++  args: { workspaceId: v.string(), sequence: v.number() },
++  handler: async (ctx, args): Promise<any> => {
++    const work = await requireWorkspace(ctx, args.workspaceId, "duplicates");
++    if (work.phase !== "prune" || work.sequence !== args.sequence) return work;
++    const page = await ctx.db.query("duplicateClusters").withIndex("by_tenant", q => q.eq("tenantId", work.tenantId))
++      .paginate({ cursor: work.cursor, numItems: ANALYSIS_PAGE_ROWS, maximumBytesRead: ANALYSIS_PAGE_BYTES });
++    for (const cluster of page.page) {
++      if (cluster.seenWorkspaceId === args.workspaceId) continue;
++      await ctx.db.delete(cluster._id);
+     }
++    const patch = { sequence: work.sequence + 1, cursor: page.isDone ? null : page.continueCursor, phase: page.isDone ? "done" : "prune" };
++    await ctx.db.patch(work._id, patch);
++    if (page.isDone) await finishPublication(ctx, work);
++    return { ...work, ...patch };
++  },
++});
+ 
+-    return { success: true, clusterCount: clusters.length };
++export const runDuplicateDetection = internalAction({
++  args: { tenantId: v.string(), maxFiles: v.optional(v.number()), analysisRunId: v.optional(v.number()), generation: v.optional(v.number()) },
++  handler: async (ctx, args): Promise<{ success: boolean; clusterCount: number }> => {
++    const workspaceApi = (internal as any).analysisWorkspace;
++    let work: any = await ctx.runMutation(workspaceApi.startWorkspace, { ...args, purpose: "duplicates" });
++    try {
++      while (work.phase === "collect") work = await ctx.runMutation(internal.duplicates.collectDuplicatePage, { workspaceId: String(work._id), sequence: work.sequence });
++      while (work.phase === "publish") work = await ctx.runMutation(internal.duplicates.publishDuplicatePage, { workspaceId: String(work._id), sequence: work.sequence });
++      while (work.phase === "prune") work = await ctx.runMutation(internal.duplicates.pruneDuplicatePage, { workspaceId: String(work._id), sequence: work.sequence });
++      return { success: true, clusterCount: work.resultCount ?? 0 };
++    } finally { await ctx.runMutation(workspaceApi.discardWorkspace, { workspaceId: String(work._id) }); }
+   },
+ });
+ 
+@@ -263,33 +311,7 @@ export const upsertClusters = internalMutation({
+   },
+   handler: async (ctx, args) => {
+     for (const cluster of args.clusters) {
+-      const existing = await ctx.db
+-        .query("duplicateClusters")
+-        .withIndex("by_tenant_hashKey", (q) =>
+-          q.eq("tenantId", args.tenantId).eq("hashKey", cluster.hashKey)
+-        )
+-        .first();
+-
+-      if (existing) {
+-        await ctx.db.patch(existing._id, {
+-          fileIds: cluster.fileIds,
+-          projectIds: cluster.projectIds,
+-          totalBytes: cluster.totalBytes,
+-          wastedBytes: cluster.wastedBytes,
+-          fileCount: cluster.fileCount,
+-          recommendedKeepFileId: cluster.recommendedKeepFileId,
+-          explanation: cluster.explanation,
+-          updatedAt: args.timestamp,
+-        });
+-      } else {
+-        await ctx.db.insert("duplicateClusters", {
+-          ...cluster,
+-          tenantId: args.tenantId,
+-          status: "open",
+-          createdAt: args.timestamp,
+-          updatedAt: args.timestamp,
+-        });
+-      }
++      await writeCluster(ctx, args.tenantId, cluster, args.timestamp);
+     }
+   },
+ });
+diff --git a/convex/recommendations.ts b/convex/recommendations.ts
+index 6779ca1..dde736b 100644
+--- a/convex/recommendations.ts
++++ b/convex/recommendations.ts
+@@ -1,9 +1,11 @@
+-import { v } from "convex/values";
+-import { internalAction, internalMutation, internalQuery, mutation, query } from "./_generated/server";
++import { ConvexError, getConvexSize, v } from "convex/values";
++import { internalAction, internalMutation, mutation, query } from "./_generated/server";
+ import { internal } from "./_generated/api";
+ import { requireMember, inTenant } from "./access";
+ import { protectedFile } from "./jobUtils";
+ import { cachedAnalysisIsCurrent } from "./catalogAnalysis";
++import { workspaceSettings } from "./settings";
++import { ANALYSIS_PAGE_BYTES, ANALYSIS_PAGE_ROWS, MAX_ANALYSIS_STAGE_BYTES, beginPublication, findEntry, finishPublication, putEntry, requireWorkspace } from "./analysisWorkspace";
+ 
+ // Cleanup screen recommendations. Only "open" recommendations belong here — once
+ // a recommendation has been acted on (a cleanup job was created/approved/run) it
+@@ -42,290 +44,379 @@ export const get = query({
+   },
+ });
+ 
+-// Convex documents cap at ~1 MB, so affectedFileIds is truncated for huge
+-// recommendations. affectedBytes always reflects the full set; cleanup jobs for
+-// capped recommendations process the listed files (recommendations regenerate
+-// after every scan, so the remainder surfaces on the next pass).
+-const MAX_REC_FILE_IDS = 4000;
++// Keep the existing 4,000-file selection limit, but store IDs in small scratch
++// chunks. A project can have several aggregates without making every catalog
++// page reread/rewrite several hundred kilobytes per project.
++// Recommendations run after duplicate groups publish, so a limit here never
++// fails the run: project suggestions stop after 1,000 projects, an oversized
++// project or file is skipped, and an audit entry reports the project limits.
++export const MAX_REC_FILE_IDS = 4000;
++const IDS_PER_ENTRY = 256;
++export const MAX_REC_PROJECTS = 1000;
++const PROJECT_PAGE_ROWS = 8;
++// Each file can reference a distinct, nearly 1 MiB project document. Bound
++// those point reads as well as the paginated file bytes in one transaction.
++export const RECOMMENDATION_FILE_PAGE_ROWS = 8;
++const DUPLICATE_LOOKUP_ROWS = 32;
++const MAX_LOOKUP_FILE_BYTES = 64 * 1024;
++const MAX_PROJECT_BYTES = 16 * 1024;
++const MAX_OPEN_CLUSTER_ROWS = 1000;
++const PUBLICATION_HEADROOM_BYTES = 128 * 1024;
++const OVERSIZED = Symbol("oversized"); // A project or file above its metadata limit.
++const recRefs = () => (internal as any).recommendations;
++const workspaceRefs = () => (internal as any).analysisWorkspace;
++const stepArgs = { workspaceId: v.string(), sequence: v.number() };
+ 
+-interface FileAggregate {
+-  fileIds: string[];
+-  totalBytes: number;
+-  count: number;
+-}
++type Aggregate = { count: number; totalBytes: number; selectedCount: number; selectedBytes: number };
++type AggregateEdit = { key: string; value: Aggregate; chunks: Map<number, string[]> };
++const emptyAggregate = (): Aggregate => ({ count: 0, totalBytes: 0, selectedCount: 0, selectedBytes: 0 });
++const aggregateKey = (kind: string, projectId: string) => `${kind}:${projectId}`;
+ 
+-function newAggregate(): FileAggregate {
+-  return { fileIds: [], totalBytes: 0, count: 0 };
++async function readAggregate(ctx: any, work: any, key: string): Promise<Aggregate> {
++  return (await findEntry(ctx, String(work._id), "rec-aggregate", key))?.value ?? emptyAggregate();
+ }
+ 
+-function addToAggregate(agg: FileAggregate, fileId: string, sizeBytes: number) {
+-  if (agg.fileIds.length < MAX_REC_FILE_IDS) agg.fileIds.push(fileId);
+-  agg.totalBytes += sizeBytes;
+-  agg.count++;
++async function editAggregate(ctx: any, work: any, edits: Map<string, AggregateEdit>, key: string): Promise<AggregateEdit> {
++  let edit = edits.get(key);
++  if (!edit) {
++    edit = { key, value: await readAggregate(ctx, work, key), chunks: new Map() };
++    edits.set(key, edit);
++  }
++  return edit;
+ }
+ 
+-// Generation runs per tenant (internal): page that tenant's catalog, reduce to
+-// per-category/per-project aggregates, then write through one small mutation.
+-export const generateRecommendations = internalAction({
+-  args: { tenantId: v.string(), maxFiles: v.optional(v.number()) },
+-  handler: async (ctx, args): Promise<{ success: boolean; count: number }> => {
+-    const timestamp = Date.now();
+-    const settings = await ctx.runQuery(internal.settings.forAnalysis, { tenantId: args.tenantId });
+-    const allProjects: any[] = await ctx.runQuery(internal.recommendations.listProjectsForAnalysis, { tenantId: args.tenantId });
+-    const projectRules = new Map(allProjects.map(p => [String(p._id), p.cleanupRules]));
++async function addFile(ctx: any, work: any, edits: Map<string, AggregateEdit>, key: string, file: any, select = true) {
++  if (!Number.isFinite(file.sizeBytes) || file.sizeBytes < 0) return; // A malformed size cannot be suggested.
++  const edit = await editAggregate(ctx, work, edits, key);
++  edit.value.count++;
++  edit.value.totalBytes += file.sizeBytes;
++  if (!select || edit.value.selectedCount >= MAX_REC_FILE_IDS) return;
++  const chunk = Math.floor(edit.value.selectedCount / IDS_PER_ENTRY);
++  let ids = edit.chunks.get(chunk);
++  if (!ids) {
++    ids = ((await findEntry(ctx, String(work._id), "rec-ids", `${key}:${chunk}`))?.value ?? []) as string[];
++    edit.chunks.set(chunk, ids);
++  }
++  ids.push(String(file._id));
++  edit.value.selectedCount++;
++  edit.value.selectedBytes += file.sizeBytes;
++}
+ 
+-    const cache = newAggregate();
+-    const proxiesByProject = new Map<string, FileAggregate>();
+-    const filesByProject = new Map<string, FileAggregate>();
+-    const localFinalsByProject = new Map<string, FileAggregate>();
+-    const cloudFinalCountByProject = new Map<string, number>();
+-    const liveFiles = new Map<string, any>();
++async function flushAggregates(ctx: any, work: any, edits: Map<string, AggregateEdit>) {
++  for (const edit of edits.values()) {
++    for (const [chunk, ids] of edit.chunks) await putEntry(ctx, work, "rec-ids", `${edit.key}:${chunk}`, ids);
++    await putEntry(ctx, work, "rec-aggregate", edit.key, edit.value);
++  }
++}
+ 
+-    const byProject = (map: Map<string, FileAggregate>, projectId: string) => {
+-      let agg = map.get(projectId);
+-      if (!agg) {
+-        agg = newAggregate();
+-        map.set(projectId, agg);
+-      }
+-      return agg;
+-    };
++async function selectedIds(ctx: any, work: any, key: string, aggregate: Aggregate): Promise<string[]> {
++  const ids: string[] = [];
++  for (let chunk = 0; chunk < Math.ceil(aggregate.selectedCount / IDS_PER_ENTRY); chunk++) {
++    const row = await findEntry(ctx, String(work._id), "rec-ids", `${key}:${chunk}`);
++    if (!row || !Array.isArray(row.value)) throw new ConvexError("Recommendation staging is incomplete. No complete results were published.");
++    ids.push(...row.value);
++  }
++  if (ids.length !== aggregate.selectedCount || ids.length > MAX_REC_FILE_IDS) throw new ConvexError("Recommendation staging exceeded its file-selection limit.");
++  return ids;
++}
+ 
+-    let cursor: string | null = null;
+-    let filesRead = 0;
+-    while (true) {
+-      const page: any = await ctx.runQuery(internal.files.pageForAnalysis, {
+-        tenantId: args.tenantId,
+-        cursor,
+-        numItems: 1000,
+-      });
+-      filesRead += page.files.length;
+-      if (args.maxFiles !== undefined && filesRead > args.maxFiles) throw new Error(`Catalog exceeds the explicit analysis limit of ${args.maxFiles} files. No partial recommendations were published.`);
+-      for (const f of page.files) {
+-        if (f.deletedAt) continue;
+-        liveFiles.set(String(f._id), f);
++async function controlFor(ctx: any, work: any) {
++  const row = await findEntry(ctx, String(work._id), "control", "recommendations");
++  if (!row) throw new ConvexError("Recommendation analysis is not initialized.");
++  return row.value;
++}
+ 
+-        const rules = projectRules.get(String(f.projectId));
+-        if (settings.cleanupRules.cacheDelete && rules?.cacheDelete !== false && !protectedFile(f) && (f.classification === "CACHE" || f.classification === "RENDER_PREVIEW")) {
+-          addToAggregate(cache, f._id, f.sizeBytes);
+-        }
+-        if (f.projectId) {
+-          addToAggregate(byProject(filesByProject, f.projectId), f._id, f.sizeBytes);
+-          if (settings.cleanupRules.proxyDelete && rules?.proxyDelete !== false && !protectedFile(f) && f.classification === "PROXY") {
+-            addToAggregate(byProject(proxiesByProject, f.projectId), f._id, f.sizeBytes);
+-          }
+-          if (f.classification === "EXPORT_FINAL") {
+-            if (f.source === "cloud") {
+-              cloudFinalCountByProject.set(f.projectId, (cloudFinalCountByProject.get(f.projectId) || 0) + 1);
+-            } else if (f.source === "local") {
+-              addToAggregate(byProject(localFinalsByProject, f.projectId), f._id, f.sizeBytes);
+-            }
+-          }
+-        }
+-      }
+-      if (page.isDone) break;
+-      cursor = page.continueCursor;
+-    }
++function progress(work: any, control?: any) {
++  return { sequence: work.sequence, phase: work.phase, filesRead: work.filesRead, count: control?.recommendationCount ?? 0 };
++}
+ 
+-    const openExactClusters: any[] = await ctx.runQuery(internal.recommendations.listOpenExactClusters, {
+-      tenantId: args.tenantId,
+-    });
++async function checkpoint(ctx: any, work: any, control: any) {
++  await putEntry(ctx, work, "control", "recommendations", control);
++  work.sequence++;
++  await ctx.db.patch(work._id, { sequence: work.sequence, cursor: work.cursor, filesRead: work.filesRead, phase: work.phase });
++  return progress(work, control);
++}
+ 
+-    const recommendations = [];
++async function guardedStep(ctx: any, args: { workspaceId: string; sequence: number }) {
++  const work = await requireWorkspace(ctx, args.workspaceId, "recommendations");
++  if (!Number.isSafeInteger(args.sequence) || args.sequence < 0 || args.sequence > work.sequence) throw new ConvexError("Invalid recommendation checkpoint.");
++  return work;
++}
+ 
+-    // --- RECOMMENDED ACTIONS GENERATION ---
++async function stageOutput(ctx: any, work: any, control: any, value: any) {
++  await putEntry(ctx, work, "rec-output", String(control.recommendationCount).padStart(8, "0"), value);
++  control.recommendationCount++;
++}
+ 
+-    // A) Recommendation: Clean Cache & Renders (Safe Cleanup)
+-    if (cache.count > 0) {
+-      recommendations.push({
+-        type: "delete_cache",
+-        title: "Premiere & DaVinci cache",
+-        explanation: `Regenerable cache and peak files from video editing. These files can be safely deleted and will rebuild automatically when you reopen the active projects. This will immediately free up ${(cache.totalBytes / (1024 ** 4)).toFixed(2)} TB.`,
+-        affectedFileIds: cache.fileIds,
+-        affectedBytes: cache.totalBytes,
+-        riskLevel: "green",
+-        confidence: 1.0,
+-      });
+-    }
++function selectionNote(aggregate: Aggregate) {
++  return aggregate.count > aggregate.selectedCount
++    ? ` This suggestion lists ${aggregate.selectedCount.toLocaleString()} files; remaining files can be reviewed after the next analysis.` : "";
++}
+ 
+-    // B) Recommendation: Clean Proxies for Delivered Projects (Safe Cleanup)
+-    const deliveredProjects = allProjects.filter((p) => p.status === "delivered" || p.status === "archived");
+-    const deliveredProxy = newAggregate();
+-    for (const project of deliveredProjects) {
+-      const agg = proxiesByProject.get(String(project._id));
+-      if (!agg) continue;
+-      for (const id of agg.fileIds) {
+-        if (deliveredProxy.fileIds.length < MAX_REC_FILE_IDS) deliveredProxy.fileIds.push(id);
+-      }
+-      deliveredProxy.totalBytes += agg.totalBytes;
+-      deliveredProxy.count += agg.count;
+-    }
++async function aggregateRecommendation(ctx: any, work: any, key: string) {
++  const aggregate = await readAggregate(ctx, work, key);
++  return { aggregate, affectedFileIds: await selectedIds(ctx, work, key, aggregate), affectedBytes: aggregate.selectedBytes };
++}
+ 
+-    if (deliveredProxy.count > 0) {
+-      recommendations.push({
+-        type: "delete_proxies",
+-        title: "Proxies of delivered projects",
+-        explanation: `Generated proxy files for delivered projects. Verify that originals remain available before removing proxies; no archive or cloud backup is implied. Selected catalog files total ${(deliveredProxy.totalBytes / (1024 ** 3)).toFixed(1)} GB.`,
+-        affectedFileIds: deliveredProxy.fileIds,
+-        affectedBytes: deliveredProxy.totalBytes,
+-        riskLevel: "green",
+-        confidence: 0.95,
+-      });
+-    }
++export const initRecommendationWorkspace = internalMutation({
++  args: stepArgs,
++  handler: async (ctx, args): Promise<any> => {
++    const work = await guardedStep(ctx, args);
++    const existing = await findEntry(ctx, args.workspaceId, "control", "recommendations");
++    if (existing) return progress(work, existing.value);
++    if (args.sequence !== work.sequence || work.phase !== "collect") throw new ConvexError("Invalid recommendation initialization.");
++    const settings = await workspaceSettings(ctx, work.tenantId);
++    const control = { settings, timestamp: Date.now(), recommendationCount: 0, projectCount: 0,
++      projectCursor: null, projectsOverLimit: false, oversizedProjects: 0, globalsStaged: false, clusterCursor: null, clustersRead: 0,
++      currentClusterId: null, clusterOffset: 0, clusterPageDone: false, outputCursor: null };
++    return checkpoint(ctx, work, control);
++  },
++});
+ 
+-    // C) Recommendation: Remove Exact Duplicates (Safe/Review)
+-    if (openExactClusters.length > 0) {
+-      let totalWastedBytes = 0;
+-      const duplicateFileIds: string[] = [];
+-      const selectedIds = new Set<string>();
+-      for (const cluster of openExactClusters) {
+-        const keepId = cluster.recommendedKeepFileId;
+-        const keep = liveFiles.get(keepId);
+-        if (!keep || !keep.fullHash || keep.fullHash !== cluster.hashKey) continue;
+-        for (const id of cluster.fileIds) {
+-          const file = liveFiles.get(id);
+-          if (id !== keepId && file?.source === "local" && !protectedFile(file) && !selectedIds.has(id) && duplicateFileIds.length < MAX_REC_FILE_IDS) {
+-            duplicateFileIds.push(id);
+-            selectedIds.add(id);
+-            totalWastedBytes += file.sizeBytes;
+-          }
++export const collectRecommendationPage = internalMutation({
++  args: stepArgs,
++  handler: async (ctx, args): Promise<any> => {
++    const work = await guardedStep(ctx, args), control = await controlFor(ctx, work);
++    if (args.sequence < work.sequence || work.phase !== "collect") return progress(work, control);
++    const page = await ctx.db.query("files")
++      .withIndex("by_tenant_active", (q: any) => q.eq("tenantId", work.tenantId).eq("deletedAt", undefined))
++      .paginate({ cursor: work.cursor, numItems: RECOMMENDATION_FILE_PAGE_ROWS, maximumRowsRead: RECOMMENDATION_FILE_PAGE_ROWS, maximumBytesRead: ANALYSIS_PAGE_BYTES });
++    if (work.filesRead + page.page.length > work.maxFiles) throw new ConvexError(`Catalog exceeds the explicit analysis limit of ${work.maxFiles} files. No partial recommendations were published.`);
++    const edits = new Map<string, AggregateEdit>(), projects = new Map<string, any>();
++    for (const file of page.page) {
++      if (file.deletedAt !== undefined || file.tenantId !== work.tenantId) continue;
++      let project: any = null;
++      if (file.projectId) {
++        if (!projects.has(file.projectId)) {
++          const id = ctx.db.normalizeId("projects", file.projectId);
++          const candidate = id ? await ctx.db.get(id) : null;
++          // Skip an oversized project and its files rather than apply its
++          // cleanup rules unread. The projects phase reports the skip.
++          projects.set(file.projectId, candidate && getConvexSize(candidate) > MAX_PROJECT_BYTES ? OVERSIZED
++            : candidate?.tenantId === work.tenantId ? candidate : null);
+         }
++        project = projects.get(file.projectId);
++        if (project === OVERSIZED) continue;
+       }
++      const rules = project?.cleanupRules;
++      if (control.settings.cleanupRules.cacheDelete && rules?.cacheDelete !== false && !protectedFile(file) && ["CACHE", "RENDER_PREVIEW"].includes(file.classification))
++        await addFile(ctx, work, edits, "cache", file);
++      if (!project) continue;
++      const delivered = project.status === "delivered" || project.status === "archived";
++      if (delivered && control.settings.cleanupRules.proxyDelete && rules?.proxyDelete !== false && !protectedFile(file) && file.classification === "PROXY")
++        await addFile(ctx, work, edits, "proxies", file);
++      if (project.status === "delivered" && (project.tier === "hot" || project.storageHealthScore >= 80))
++        await addFile(ctx, work, edits, aggregateKey("project", String(project._id)), file);
++      if ((project.status === "active" || project.status === "review") && file.classification === "EXPORT_FINAL") {
++        if (file.source === "local") await addFile(ctx, work, edits, aggregateKey("local-finals", String(project._id)), file);
++        else if (file.source === "cloud") await addFile(ctx, work, edits, aggregateKey("cloud-finals", String(project._id)), file, false);
++      }
++    }
++    await flushAggregates(ctx, work, edits);
++    work.filesRead += page.page.length;
++    work.cursor = page.continueCursor;
++    if (page.isDone) work.phase = "projects";
++    return checkpoint(ctx, work, control);
++  },
++});
+ 
+-      if (duplicateFileIds.length > 0) {
+-        recommendations.push({
+-          type: "remove_duplicate",
+-          title: "Remove exact duplicate media files",
+-          explanation: `Selected non-protected files match separate catalog copies by full checksum. Keep the reference copies available; this does not verify an archive or cloud backup. Selected files total ${(totalWastedBytes / (1024 ** 4)).toFixed(2)} TB.`,
+-          affectedFileIds: duplicateFileIds,
+-          affectedBytes: totalWastedBytes,
+-          riskLevel: "green",
+-          confidence: 0.98,
++export const stageRecommendationProjects = internalMutation({
++  args: stepArgs,
++  handler: async (ctx, args): Promise<any> => {
++    const work = await guardedStep(ctx, args), control = await controlFor(ctx, work);
++    if (args.sequence < work.sequence || work.phase !== "projects") return progress(work, control);
++    if (!control.globalsStaged) {
++      for (const key of ["cache", "proxies"]) {
++        const selection = await aggregateRecommendation(ctx, work, key);
++        if (selection.aggregate.count > 0) await stageOutput(ctx, work, control, key === "cache" ? {
++          type: "delete_cache", title: "Premiere & DaVinci cache",
++          explanation: `Regenerable cache and peak files from video editing. Selected files total ${(selection.affectedBytes / (1024 ** 3)).toFixed(1)} GB and will rebuild when the active projects reopen.${selectionNote(selection.aggregate)}`,
++          affectedFileIds: selection.affectedFileIds, affectedBytes: selection.affectedBytes, riskLevel: "green", confidence: 1.0,
++        } : {
++          type: "delete_proxies", title: "Proxies of delivered projects",
++          explanation: `Generated proxy files for delivered projects. Verify that originals remain available before removing proxies; no archive or cloud backup is implied. Selected catalog files total ${(selection.affectedBytes / (1024 ** 3)).toFixed(1)} GB.${selectionNote(selection.aggregate)}`,
++          affectedFileIds: selection.affectedFileIds, affectedBytes: selection.affectedBytes, riskLevel: "green", confidence: 0.95,
+         });
+       }
++      control.globalsStaged = true;
+     }
+-
+-    // D) Recommendation: Move Delivered Projects from Hot to Warm Storage (Staging)
+-    const hotDeliveredProjects = deliveredProjects.filter((p) => p.tier === "hot" && p.status === "delivered");
+-    for (const project of hotDeliveredProjects) {
+-      const agg = filesByProject.get(String(project._id)) || newAggregate();
+-      recommendations.push({
+-        type: "move_to_warm",
+-        title: `Staging: Move completed "${project.name}" to Warm`,
+-        explanation: `Project "${project.name}" was marked as completed/delivered, but is currently sitting on your fast, active editing SSDs. Moving it to nearline storage preserves it while freeing up local workspace.`,
+-        projectId: String(project._id),
+-        affectedFileIds: agg.fileIds,
+-        affectedBytes: agg.totalBytes,
+-        riskLevel: "green",
+-        confidence: 0.9,
+-      });
++    const page = await ctx.db.query("projects").withIndex("by_tenant", (q: any) => q.eq("tenantId", work.tenantId))
++      .paginate({ cursor: control.projectCursor, numItems: PROJECT_PAGE_ROWS, maximumRowsRead: PROJECT_PAGE_ROWS, maximumBytesRead: 128 * 1024 });
++    const projects = page.page.slice(0, Math.max(0, MAX_REC_PROJECTS - control.projectCount));
++    if (projects.length < page.page.length) control.projectsOverLimit = true;
++    for (const project of projects) {
++      if (getConvexSize(project) > MAX_PROJECT_BYTES) { control.oversizedProjects = (control.oversizedProjects ?? 0) + 1; continue; }
++      const projectId = String(project._id);
++      if (project.status === "delivered" && (project.tier === "hot" || project.storageHealthScore >= 80)) {
++        const selection = await aggregateRecommendation(ctx, work, aggregateKey("project", projectId));
++        if (project.tier === "hot") await stageOutput(ctx, work, control, {
++          type: "move_to_warm", title: `Staging: Move completed "${project.name}" to Warm`, projectId,
++          explanation: `Project "${project.name}" was marked as completed/delivered, but is currently sitting on your fast, active editing SSDs. Moving it to nearline storage preserves it while freeing up local workspace.${selectionNote(selection.aggregate)}`,
++          affectedFileIds: selection.affectedFileIds, affectedBytes: selection.affectedBytes, riskLevel: "green", confidence: 0.9,
++        });
++        if (project.storageHealthScore >= 80) await stageOutput(ctx, work, control, {
++          type: "archive_project", title: `Archive: Cold archive "${project.name}"`, projectId,
++          explanation: `Project "${project.name}" is fully delivered and has a storage health score of ${project.storageHealthScore}%. It is ready to be written to cold offline archive drives and marked complete.${selectionNote(selection.aggregate)}`,
++          affectedFileIds: selection.affectedFileIds, affectedBytes: selection.affectedBytes, riskLevel: "yellow", confidence: 0.85,
++        });
++      }
++      if (project.status === "active" || project.status === "review") {
++        const local = await readAggregate(ctx, work, aggregateKey("local-finals", projectId));
++        const cloud = await readAggregate(ctx, work, aggregateKey("cloud-finals", projectId));
++        if (local.count > 0 && cloud.count === 0) {
++          const selection = await aggregateRecommendation(ctx, work, aggregateKey("local-finals", projectId));
++          await stageOutput(ctx, work, control, {
++            type: "copy_to_cloud", title: `Backup final exports of "${project.name}" to Cloud`, projectId,
++            explanation: `Project "${project.name}" final exports do not exist on Google Drive. Uploading these masters ensures safe collaborative reviews and client handoffs.${selectionNote(selection.aggregate)}`,
++            affectedFileIds: selection.affectedFileIds, affectedBytes: selection.affectedBytes, riskLevel: "yellow", confidence: 0.9,
++          });
++        }
++      }
+     }
+-
+-    // E) Recommendation: Archive Completed Projects to Cold Storage (Archive)
+-    const readyDeliveredProjects = deliveredProjects.filter((p) => p.status === "delivered" && p.storageHealthScore >= 80);
+-    for (const project of readyDeliveredProjects) {
+-      const agg = filesByProject.get(String(project._id)) || newAggregate();
+-      recommendations.push({
+-        type: "archive_project",
+-        title: `Archive: Cold archive "${project.name}"`,
+-        explanation: `Project "${project.name}" is fully delivered and has a storage health score of ${project.storageHealthScore}%. It is ready to be written to cold offline archive drives and marked complete.`,
+-        projectId: String(project._id),
+-        affectedFileIds: agg.fileIds,
+-        affectedBytes: agg.totalBytes,
+-        riskLevel: "yellow",
+-        confidence: 0.85,
+-      });
++    control.projectCount += projects.length;
++    control.projectCursor = page.continueCursor;
++    if (page.isDone || control.projectsOverLimit) {
++      work.phase = "duplicates";
++      const notes = [
++        ...(control.projectsOverLimit ? [`Project suggestions (move, archive and cloud backup) cover the first ${MAX_REC_PROJECTS.toLocaleString()} projects; later projects get none from this analysis.`] : []),
++        ...(control.oversizedProjects ? [`${control.oversizedProjects.toLocaleString()} project(s) with oversized metadata were skipped.`] : []),
++      ];
++      // Checkpointed in this transaction, so a replayed step cannot log twice.
++      if (notes.length) await ctx.db.insert("auditLogs", { tenantId: work.tenantId, action: "analysis_limited",
++        entityType: "analysis", message: notes.join(" "), createdAt: Date.now() });
+     }
++    return checkpoint(ctx, work, control);
++  },
++});
+ 
+-    // F) Recommendation: Backup final exports to the cloud (Sync)
+-    const activeProjects = allProjects.filter((p) => p.status === "active" || p.status === "review");
+-    for (const project of activeProjects) {
+-      const localFinals = localFinalsByProject.get(String(project._id));
+-      const cloudFinals = cloudFinalCountByProject.get(String(project._id)) || 0;
++// An oversized file is never selected. The caller ends its step after one, so
++// a step still reads a bounded number of bytes.
++async function lookupLiveFile(ctx: any, work: any, value: string) {
++  const id = ctx.db.normalizeId("files", value);
++  const file = id ? await ctx.db.get(id) : null;
++  if (file && getConvexSize(file) > MAX_LOOKUP_FILE_BYTES) return OVERSIZED;
++  return file?.tenantId === work.tenantId && file.deletedAt === undefined ? file : null;
++}
+ 
+-      if (localFinals && localFinals.count > 0 && cloudFinals === 0) {
+-        recommendations.push({
+-          type: "copy_to_cloud",
+-          title: `Backup final exports of "${project.name}" to Cloud`,
+-          explanation: `Project "${project.name}" final exports do not exist on Google Drive. Uploading these masters ensures safe collaborative reviews and client handoffs.`,
+-          projectId: String(project._id),
+-          affectedFileIds: localFinals.fileIds,
+-          affectedBytes: localFinals.totalBytes,
+-          riskLevel: "yellow",
+-          confidence: 0.9,
+-        });
++export const collectDuplicateRecommendationPage = internalMutation({
++  args: stepArgs,
++  handler: async (ctx, args): Promise<any> => {
++    const work = await guardedStep(ctx, args), control = await controlFor(ctx, work);
++    if (args.sequence < work.sequence || work.phase !== "duplicates") return progress(work, control);
++    const aggregate = await readAggregate(ctx, work, "duplicates");
++    if (aggregate.selectedCount >= MAX_REC_FILE_IDS || (!control.currentClusterId && control.clustersRead >= MAX_OPEN_CLUSTER_ROWS)) {
++      work.phase = "ready";
++    } else {
++      let cluster: any = null;
++      if (control.currentClusterId) {
++        const id = ctx.db.normalizeId("duplicateClusters", control.currentClusterId);
++        cluster = id ? await ctx.db.get(id) : null;
++      } else {
++        const page = await ctx.db.query("duplicateClusters")
++          .withIndex("by_tenant_status_wasted", (q: any) => q.eq("tenantId", work.tenantId).eq("status", "open"))
++          .order("desc").paginate({ cursor: control.clusterCursor, numItems: 1, maximumRowsRead: 1, maximumBytesRead: ANALYSIS_PAGE_BYTES });
++        cluster = page.page[0] ?? null;
++        control.clusterCursor = page.continueCursor;
++        control.clusterPageDone = page.isDone;
++        control.clustersRead += page.page.length;
++        control.currentClusterId = cluster ? String(cluster._id) : null;
++        control.clusterOffset = 0;
++        if (!cluster && page.isDone) work.phase = "ready";
++      }
++      if (cluster?.tenantId === work.tenantId && cluster.status === "open" && cluster.type === "exact" && typeof cluster.recommendedKeepFileId === "string") {
++        const keep = await lookupLiveFile(ctx, work, cluster.recommendedKeepFileId);
++        if (keep && keep !== OVERSIZED && !keep.pendingCleanupJobId && keep.fullHash && keep.fullHash === cluster.hashKey) {
++          const selected = new Set(await selectedIds(ctx, work, "duplicates", aggregate));
++          const edits = new Map<string, AggregateEdit>();
++          const end = Math.min(cluster.fileIds.length, control.clusterOffset + DUPLICATE_LOOKUP_ROWS);
++          let next = control.clusterOffset;
++          for (const id of cluster.fileIds.slice(control.clusterOffset, end)) {
++            next++;
++            if (id === cluster.recommendedKeepFileId || selected.has(id)) continue;
++            const file = await lookupLiveFile(ctx, work, id);
++            if (file === OVERSIZED) break;
++            if (file?.source === "local" && !file.pendingCleanupJobId && file.fullHash === cluster.hashKey && !protectedFile(file) && selected.size < MAX_REC_FILE_IDS) {
++              await addFile(ctx, work, edits, "duplicates", file);
++              selected.add(id);
++            }
++          }
++          await flushAggregates(ctx, work, edits);
++          control.clusterOffset = next;
++        } else control.clusterOffset = cluster.fileIds.length;
++      } else control.clusterOffset = cluster?.fileIds?.length ?? 0;
++      if (!cluster || control.clusterOffset >= cluster.fileIds.length) {
++        control.currentClusterId = null;
++        control.clusterOffset = 0;
++        if (control.clusterPageDone) work.phase = "ready";
+       }
+     }
+-
+-    await ctx.runMutation(internal.recommendations.replaceOpenRecommendations, {
+-      tenantId: args.tenantId,
+-      timestamp,
+-      recommendations,
+-    });
+-
+-    return { success: true, count: recommendations.length };
++    if (work.phase === "ready") {
++      const selection = await aggregateRecommendation(ctx, work, "duplicates");
++      if (selection.aggregate.selectedCount > 0) await stageOutput(ctx, work, control, {
++        type: "remove_duplicate", title: "Remove exact duplicate media files",
++        explanation: `Selected non-protected files match separate catalog copies by full checksum. Keep the reference copies available; this does not verify an archive or cloud backup. Selected files total ${(selection.affectedBytes / (1024 ** 4)).toFixed(2)} TB.`,
++        affectedFileIds: selection.affectedFileIds, affectedBytes: selection.affectedBytes, riskLevel: "green", confidence: 0.98,
++      });
++    }
++    return checkpoint(ctx, work, control);
+   },
+ });
+ 
+-export const listProjectsForAnalysis = internalQuery({
+-  args: { tenantId: v.string() },
+-  handler: async (ctx, args) => {
+-    return await ctx.db
+-      .query("projects")
+-      .withIndex("by_tenant", (q) => q.eq("tenantId", args.tenantId))
+-      .collect();
++export const beginRecommendationPublication = internalMutation({
++  args: stepArgs,
++  handler: async (ctx, args): Promise<any> => {
++    const work = await guardedStep(ctx, args), control = await controlFor(ctx, work);
++    if (args.sequence < work.sequence || work.phase !== "ready") return progress(work, control);
++    // Publication only rewrites the small cursor/control entry. Reserve its
++    // growth before opening the visibility fence or deleting previous output.
++    if (work.stageBytes > MAX_ANALYSIS_STAGE_BYTES - PUBLICATION_HEADROOM_BYTES)
++      throw new ConvexError("Recommendation staging has insufficient publication headroom. No partial recommendations were published.");
++    await beginPublication(ctx, work);
++    work.phase = "delete";
++    return checkpoint(ctx, work, control);
+   },
+ });
+ 
+-export const listOpenExactClusters = internalQuery({
+-  args: { tenantId: v.string() },
+-  handler: async (ctx, args) => {
+-    // Bounded: pull the top open clusters by wasted bytes via the indexed range
+-    // (never the whole table), then keep the exact ones. The recommendation only
+-    // needs the biggest wasters; a cap keeps this safe no matter the cluster count.
+-    const clusters = await ctx.db
+-      .query("duplicateClusters")
+-      .withIndex("by_tenant_status_wasted", (q) => q.eq("tenantId", args.tenantId).eq("status", "open"))
+-      .order("desc")
+-      .take(1000);
+-    return clusters.filter((c) => c.type === "exact");
++export const publishRecommendationBatch = internalMutation({
++  args: stepArgs,
++  handler: async (ctx, args): Promise<any> => {
++    const work = await guardedStep(ctx, args), control = await controlFor(ctx, work);
++    if (args.sequence < work.sequence || !["delete", "insert"].includes(work.phase)) return progress(work, control);
++    if (work.phase === "delete") {
++      const rows = await ctx.db.query("recommendations")
++        .withIndex("by_tenant_status", (q: any) => q.eq("tenantId", work.tenantId).eq("status", "open")).take(8);
++      for (const row of rows) await ctx.db.delete(row._id);
++      if (rows.length < 8) work.phase = "insert";
++    } else {
++      const page = await ctx.db.query("analysisEntries")
++        .withIndex("by_workspace_kind_key", (q: any) => q.eq("workspaceId", args.workspaceId).eq("kind", "rec-output"))
++        .paginate({ cursor: control.outputCursor, numItems: 8, maximumRowsRead: 8, maximumBytesRead: ANALYSIS_PAGE_BYTES });
++      for (const row of page.page) await ctx.db.insert("recommendations", { ...row.value, tenantId: work.tenantId,
++        status: "open", createdAt: control.timestamp, updatedAt: control.timestamp });
++      control.outputCursor = page.continueCursor;
++      if (page.isDone) { work.phase = "done"; await finishPublication(ctx, work); }
++    }
++    return checkpoint(ctx, work, control);
+   },
+ });
+ 
+-export const replaceOpenRecommendations = internalMutation({
+-  args: {
+-    tenantId: v.string(),
+-    timestamp: v.number(),
+-    recommendations: v.array(
+-      v.object({
+-        type: v.string(),
+-        title: v.string(),
+-        explanation: v.string(),
+-        projectId: v.optional(v.string()),
+-        affectedFileIds: v.array(v.string()),
+-        affectedBytes: v.number(),
+-        riskLevel: v.string(),
+-        confidence: v.number(),
+-      })
+-    ),
+-  },
+-  handler: async (ctx, args) => {
+-    // Clear this tenant's open recommendations to regenerate freshly.
+-    const openRecommendations = await ctx.db
+-      .query("recommendations")
+-      .withIndex("by_tenant_status", (q) => q.eq("tenantId", args.tenantId).eq("status", "open"))
+-      .collect();
+-    for (const rec of openRecommendations) {
+-      await ctx.db.delete(rec._id);
+-    }
+-
+-    for (const rec of args.recommendations) {
+-      await ctx.db.insert("recommendations", {
+-        ...rec,
+-        tenantId: args.tenantId,
+-        status: "open",
+-        createdAt: args.timestamp,
+-        updatedAt: args.timestamp,
+-      });
++// The action keeps only a small checkpoint. All catalog reads, aggregation and
++// checkpoints are committed together in bounded, replay-safe mutations.
++export const generateRecommendations = internalAction({
++  args: { tenantId: v.string(), maxFiles: v.optional(v.number()), analysisRunId: v.optional(v.number()), generation: v.optional(v.number()) },
++  handler: async (ctx, args): Promise<{ success: boolean; count: number }> => {
++    const work: any = await ctx.runMutation(workspaceRefs().startWorkspace, { ...args, purpose: "recommendations" });
++    try {
++      let status: any = await ctx.runMutation(recRefs().initRecommendationWorkspace, { workspaceId: String(work._id), sequence: work.sequence });
++      while (status.phase === "collect") status = await ctx.runMutation(recRefs().collectRecommendationPage, { workspaceId: String(work._id), sequence: status.sequence });
++      while (status.phase === "projects") status = await ctx.runMutation(recRefs().stageRecommendationProjects, { workspaceId: String(work._id), sequence: status.sequence });
++      while (status.phase === "duplicates") status = await ctx.runMutation(recRefs().collectDuplicateRecommendationPage, { workspaceId: String(work._id), sequence: status.sequence });
++      if (status.phase === "ready") status = await ctx.runMutation(recRefs().beginRecommendationPublication, { workspaceId: String(work._id), sequence: status.sequence });
++      while (["delete", "insert"].includes(status.phase)) status = await ctx.runMutation(recRefs().publishRecommendationBatch, { workspaceId: String(work._id), sequence: status.sequence });
++      if (status.phase !== "done") throw new ConvexError("Recommendation analysis did not complete.");
++      return { success: true, count: status.count };
++    } finally {
++      await ctx.runMutation(workspaceRefs().discardWorkspace, { workspaceId: String(work._id) });
+     }
+   },
+ });
+diff --git a/convex/scans.ts b/convex/scans.ts
+index 76d066e..43f1816 100644
+--- a/convex/scans.ts
++++ b/convex/scans.ts
+@@ -2,7 +2,7 @@ import { ConvexError, v } from "convex/values";
+ import { internalAction, internalMutation, internalQuery, mutation, query } from "./_generated/server";
+ import { internal } from "./_generated/api";
+ import { requireMember, requireRole } from "./access";
+-import { analysisStateForTenant, canPublishAnalysis, catalogGeneration, catalogAnalysisIsCurrent,
++import { analysisStateForTenant, canPublishAnalysis, catalogGeneration, catalogAnalysisIsCurrent, duplicateResultsAreCurrent,
+   analysisFollowUpDelay, hasRequestedScanAnalysis, ownsAnalysisRun, ANALYSIS_MIN_INTERVAL_MS } from "./catalogAnalysis";
+ 
+ const configuredManualLimit = Number(process.env.DRIVEOS_MANUAL_ANALYSIS_MAX_FILES || 250000);
+@@ -44,13 +44,18 @@ async function releaseAnalysis(ctx: any, state: any, patch: any = {}, options: {
+ // satisfies that intent; catalog churn gets one bounded follow-up, not a loop.
+ async function finishAnalysis(ctx: any, state: any, success: boolean, generation?: number, error?: string, patch: any = {}) {
+   const current = success && canPublishAnalysis(state, generation);
++  // A generation fence may stop bounded collection before either builder can
++  // complete. Spend the same one existing scan follow-up for that newer catalog.
++  const owner = state.analysisFunctionId ? await ctx.db.system.get(state.analysisFunctionId) : null;
++  const supersededGeneration = generation !== undefined && !canPublishAnalysis(state, generation)
++    && (!state.analysisFunctionId || ["pending", "inProgress"].includes(owner?.state.kind));
+   const requested = hasRequestedScanAnalysis(state);
+   const completedAt = Date.now();
+-  const common = { ...patch, ...(current ? { dirtyCount: 0, analyzedGeneration: generation, analysisValidatedAt: completedAt } : {}),
++  const common = { ...patch, ...(current ? { dirtyCount: 0, analyzedGeneration: generation, analysisValidatedAt: completedAt, resultBuildRunId: undefined } : {}),
+     analysisStatus: current ? "completed" : success ? "stale" : "failed",
+     analysisError: current ? undefined : success ? "The catalog changed during analysis. Run Scan & Analyze again to refresh the results." : error || "Analysis failed. Try analysis again.",
+     analysisCompletedAt: completedAt };
+-  if (requested && success && !current && (state.scanAnalysisFollowUps ?? 0) > 0) {
++  if (requested && (success || supersededGeneration) && !current && (state.scanAnalysisFollowUps ?? 0) > 0) {
+     await releaseAnalysis(ctx, state, { ...common, scanAnalysisFollowUps: state.scanAnalysisFollowUps - 1 }, { scanFollowUp: true });
+     return { current, followingUp: true };
+   }
+@@ -89,11 +94,19 @@ async function analysisStatusForState(ctx: any, state: any) {
+     : state.analysisFunctionId || state.lastRunAt + ANALYSIS_OWNER_GRACE_MS <= Date.now());
+   const status = stopped ? "failed" : state?.scheduled ? state.analysisClaimed ? "running" : "queued"
+     : state?.analysisStatus === "completed" && !current ? "stale" : state?.analysisStatus ?? (current ? "idle" : "stale");
++  const error = stopped ? "The analysis worker stopped before it finished. Run analysis again."
++    : state?.analysisError ?? (status === "stale" ? "The catalog has changed since the last analysis." : null);
++  // A run that stopped after it began rewriting results leaves its fence up.
++  // Say which results stay hidden instead of only repeating the failure.
++  const partial = state?.resultBuildRunId && (status === "failed" || status === "stale")
++    ? duplicateResultsAreCurrent(state)
++      ? " Duplicate Center shows the rebuilt duplicate groups. Cleanup suggestions stay hidden until analysis runs again."
++      : " Partly rebuilt duplicate and cleanup results stay hidden until analysis runs again."
++    : "";
+   return { status, catalogCurrent: current, lastRunAt: state?.lastRunAt || null,
+     completedAt: state?.analysisCompletedAt ?? null,
+     validatedAt: state?.analysisValidatedAt ?? null,
+-    error: stopped ? "The analysis worker stopped before it finished. Run analysis again."
+-      : state?.analysisError ?? (status === "stale" ? "The catalog has changed since the last analysis." : null),
++    error: partial ? `${error ?? "The last analysis did not finish."}${partial}` : error,
+     maxFiles: MANUAL_ANALYSIS_MAX_FILES };
+ }
+ 
+@@ -211,8 +224,10 @@ export const runManualAnalysis = internalAction({
+       const captured = await ctx.runMutation(internal.scans.claimManualAnalysisRun, args);
+       if (captured === null) return;
+       generation = captured;
+-      await ctx.runAction(internal.duplicates.runDuplicateDetection, { tenantId: args.tenantId, maxFiles: MANUAL_ANALYSIS_MAX_FILES });
+-      await ctx.runAction(internal.recommendations.generateRecommendations, { tenantId: args.tenantId, maxFiles: MANUAL_ANALYSIS_MAX_FILES });
++      const scope = { tenantId: args.tenantId, maxFiles: MANUAL_ANALYSIS_MAX_FILES,
++        analysisRunId: args.analysisRunId, generation };
++      await ctx.runAction(internal.duplicates.runDuplicateDetection, scope);
++      await ctx.runAction(internal.recommendations.generateRecommendations, scope);
+       await ctx.runMutation(internal.scans.finishManualAnalysis, { ...args, success: true, catalogGeneration: generation });
+     } catch (error) {
+       await ctx.runMutation(internal.scans.finishManualAnalysis, { ...args, success: false, error: String(error), catalogGeneration: generation });
+@@ -228,9 +243,8 @@ export const finishManualAnalysis = internalMutation({
+     if (!ownsAnalysisRun(state, args.analysisRunId)) return;
+     const { current, followingUp } = await finishAnalysis(ctx, state, args.success, args.catalogGeneration, args.error);
+     await ctx.db.insert("auditLogs", { tenantId: args.tenantId, action: args.success ? "analysis_complete" : "analysis_failed",
+-      entityType: "analysis", message: args.success
+-        ? current ? "Duplicate detection and cleanup analysis completed." : followingUp
+-          ? "The catalog changed during analysis; one bounded follow-up is queued."
++      entityType: "analysis", message: followingUp ? "The catalog changed during analysis; one bounded follow-up is queued." : args.success
++        ? current ? "Duplicate detection and cleanup analysis completed."
+           : "Analysis finished after the catalog changed; cached results remain hidden. Run analysis again."
+         : `Analysis failed: ${args.error}`, createdAt: Date.now() });
+   },
+@@ -403,14 +417,14 @@ export const claimAnalysisRun = internalMutation({
+ });
+ 
+ export const restoreAnalysisAfterFailure = internalMutation({
+-  args: { tenantId: v.string(), claimedDirtyCount: v.number(), analysisRunId: v.optional(v.number()), error: v.optional(v.string()) },
++  args: { tenantId: v.string(), claimedDirtyCount: v.number(), analysisRunId: v.optional(v.number()), error: v.optional(v.string()), catalogGeneration: v.optional(v.number()) },
+   handler: async (ctx, args) => {
+     const state = await ctx.db
+       .query("analysisState")
+       .withIndex("by_tenant", (q) => q.eq("tenantId", args.tenantId))
+       .first();
+     if (!state || !ownsAnalysisRun(state, args.analysisRunId)) return;
+-    await finishAnalysis(ctx, state, false, undefined, args.error, { dirtyCount: state.dirtyCount + args.claimedDirtyCount });
++    await finishAnalysis(ctx, state, false, args.catalogGeneration, args.error, { dirtyCount: state.dirtyCount + args.claimedDirtyCount });
+   },
+ });
+ 
+@@ -432,8 +446,10 @@ export const runPostScanAnalysis = internalAction({
+     if (!claim.shouldRun) return { success: true };
+ 
+     try {
+-      await ctx.runAction(internal.duplicates.runDuplicateDetection, { tenantId: args.tenantId });
+-      await ctx.runAction(internal.recommendations.generateRecommendations, { tenantId: args.tenantId });
++      const scope = { tenantId: args.tenantId, maxFiles: MANUAL_ANALYSIS_MAX_FILES,
++        analysisRunId: claim.analysisRunId, generation: claim.catalogGeneration };
++      await ctx.runAction(internal.duplicates.runDuplicateDetection, scope);
++      await ctx.runAction(internal.recommendations.generateRecommendations, scope);
+       await ctx.runMutation(internal.scans.recordAnalysisComplete, {
+         tenantId: args.tenantId,
+         scanSessionId: args.scanSessionId,
+@@ -445,6 +461,7 @@ export const runPostScanAnalysis = internalAction({
+       await ctx.runMutation(internal.scans.restoreAnalysisAfterFailure, {
+         tenantId: args.tenantId,
+         claimedDirtyCount: claim.claimedDirtyCount,
++        catalogGeneration: claim.catalogGeneration,
+         analysisRunId: claim.analysisRunId,
+         error: String(err),
+       });
+diff --git a/convex/schema.ts b/convex/schema.ts
+index f04f7bc..f74cd97 100644
+--- a/convex/schema.ts
++++ b/convex/schema.ts
+@@ -130,6 +130,8 @@ export default defineSchema({
+     analysisRunId: v.optional(v.number()),
+     analysisFunctionId: v.optional(v.id("_scheduled_functions")),
+     analysisClaimed: v.optional(v.boolean()),
++    resultBuildRunId: v.optional(v.string()),
++    duplicateResultGeneration: v.optional(v.number()),
+     analysisMode: v.optional(v.union(v.literal("manual"), v.literal("scan"), v.literal("automatic"))),
+     analysisStatus: v.optional(v.union(v.literal("queued"), v.literal("running"), v.literal("completed"), v.literal("failed"), v.literal("stale"))),
+     analysisError: v.optional(v.string()),
+@@ -145,6 +147,19 @@ export default defineSchema({
+     lastRunAt: v.number(), // when analysis last STARTED (0 = never)
+   }).index("by_tenant", ["tenantId"]),
+ 
++  // Temporary bounded analysis state; never stores full catalog documents.
++  analysisWorkspaces: defineTable({
++    tenantId: v.string(), purpose: v.string(), generation: v.number(), analysisRunId: v.optional(v.number()),
++    owned: v.boolean(), ownerFunctionId: v.optional(v.id("_scheduled_functions")),
++    maxFiles: v.number(), cursor: v.union(v.string(), v.null()), sequence: v.number(),
++    filesRead: v.number(), stageBytes: v.number(), entryCount: v.number(), phase: v.string(), status: v.string(), resultCount: v.optional(v.number()),
++    deadline: v.number(), expiresAt: v.number(),
++  }).index("by_tenant_purpose_status", ["tenantId", "purpose", "status"]),
++
++  analysisEntries: defineTable({
++    workspaceId: v.string(), tenantId: v.string(), kind: v.string(), key: v.string(), value: v.any(), bytes: v.number(),
++  }).index("by_workspace_kind_key", ["workspaceId", "kind", "key"]),
++
+   files: defineTable({
+     tenantId: v.optional(v.string()),
+     projectId: v.optional(v.string()),
+@@ -254,6 +269,7 @@ export default defineSchema({
+     riskLevel: v.string(), // "green" | "yellow" | "red" | "unknown"
+     explanation: v.string(),
+     status: v.string(), // "open" | "ignored" | "quarantined" | "resolved"
++    seenWorkspaceId: v.optional(v.string()),
+     createdAt: v.number(),
+     updatedAt: v.number(),
+   })
