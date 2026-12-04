@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import Icon, { DriveOSMark, type IconName } from "../dashboard-draft/DraftIcon";
 import type { DashboardModel } from "./live-model";
+import { AgentUpdateNotice } from "../../components/agent-update-notice";
 import s from "./V2Shell.module.css";
 import "./v2-theme.css";
 
@@ -191,6 +192,7 @@ export default function V2Shell({ route, model, onNavigate, onScan, onSignOut, c
           </button>
         </div>
       </header>
+      <AgentUpdateNotice />
       {signOutError ? <div className={s.error} role="alert">{signOutError}</div> : null}
       <main ref={content} id="v2-content" tabIndex={-1} data-v2-screen={route.screen}
         className={`v2-workspace-canvas ${s.canvas} ${active === "overview" ? s.overviewCanvas : ""}`}>

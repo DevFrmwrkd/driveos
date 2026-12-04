@@ -5,6 +5,7 @@ import { DB } from "@/data";
 import { Icon } from "@/components/icons";
 import { Avatar, useToast } from "@/components/components";
 import { ScanAnalysisStatus } from "@/components/scan-analysis-status";
+import { AgentUpdateNotice } from "@/components/agent-update-notice";
 import { scanRequestFeedback } from "@/lib/scan-analysis";
 import { useQuery, useMutation, Authenticated, Unauthenticated, AuthLoading } from "convex/react";
 import { useAuthActions } from "@convex-dev/auth/react";
@@ -493,6 +494,7 @@ function Workspace() {
       <div className="main">
         <TopBar go={go} route={route} requestScan={requestScan} busy={actionBusy} memberId={convexContext?.member?.email} />
         <div className="page" ref={pageRef}>
+          <AgentUpdateNotice />
           {!dataLoading && <ScanAnalysisStatus jobs={convexJobs || []} scans={convexScans || []} />}
           <div key={route.screen + (route.params.id || "")} className="fade-up">
             {dataLoading ? <div className="page-inner"><div className="card card-pad muted" role="status">Loading workspace…</div></div> : Screen ? <Screen {...props} /> : <Placeholder title={route.screen} />}

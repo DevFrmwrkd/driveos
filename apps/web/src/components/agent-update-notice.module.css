@@ -1,0 +1,23 @@
+.notice {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 18px;
+  min-width: 0;
+  margin: 16px 24px 0;
+  padding: 12px 44px 12px 14px;
+  border: 1px solid var(--border, var(--accent-line));
+  border-radius: 10px;
+  background: var(--surface, var(--bg-panel));
+  color: var(--ink, var(--tx-hi));
+}
+.copy { flex: 1 1 340px; min-width: 0; }
+.copy strong { display: block; font-size: 13px; line-height: 1.5; font-weight: 650; }
+.copy p { margin: 3px 0 0; color: var(--muted, var(--tx-mut)); font-size: 12px; line-height: 1.5; }
+.links { display: flex; flex-wrap: wrap; gap: 7px 12px; }
+.notice .links a { color: var(--sage, var(--accent-hi)); font-size: 12px; font-weight: 600; line-height: 1.6; text-decoration: underline; text-underline-offset: 3px; }
+.dismiss { position: absolute; top: 8px; right: 7px; display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted, var(--tx-mut)); cursor: pointer; }
+.dismiss:hover { background: var(--raised, var(--bg-panel-2)); color: var(--ink, var(--tx-hi)); }
+.notice :is(a,button):focus-visible { outline: 2px solid var(--sage, var(--accent-hi)); outline-offset: 3px; }
+@media (max-width: 650px) { .notice { margin: 12px 14px 0; padding-left: 12px; } .copy { flex-basis: 100%; } }
