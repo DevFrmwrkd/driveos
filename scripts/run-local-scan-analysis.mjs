@@ -22,6 +22,9 @@ const inside = (parent, child) => {
   return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 };
 const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+export function localBackendStartupFailure(output) {
+  return /\berror TS\d+:|\bCannot find module ['"]|\bCould not resolve ["']/.test(output);
+}
 
 export function cleanLocalEnvironment(source) {
   const environment = { ...source };
@@ -58,7 +61,9 @@ export function prepareWorkingBackend(sourceRepository, outputDirectory, options
   for (const relative of extraction) copy(relative);
   const template = fs.readFileSync(options.qaFixturePath || path.join(source, "scripts/fixtures/qaScanAnalysisReview.ts.template"));
   fs.writeFileSync(path.join(output, "convex/qaScanAnalysisReview.ts"), template, { flag: "wx" });
-  fs.symlinkSync(path.join(source, "node_modules"), path.join(output, "node_modules"), process.platform === "win32" ? "junction" : "dir");
+  const dependencies = fs.realpathSync(options.dependencyDirectory || path.join(source, "node_modules"));
+  assert.ok(fs.statSync(dependencies).isDirectory(), "Use an installed local dependency directory");
+  fs.symlinkSync(dependencies, path.join(output, "node_modules"), process.platform === "win32" ? "junction" : "dir");
   return { output, copied };
 }
 
@@ -91,10 +96,14 @@ export function resolveFunctionalScript(filename, scriptsDirectory = path.join(r
 
 export async function runLocalScanAnalysis({ backendSource = repository, memoryOnly = false,
   agentEntry = path.join(repository, "apps/agent/dist/index.js"), agentRuntime = process.execPath,
-  functionalScript = path.join(repository, "scripts/test-local-scan-analysis.mjs") } = {}) {
+  functionalScript = path.join(repository, "scripts/test-local-scan-analysis.mjs"),
+  configureBackend, memoryChecks = true } = {}) {
   assert.ok(path.isAbsolute(backendSource), "The backend source must be an absolute local path");
   backendSource = fs.realpathSync(backendSource);
   assert.equal(typeof memoryOnly, "boolean");
+  assert.equal(typeof memoryChecks, "boolean");
+  assert.ok(configureBackend === undefined || typeof configureBackend === "function");
+  assert.ok(!memoryOnly || memoryChecks, "A memory-only run must execute memory checks");
   const agent = memoryOnly ? null : selectAgentExecution({ entry: agentEntry, runtime: agentRuntime });
   const functionalEntry = memoryOnly ? null : resolveFunctionalScript(functionalScript);
   const area = fs.mkdtempSync(path.join(path.dirname(repository), "driveos-scan-analysis-e2e-"));
@@ -187,6 +196,8 @@ export async function runLocalScanAnalysis({ backendSource = repository, memoryO
       lifecycle.throwIfInterrupted();
       if (backend?.startError) throw backend.startError;
       if (backend && (backend.exitCode !== null || backend.signalCode !== null)) throw new Error(`Owned backend exited before ${label}`);
+      if (label === "working-tree backend functions" && localBackendStartupFailure(logs.backend))
+        throw new Error("Owned backend failed startup typechecking or module resolution; inspect local redacted diagnostics");
       try { const value = await lifecycle.run(read); if (ready(value)) return value; } catch { lifecycle.throwIfInterrupted(); }
       await lifecycle.run(() => delay(250));
     }
@@ -200,7 +211,10 @@ export async function runLocalScanAnalysis({ backendSource = repository, memoryO
     watchdog = setTimeout(() => { summary.timedOut = true; process.emit("SIGTERM"); }, TIMEOUT_MS);
     await lifecycle.run(() => freePort(CLOUD_PORT)); await lifecycle.run(() => freePort(SITE_PORT));
     assert.ok(fs.statSync(cli).isFile(), "Install locked dependencies first");
-    summary.sources = prepareWorkingBackend(backendSource, app, { qaFixturePath: path.join(repository, "scripts/fixtures/qaScanAnalysisReview.ts.template") }).copied;
+    summary.sources = prepareWorkingBackend(backendSource, app, { qaFixturePath: path.join(repository, "scripts/fixtures/qaScanAnalysisReview.ts.template"), dependencyDirectory: path.join(repository, "node_modules") }).copied;
+    // Optional integration instrumentation is confined to the fresh owned copy;
+    // it never changes the checkout or selects a hosted deployment.
+    if (configureBackend) await configureBackend({ app, environment });
     backend = child([cli, "dev", "--tail-logs", "disable", "--typecheck", "enable", "--local-cloud-port", String(CLOUD_PORT), "--local-site-port", String(SITE_PORT)], "backend", app);
     config = await waitFor(() => {
       const value = JSON.parse(fs.readFileSync(path.join(app, ".convex/local/default/config.json"), "utf8"));
@@ -241,6 +255,7 @@ export async function runLocalScanAnalysis({ backendSource = repository, memoryO
       functionalSummary = JSON.parse(fs.readFileSync(path.join(functionalDirectory, "summary.json"), "utf8"));
       assert.ok(functionalSummary.results.length > 0 && functionalSummary.results.every(result => result.status === "passed"), "Every real functional check must pass");
     }
+    if (memoryChecks) {
     const memory = child([path.join(repository, "scripts/test-local-analysis-memory.mjs")], "memory", repository,
       { ...environment, DRIVEOS_TEST_URL: backendUrl, DRIVEOS_TEST_ANALYSIS_FIXTURE: app, DRIVEOS_TEST_DIRECTORY: data });
     const memoryOutcome = await lifecycle.run(() => new Promise((resolve, reject) => {
@@ -248,6 +263,7 @@ export async function runLocalScanAnalysis({ backendSource = repository, memoryO
     }));
     assert.equal(memoryOutcome.code, 0, `Memory harness failed (${memoryOutcome.code ?? memoryOutcome.signal}); inspect redacted local diagnostics`);
     summary.memory = JSON.parse(fs.readFileSync(path.join(data, "memory-summary.json"), "utf8"));
+    } else summary.memory = { status: "not_requested", reason: "Dedicated functional integration run; the existing memory gate is run separately." };
     summary.status = "passed"; summary.checksPassed = functionalSummary.results.length;
     summary.functionalEvidence = functionalDirectory;
     process.stdout.write(memoryOnly ? "PASS isolated bounded-memory analysis checks\n" : `PASS ${summary.checksPassed} real agent, HTTP, analysis and approval checks\n`);

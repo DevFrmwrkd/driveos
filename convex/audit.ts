@@ -2,6 +2,7 @@ import { v } from "convex/values";
 import { mutation, query } from "./_generated/server";
 import { requireMember } from "./access";
 import { activityFailureForEvent, isJobFailureEvent } from "./activityFailure";
+import { activityMessage } from "./activityMessage";
 
 const MAX_LEGACY_FAILURE_LOOKUPS = 8;
 
@@ -26,7 +27,8 @@ export const list = query({
         const job = id ? legacy.get(id) : null;
         if (job?.tenantId === tenantId) failure = activityFailureForEvent(event, job);
       }
-      events.push(failure ? { ...event, failure } : event);
+      const message = activityMessage(event);
+      events.push({ ...event, message, ...(failure ? { failure } : {}) });
     }
     return events;
   },

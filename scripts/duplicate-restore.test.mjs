@@ -39,6 +39,7 @@ process.env.DRIVEOS_AUTO_ANALYSIS = "false";
 const handlers = {
   scans: load(path.join(repository, "convex/scans.ts")),
   analysisWorkspace: load(path.join(repository, "convex/analysisWorkspace.ts")),
+  analysisRunner: load(path.join(repository, "convex/analysisRunner.ts")),
   cleanup: load(path.join(repository, "convex/cleanup.ts")),
   duplicates: load(path.join(repository, "convex/duplicates.ts")),
   files: load(path.join(repository, "convex/files.ts")),
@@ -147,7 +148,9 @@ function store(t) {
   // queue; the dedicated workspace tests exercise its bounded deletion pages.
   const pending = () => [...jobs.values()].filter(job => job.state.kind === "pending" && job.name !== "analysisWorkspace:discardWorkspace");
   // Execute due work in deadline order, advancing the clock to each deadline.
-  async function runScheduled(limit = 8) {
+  // A tiny catalog now schedules each bounded page separately. Keep a finite
+  // fixture ceiling while allowing both analysis phases and their handoff.
+  async function runScheduled(limit = 64) {
     const ran = [];
     for (let i = 0; i < limit; i++) {
       const job = pending().sort((a, b) => a.scheduledTime - b.scheduledTime)[0];
@@ -155,9 +158,9 @@ function store(t) {
       if (job.scheduledTime > now) now = job.scheduledTime;
       job.state = { kind: "inProgress" };
       try {
-        await dispatch(job.name, job.args[0]);
+        const result = await dispatch(job.name, job.args[0]);
         if (job.state.kind !== "canceled") job.state = { kind: "success" };
-        ran.push({ job });
+        ran.push({ job, ...(result?.failed ? { error: new Error(result.error) } : {}) });
       } catch (error) {
         job.state = { kind: "failed" };
         ran.push({ job, error });
@@ -235,6 +238,21 @@ function fixture(t, options) {
 }
 
 const sorted = ids => [...ids].sort();
+function assertSingleAnalysisChain(ran, tenantId) {
+  assert.ok(ran.length > 1, "The restore refresh must execute real bounded continuations.");
+  assert.equal(ran[0].job.name, "scans:runManualAnalysis");
+  const runId = ran[0].job.args[0].analysisRunId;
+  assert.equal(ran.filter(entry => entry.job.name === "scans:runManualAnalysis").length, 1);
+  for (const entry of ran) {
+    assert.equal(entry.error, undefined);
+    assert.equal(entry.job.state.kind, "success");
+    assert.equal(entry.job.args[0].tenantId, tenantId);
+    assert.equal(entry.job.args[0].analysisRunId, runId);
+  }
+  assert.ok(ran.slice(1).every(entry => entry.job.name === "analysisRunner:advance"));
+  const tokens = ran.slice(1).map(entry => entry.job.args[0].token);
+  assert.equal(new Set(tokens).size, tokens.length, "Every continuation must consume a distinct checkpoint token.");
+}
 function assertShowsAllCopies(cluster, members) {
   assert.equal(cluster.status, "open");
   assert.equal(cluster.resolution, undefined);
@@ -300,7 +318,8 @@ test("a restore after analysis pruned its group schedules the analysis that rebu
   assert.deepEqual(await f.visible(), [], "Stale cached results stay hidden until the new generation is analyzed.");
 
   const ran = await f.runScheduled();
-  assert.deepEqual(ran.map(entry => [entry.job._id, entry.error]), [[queued[0]._id, undefined]]);
+  assert.equal(ran[0].job._id, queued[0]._id);
+  assertSingleAnalysisChain(ran, f.tenantId);
   const status = await f.status();
   assert.equal(status.status, "completed");
   assert.equal(status.catalogCurrent, true);
@@ -386,7 +405,7 @@ test("a three-copy group pruned to one copy after two quarantines returns whole 
   assert.equal(f.jobs.size - before, 1);
   assert.equal(f.pending().length, 1);
   assert.equal(f.state().restoreAnalysisRequestVersion, 2);
-  assert.equal((await f.runScheduled()).length, 1);
+  assertSingleAnalysisChain(await f.runScheduled(), f.tenantId);
   await assertOneVisibleGroup(f);
   assert.equal(f.state().restoreAnalysisResolvedVersion, 2);
 });

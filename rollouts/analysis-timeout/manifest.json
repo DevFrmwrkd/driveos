@@ -1,0 +1,54 @@
+{
+  "formatVersion": 1,
+  "name": "analysis-timeout",
+  "baseProfile": "scan-tracker",
+  "baseProfilePatchSha256": "31ce270305b4b157c256cc85f828dd5d8d1dcba5a7fb0b391bd108aa2a5c8b92",
+  "taskBaseCommit": "1cb0e91781390d6cc836c12090704fd8b114d4a7",
+  "deploymentReady": false,
+  "backendBaselineVerified": false,
+  "requiresFreshBaselineVerification": true,
+  "patchSha256": "b7cb6d759b947649d1728ecb04b9003760ce896fc6f883dd7b3eac7287560767",
+  "baselineEvidenceSha256": "ea4804fe04f85b44310b5a1e5b0d92eba24c5d378ca9c8e276aec51af2199048",
+  "changedFiles": [
+    {
+      "path": "convex/activityMessage.ts",
+      "beforeSha256": null,
+      "afterSha256": "ed6b392fb75989c39382888c1da421945f3cafd93993f07d0bb9bf523f298c2f"
+    },
+    {
+      "path": "convex/analysisRunner.ts",
+      "beforeSha256": null,
+      "afterSha256": "0e285345be4f01d8cbc7ce37207e5b9e2502405acd0b49343e36c4b10fbcfaf2"
+    },
+    {
+      "path": "convex/analysisWorkspace.ts",
+      "beforeSha256": "1042f29ce867019bc6545604cc1d473a2eaefd8820b6d8214bc73d1267c8717f",
+      "afterSha256": "628278d3d2f1a6f42c8d1e29ecc43fe0c475496ffb229c395cbd0df9a62e2c2b"
+    },
+    {
+      "path": "convex/audit.ts",
+      "beforeSha256": "c103c52ce9f96322431fd56628bdd8009929504e57d610b3a345eceb40b14a45",
+      "afterSha256": "147817d93080da836522d1a3f0d3846f55cce2c8a211524d940956a664e90c95"
+    },
+    {
+      "path": "convex/catalogAnalysis.ts",
+      "beforeSha256": "f77e1b5e98639e03c1468a4ef7dd2bee5cd9a099d54779a8d170d201e850ea3b",
+      "afterSha256": "74205585f2f21357577ceefc624931616d5c809a34c06deb4a54b2469bc52724"
+    },
+    {
+      "path": "convex/jobUtils.ts",
+      "beforeSha256": "ebee64695e2e38285becbb0e2482084316396be6b6d76ac51be69d8718b00ba8",
+      "afterSha256": "42b8b439ca7ac33cb01e6b3064c2c0f5c7e905f9fae2e1c5a6822acee3884bee"
+    },
+    {
+      "path": "convex/scans.ts",
+      "beforeSha256": "11648fc374340501c3a9e62176f525f22838ab622e1a1203d14d2def60a0d177",
+      "afterSha256": "780439ccab6ef0dfa8b2a6a4280d94f4834636863da50b06ea4befb04d77e05c"
+    },
+    {
+      "path": "convex/schema.ts",
+      "beforeSha256": "5ab0b5503e11c0fd7a6aee435bbf77b47259b499161d5c853721f7f5e0ce3796",
+      "afterSha256": "5995c796a7e3d24ff7154ed97e8680496051899c37b962f45b92bbe48a8fe481"
+    }
+  ]
+}

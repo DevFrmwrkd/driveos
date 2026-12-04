@@ -8,7 +8,7 @@ import ts from "typescript";
 
 // Exercise actual public readers and asynchronous analysis handlers against a
 // small isolated catalog. No deployment, media files, or full-catalog fixture.
-const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const repository = process.env.DRIVEOS_TEST_BACKEND_ROOT || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const nodeRequire = createRequire(import.meta.url);
 const modules = new Map();
 const internal = {
@@ -17,6 +17,7 @@ const internal = {
   duplicates: Object.fromEntries(["runDuplicateDetection", "upsertClusters", "pageClusterKeys", "deleteClusters", "collectDuplicatePage", "publishDuplicatePage", "pruneDuplicatePage"].map(name => [name, name])),
   recommendations: Object.fromEntries(["generateRecommendations", "listProjectsForAnalysis", "listOpenExactClusters", "replaceOpenRecommendations", "initRecommendationWorkspace", "collectRecommendationPage", "stageRecommendationProjects", "collectDuplicateRecommendationPage", "beginRecommendationPublication", "publishRecommendationBatch"].map(name => [name, name])),
   analysisWorkspace: { startWorkspace: "startWorkspace", discardWorkspace: "discardWorkspace" },
+  analysisRunner: { begin: "beginDurableAnalysis", advance: "advanceDurableAnalysis" },
   files: { pageForAnalysis: "pageForAnalysis" },
   settings: { forAnalysis: "forAnalysis" },
 };
@@ -60,7 +61,9 @@ const settings = load(path.join(repository, "convex/settings.ts"));
 const projects = load(path.join(repository, "convex/projects.ts"));
 const cleanup = load(path.join(repository, "convex/cleanup.ts"));
 const analysisWorkspace = load(path.join(repository, "convex/analysisWorkspace.ts"));
+const analysisRunner = load(path.join(repository, "convex/analysisRunner.ts"));
 const { catalogAnalysisIsCurrent, duplicateResultsAreCurrent } = load(path.join(repository, "convex/catalogAnalysis.ts"));
+const { publicationInProgress } = load(path.join(repository, "convex/catalogAnalysis.ts"));
 
 function addBuild(f, patch) {
   const build = { _id: "analysisWorkspaces:build", tenantId: f.ctx.tenantId, purpose: "recommendations", status: "active", deadline: Date.now() + 60_000, ...patch };
@@ -136,14 +139,15 @@ test("collection failure before publication preserves a previously current resul
 function fixture(generation = 1, analyzedGeneration = 0, handlers = scans) {
   const tenantId = "tenant-a";
   const state = { _id: "analysisState:1", tenantId, catalogGeneration: generation, analyzedGeneration, dirtyCount: 1, scheduled: true, lastRunAt: 0 };
-  const live = { _id: "files:1", tenantId, name: "live.mov", path: "/review/live.mov", sizeBytes: 10, source: "local" };
+  const live = { _id: "files:1", tenantId, name: "live.mov", path: "/review/live.mov", sizeBytes: 10, source: "local", classification: "CACHE", modifiedAtFile: 123, storageTier: "hot", riskLevel: "green" };
   const deleted = { ...live, _id: "files:2", path: "/review/removed.mov", deletedAt: 123 };
   const cluster = { _id: "duplicateClusters:1", tenantId, status: "open", fileIds: [live._id, deleted._id], recommendedKeepFileId: live._id, wastedBytes: 10 };
   const rec = { _id: "recommendations:1", tenantId, status: "open", affectedFileIds: [deleted._id], affectedBytes: 10 };
   const session = { _id: "scanSessions:1", tenantId, machineId: "machines:1", rootPath: "/review", status: "running", filesScanned: 0, bytesScanned: 0 };
   const tables = { analysisState: [state], files: [live, deleted], duplicateClusters: [cluster], recommendations: [rec], auditLogs: [], scanSessions: [session], projects: [], workspaceSettings: [], analysisWorkspaces: [], analysisEntries: [] };
   const documents = new Map(Object.values(tables).flat().map(row => [row._id, row]));
-  const reads = [], scheduled = [], gcScheduled = [];
+  const reads = [], scheduled = [], gcScheduled = [], continuations = [], phaseEvents = new Set();
+  let f;
   const serials = Object.fromEntries(Object.entries(tables).map(([table, rows]) => [table, rows.length]));
   const jobs = new Map();
   const db = {
@@ -194,27 +198,52 @@ function fixture(generation = 1, analyzedGeneration = 0, handlers = scans) {
   const ctx = { tenantId, db, scheduler: {
     runAfter: async (delay, reference, args) => {
       const id = `_scheduled_functions:${jobs.size + 1}`;
-      (reference === "discardWorkspace" ? gcScheduled : scheduled).push([delay, reference, structuredClone(args), id]);
+      (reference === "discardWorkspace" ? gcScheduled : reference === "advanceDurableAnalysis" ? continuations : scheduled).push([delay, reference, structuredClone(args), id]);
       jobs.set(id, { _id: id, name: `scans:${reference}`, args: [structuredClone(args)], scheduledTime: Date.now() + delay, state: { kind: "pending" } });
       return id;
     },
     cancel: async id => { jobs.get(id).state = { kind: "canceled" }; },
   } };
   const dispatch = async (reference, args) => {
-    const definition = handlers[reference] || analysisWorkspace[reference] || duplicates[reference] || recommendations[reference] || files[reference] || settings[reference];
+    const definition = reference === "beginDurableAnalysis" ? analysisRunner.begin : reference === "advanceDurableAnalysis" ? analysisRunner.advance
+      : handlers[reference] || analysisWorkspace[reference] || duplicates[reference] || recommendations[reference] || files[reference] || settings[reference];
     assert.ok(definition, `Unknown analysis function ${reference}`);
+    // Tests observe logical phase boundaries, rather than assuming a whole
+    // catalog is processed synchronously in one nested action.
+    const phase = reference === "collectDuplicatePage" ? "runDuplicateDetection"
+      : reference === "initRecommendationWorkspace" ? "generateRecommendations" : null;
+    const event = `${args.workspaceId}:${phase}`;
+    if (phase && !phaseEvents.has(event)) {
+      phaseEvents.add(event);
+      const active = tables.analysisState[0];
+      await f.onPhase?.(phase, { tenantId, analysisRunId: active.analysisRunId,
+        generation: active.analysisCheckpoint.generation, maxFiles: active.analysisCheckpoint.maxFiles });
+    }
     return definition.handler(ctx, args);
   };
   ctx.runQuery = dispatch;
   ctx.runMutation = dispatch;
   ctx.runAction = async () => {};
-  return { ctx, state, cluster, rec, live, deleted, session, tables, documents, reads, scheduled, gcScheduled, jobs,
+  async function runJob(entry) {
+    const [, reference, args, id] = entry, job = jobs.get(id);
+    job.state = { kind: "inProgress" };
+    try { const result = await dispatch(reference, args); if (job.state.kind !== "canceled") job.state = { kind: "success" }; return result; }
+    catch (error) { job.state = { kind: "failed" }; throw error; }
+  }
+  async function drain() {
+    let steps = 0;
+    for (const entry of continuations) {
+      if (jobs.get(entry[3]).state.kind !== "pending") continue;
+      if (++steps > 10000) throw new Error("Unbounded fixture continuation chain");
+      const result = await runJob(entry);
+      if (result?.failed) { f.lastFailure = result.error; return result; }
+    }
+  }
+  return f = { ctx, state, cluster, rec, live, deleted, session, tables, documents, reads, scheduled, gcScheduled, continuations, jobs, drain,
     setHandlers: next => { handlers = next; },
     async runScheduled(index) {
-      const [, reference, args, id] = scheduled[index], job = jobs.get(id);
-      job.state = { kind: "inProgress" };
-      try { await handlers[reference].handler(ctx, args); if (job.state.kind !== "canceled") job.state = { kind: "success" }; }
-      catch (error) { job.state = { kind: "failed" }; throw error; }
+      await runJob(scheduled[index]);
+      await drain();
     },
   };
 }
@@ -222,21 +251,13 @@ function fixture(generation = 1, analyzedGeneration = 0, handlers = scans) {
 function useActualAnalysisConsumers(f, handlers = scansOff) {
   const actions = [], catalogReads = [];
   Object.assign(f.live, { classification: "CACHE", modifiedAtFile: 123, storageTier: "hot", riskLevel: "green" });
-  const dispatch = async (reference, args) => {
-    const definition = handlers[reference] || analysisWorkspace[reference] || duplicates[reference] || recommendations[reference] || files[reference] || settings[reference];
-    assert.ok(definition, `Unknown analysis function ${reference}`);
-    return definition.handler(f.ctx, args);
-  };
-  f.ctx.runQuery = async (reference, args) => {
-    return dispatch(reference, args);
-  };
+  const mutate = f.ctx.runMutation;
   f.ctx.runMutation = async (reference, args) => {
     if (["collectDuplicatePage", "collectRecommendationPage"].includes(reference)) catalogReads.push(Date.now());
-    return dispatch(reference, args);
+    return mutate(reference, args);
   };
-  f.ctx.runAction = async (reference, args) => {
+  f.onPhase = async (reference, args) => {
     actions.push([reference, args, Date.now()]);
-    return dispatch(reference, args);
   };
   return { actions, catalogReads };
 }
@@ -256,7 +277,8 @@ test("a recommendations failure after duplicate publication keeps rebuilt groups
     return mutate(reference, args);
   };
   assert.equal((await scansOff.requestAnalysis.handler(f.ctx, {})).scheduled, true);
-  await assert.rejects(f.runScheduled(0), /bounded runtime/);
+  await f.runScheduled(0);
+    assert.match(f.lastFailure, /bounded runtime/);
   const status = await scansOff.analysisStatus.handler(f.ctx, {});
   assert.equal(status.status, "failed");
   assert.match(status.error, /bounded runtime/);
@@ -288,7 +310,8 @@ test("a failed duplicate rewrite hides its partial groups and says so", async t 
     return mutate(reference, args);
   };
   await scansOff.requestAnalysis.handler(f.ctx, {});
-  await assert.rejects(f.runScheduled(0), /bounded runtime/);
+  await f.runScheduled(0);
+    assert.match(f.lastFailure, /bounded runtime/);
   assert.match((await scansOff.analysisStatus.handler(f.ctx, {})).error, /Partly rebuilt duplicate and cleanup results stay hidden until analysis runs again\./);
   assert.deepEqual(await duplicates.list.handler(f.ctx, {}), []);
   assert.deepEqual(await recommendations.list.handler(f.ctx, {}), []);
@@ -347,13 +370,14 @@ test("duplicate locations expose scoped reveal metadata without extra catalogue 
 test("manual analysis publishes only the generation captured before its asynchronous work", async () => {
   for (const changeDuringAnalysis of [false, true]) {
     const f = fixture();
-    f.ctx.runAction = async reference => {
+    f.onPhase = async reference => {
       if (reference === "runDuplicateDetection" && changeDuringAnalysis) {
         f.state.catalogGeneration++;
         f.state.dirtyCount++;
       }
     };
     await scans.runManualAnalysis.handler(f.ctx, { tenantId: f.ctx.tenantId });
+    await f.drain();
     assert.equal(f.state.scheduled, changeDuringAnalysis);
     assert.equal(f.state.analyzedGeneration, changeDuringAnalysis ? 0 : 1);
     assert.equal(f.state.dirtyCount, changeDuringAnalysis ? 2 : 0);
@@ -363,8 +387,9 @@ test("manual analysis publishes only the generation captured before its asynchro
 
 test("failed or legacy analysis completion cannot clear a deletion invalidation", async () => {
   const f = fixture(2, 0);
-  f.ctx.runAction = async () => { throw new Error("analysis fixture failure"); };
-  await assert.rejects(scans.runManualAnalysis.handler(f.ctx, { tenantId: f.ctx.tenantId }), /fixture failure/);
+  f.onPhase = async () => { throw new Error("analysis fixture failure"); };
+  await scans.runManualAnalysis.handler(f.ctx, { tenantId: f.ctx.tenantId }); await f.drain();
+  assert.match(f.lastFailure, /fixture failure/);
   assert.equal(f.state.dirtyCount, 1);
   assert.equal(catalogAnalysisIsCurrent(f.state), false);
   await scans.finishManualAnalysis.handler(f.ctx, { tenantId: f.ctx.tenantId, success: true });
@@ -376,7 +401,7 @@ test("failed or legacy analysis completion cannot clear a deletion invalidation"
 test("automatic analysis captures its claimed generation and blocks overlapping manual requests", async () => {
   for (const changeDuringAnalysis of [false, true]) {
     const f = fixture(3, 0);
-    f.ctx.runAction = async reference => {
+    f.onPhase = async reference => {
       assert.equal(f.state.scheduled, true);
       const manual = await scans.requestAnalysis.handler(f.ctx, {});
       assert.equal(manual.scheduled, false);
@@ -387,17 +412,19 @@ test("automatic analysis captures its claimed generation and blocks overlapping 
       }
     };
     await scans.runPostScanAnalysis.handler(f.ctx, { tenantId: f.ctx.tenantId });
+    await f.drain();
     assert.equal(f.state.scheduled, changeDuringAnalysis);
     assert.equal(f.state.analyzedGeneration, changeDuringAnalysis ? 0 : 3);
-    assert.equal(f.state.dirtyCount, changeDuringAnalysis ? 1 : 0);
+    assert.equal(f.state.dirtyCount, changeDuringAnalysis ? 2 : 0);
     assert.equal(catalogAnalysisIsCurrent(f.state), !changeDuringAnalysis);
   }
 });
 
 test("automatic failure restores claimed dirty work and schedules one bounded retry", async () => {
   const f = fixture();
-  f.ctx.runAction = async () => { f.state.dirtyCount++; throw new Error("auto fixture failure"); };
-  await assert.rejects(scans.runPostScanAnalysis.handler(f.ctx, { tenantId: f.ctx.tenantId }), /fixture failure/);
+  f.onPhase = async () => { f.state.dirtyCount++; throw new Error("auto fixture failure"); };
+  await scans.runPostScanAnalysis.handler(f.ctx, { tenantId: f.ctx.tenantId }); await f.drain();
+  assert.match(f.lastFailure, /fixture failure/);
   assert.equal(f.state.dirtyCount, 2);
   assert.equal(f.state.scheduled, true);
   assert.equal(f.scheduled.length, 1);
@@ -422,7 +449,7 @@ test("a scan completing during analysis gets one follow-up that publishes withou
   assert.equal(f.scheduled[0][0], 5 * MINUTE);
   time.set(time.now + f.scheduled[0][0]);
   const firstStartedAt = time.now;
-  f.ctx.runAction = async reference => {
+  f.onPhase = async reference => {
     if (reference !== "runDuplicateDetection") return;
     f.state.catalogGeneration++;
     f.state.dirtyCount++;
@@ -433,14 +460,14 @@ test("a scan completing during analysis gets one follow-up that publishes withou
   await f.runScheduled(0);
   assert.equal(f.state.scheduled, true);
   assert.equal(f.state.analysisClaimed, false);
-  assert.equal(f.state.dirtyCount, 1);
+  assert.equal(f.state.dirtyCount, 2);
   assert.equal(catalogAnalysisIsCurrent(f.state), false);
   assert.equal(f.scheduled.length, 2);
   const followUp = f.jobs.get(f.state.analysisFunctionId);
   assert.equal(followUp.scheduledTime, firstStartedAt + DAY);
-  assert.equal([...f.jobs.values()].filter(job => job.state.kind === "pending").length, 1);
+  assert.equal([...f.jobs.values()].filter(job => job.state.kind === "pending" && job.name !== "scans:discardWorkspace").length, 1);
   time.set(followUp.scheduledTime);
-  f.ctx.runAction = async () => {};
+  f.onPhase = async () => {};
   await f.runScheduled(1);
   assert.equal(f.state.analyzedGeneration, 4);
   assert.equal(f.state.dirtyCount, 0);
@@ -456,7 +483,7 @@ test("an early automatic worker preserves the daily floor with one replacement t
   f.state.lastRunAt = time.now;
   await completeScan(f);
   let actions = 0;
-  f.ctx.runAction = async () => { actions++; };
+  f.onPhase = async () => { actions++; };
   await f.runScheduled(0); // Simulate an older timer firing before the floor.
   assert.equal(actions, 0);
   assert.equal(f.scheduled.length, 2);
@@ -474,8 +501,9 @@ test("manual failures retain dirty work and only opt-in workspaces queue automat
     const f = fixture(2, 0, handlers);
     f.state.scheduled = false;
     await handlers.requestAnalysis.handler(f.ctx, {});
-    f.ctx.runAction = async () => { throw new Error("manual retry fixture"); };
-    await assert.rejects(f.runScheduled(0), /manual retry fixture/);
+    f.onPhase = async () => { throw new Error("manual retry fixture"); };
+    await f.runScheduled(0);
+    assert.match(f.lastFailure, /manual retry fixture/);
     assert.equal(f.state.dirtyCount, 1);
     assert.equal(f.state.scheduled, automatic);
     assert.equal(f.state.analysisClaimed, false);
@@ -593,7 +621,7 @@ test("explicit completed scans analyze empty and unchanged catalogs with automat
     assert.equal((await requestScanAnalysis(f)).scheduled, true);
     assert.equal((await scansOff.analysisStatus.handler(f.ctx, {})).status, "queued");
     const calls = [];
-    f.ctx.runAction = async (reference, args) => {
+    f.onPhase = async (reference, args) => {
       calls.push(reference);
       assert.equal((await scansOff.analysisStatus.handler(f.ctx, {})).status, "running");
       assert.equal(args.maxFiles, 250000);
@@ -704,8 +732,9 @@ test("new scan retries after failed analysis wait for the tenant cooldown even w
     successfulSession(f);
     await requestScanAnalysis(f);
     time.set(time.now + 1000);
-    f.ctx.runAction = async () => { throw new Error("fixture analysis failure"); };
-    await assert.rejects(f.runScheduled(0), /fixture analysis failure/);
+    f.onPhase = async () => { throw new Error("fixture analysis failure"); };
+    await f.runScheduled(0);
+    assert.match(f.lastFailure, /fixture analysis failure/);
     const failedAt = f.state.lastRunAt;
     assert.equal(f.state.analysisStatus, "failed");
     assert.equal((await requestScanAnalysis(f)).status, "failed");
@@ -718,7 +747,7 @@ test("new scan retries after failed analysis wait for the tenant cooldown even w
     assert.equal(pending.scheduledTime, failedAt + 5 * MINUTE);
     assert.equal((await requestScanAnalysis(f, retry)).scheduled, false);
     assert.equal(f.scheduled.length, 2);
-    f.ctx.runAction = async () => {};
+    f.onPhase = async () => {};
     time.set(pending.scheduledTime);
     await f.runScheduled(1);
     assert.equal(f.state.analysisStatus, "completed");
@@ -825,7 +854,7 @@ test("in-flight analysis cannot publish over project or cleanup rule changes and
     successfulSession(f);
     await requestScanAnalysis(f);
     time.set(time.now + 1000);
-    f.ctx.runAction = async reference => {
+    f.onPhase = async reference => {
       if (reference !== "generateRecommendations") return;
       if (change === "project") await projects.updateStatus.handler(f.ctx, { projectId: project._id, status: "delivered" });
       else await settings.update.handler(f.ctx, { cleanupRules: { ...settings.DEFAULT_CLEANUP_RULES, proxyDelete: false } });
@@ -838,7 +867,7 @@ test("in-flight analysis cannot publish over project or cleanup rule changes and
     assert.equal(f.state.scanAnalysisFollowUps, 0);
     assert.equal(f.scheduled.length, 2);
     assert.equal(f.jobs.get(f.state.analysisFunctionId).scheduledTime, f.state.lastRunAt + 5 * MINUTE);
-    f.ctx.runAction = async () => {};
+    f.onPhase = async () => {};
     time.set(f.jobs.get(f.state.analysisFunctionId).scheduledTime);
     await f.runScheduled(1);
     assert.equal(f.state.analyzedGeneration, 6);
@@ -871,7 +900,7 @@ test("concurrent completed roots share one pending or current-generation running
     const other = successfulSession(f, "scanSessions:2");
     assert.equal((await requestScanAnalysis(f)).scheduled, true);
     if (!active) assert.equal((await requestScanAnalysis(f, other)).scheduled, false);
-    else f.ctx.runAction = async reference => {
+    else f.onPhase = async reference => {
       if (reference === "runDuplicateDetection") assert.equal((await requestScanAnalysis(f, other)).status, "running");
     };
     await f.runScheduled(0);
@@ -888,7 +917,7 @@ test("catalog changes during explicit analysis get one bounded follow-up without
   f.state.scheduled = false;
   successfulSession(f);
   await requestScanAnalysis(f);
-  f.ctx.runAction = async reference => {
+  f.onPhase = async reference => {
     if (reference !== "runDuplicateDetection") return;
     f.state.catalogGeneration++;
     f.state.dirtyCount++;
@@ -902,7 +931,7 @@ test("catalog changes during explicit analysis get one bounded follow-up without
   assert.equal(f.state.scanAnalysisFollowUps, 0);
   assert.equal((await scansOff.analysisStatus.handler(f.ctx, {})).status, "queued");
   assert.equal(catalogAnalysisIsCurrent(f.state), false);
-  f.ctx.runAction = async () => {};
+  f.onPhase = async () => {};
   time.set(f.jobs.get(f.state.analysisFunctionId).scheduledTime);
   await f.runScheduled(1);
   assert.equal(f.state.analyzedGeneration, 4);
@@ -911,23 +940,23 @@ test("catalog changes during explicit analysis get one bounded follow-up without
   assert.equal(f.scheduled.length, 2);
 });
 
-test("continuous catalog churn stops explicit follow-ups with a visible stale result", async t => {
+test("continuous catalog churn stops explicit follow-ups with a visible generation failure", async t => {
   clock(t);
   for (const handlers of [scansOff, scans]) {
     const f = fixture(1, 0, handlers);
     f.state.scheduled = false;
     successfulSession(f);
     await requestScanAnalysis(f, f.session, handlers);
-    f.ctx.runAction = async reference => { if (reference === "runDuplicateDetection") { f.state.catalogGeneration++; f.state.dirtyCount++; } };
+    f.onPhase = async reference => { if (reference === "runDuplicateDetection") { f.state.catalogGeneration++; f.state.dirtyCount++; } };
     await f.runScheduled(0);
     await f.runScheduled(1);
     assert.equal(f.scheduled.length, 2);
     assert.equal(f.state.scheduled, false);
     const status = await handlers.analysisStatus.handler(f.ctx, {});
-    assert.equal(status.status, "stale");
+    assert.equal(status.status, "failed");
     assert.equal(status.catalogCurrent, false);
     assert.match(status.error, /catalog changed/i);
-    assert.equal((await requestScanAnalysis(f, f.session, handlers)).status, "stale");
+    assert.equal((await requestScanAnalysis(f, f.session, handlers)).status, "failed");
     assert.equal(f.scheduled.length, 2);
   }
 });
@@ -948,11 +977,12 @@ test("oversized explicit analysis fails visibly without unbounded automatic retr
       }
       return result;
     };
-    f.ctx.runAction = async (_reference, args) => {
+    f.onPhase = async (_reference, args) => {
       assert.equal(args.maxFiles, 250000);
-      return duplicates.runDuplicateDetection.handler(f.ctx, args);
+      return;
     };
-    await assert.rejects(f.runScheduled(0), /exceeds the explicit analysis limit/);
+    await f.runScheduled(0);
+    assert.match(f.lastFailure, /exceeds the explicit analysis limit/);
     const status = await handlers.analysisStatus.handler(f.ctx, {});
     assert.equal(status.status, "failed");
     assert.match(status.error, /250000/);
@@ -979,7 +1009,7 @@ test("explicit scan analysis replaces a pending daily timer and fences its stale
   await scans.recordAnalysisComplete.handler(f.ctx, { ...old[2], catalogGeneration: 1 });
   assert.deepEqual(f.state, state);
   const calls = [];
-  f.ctx.runAction = async (reference, args) => { calls.push(reference); assert.equal(args.maxFiles, 250000); };
+  f.onPhase = async (reference, args) => { calls.push(reference); assert.equal(args.maxFiles, 250000); };
   await f.runScheduled(1);
   assert.equal(f.state.scheduled, false);
   assert.deepEqual(calls, ["runDuplicateDetection", "generateRecommendations"]);
@@ -1033,7 +1063,7 @@ test("releasing a disabled legacy automatic owner preserves a pending explicit s
 
 // Restore-triggered analysis: the trusted helper called by a confirmed restore.
 const requestRestoreAnalysis = (f, handlers = scansOff) => handlers.requestRestoreAnalysis(f.ctx, f.ctx.tenantId);
-const pendingJobs = f => [...f.jobs.values()].filter(job => job.state.kind === "pending");
+const pendingJobs = f => [...f.jobs.values()].filter(job => job.state.kind === "pending" && job.name !== "scans:discardWorkspace");
 
 test("restore analysis creates absent or legacy state and analyzes after the cooldown with automatic analysis on or off", async t => {
   const time = clock(t);
@@ -1066,7 +1096,7 @@ test("restore analysis creates absent or legacy state and analyzes after the coo
     assert.deepEqual(await recommendations.list.handler(f.ctx, {}), []);
     time.set(job.scheduledTime);
     const calls = [];
-    f.ctx.runAction = async (reference, args) => { calls.push(reference); assert.equal(args.maxFiles, 250000); };
+    f.onPhase = async (reference, args) => { calls.push(reference); assert.equal(args.maxFiles, 250000); };
     await f.runScheduled(0);
     assert.deepEqual(calls, ["runDuplicateDetection", "generateRecommendations"]);
     assert.equal(state.analyzedGeneration, 1);
@@ -1104,7 +1134,7 @@ test("many restores and an explicit scan share one pending worker until it publi
   assert.equal(manual.scheduled, false);
   assert.match(manual.message, /already queued or running/);
   assert.equal(f.scheduled.length, 1);
-  assert.equal(pendingJobs(f).length, 1);
+  assert.equal(pendingJobs(f).length, 1, JSON.stringify(pendingJobs(f).map(job => ({ name: job.name, args: job.args }))));
   assert.equal(f.state.analysisRunId, 1);
   assert.equal(f.state.restoreAnalysisRequestVersion, 3);
   assert.equal(f.state.scanAnalysisRequestVersion, 1);
@@ -1138,7 +1168,7 @@ test("a pending daily timer is promoted to one explicit restore worker and its l
     assert.equal(f.state.analysisRunId, old[2].analysisRunId + 1);
     assert.equal(f.state.analysisMode, "restore");
     assert.equal(f.jobs.get(f.state.analysisFunctionId).scheduledTime, f.state.lastRunAt + 5 * MINUTE);
-    assert.equal(pendingJobs(f).length, 1);
+    assert.equal(pendingJobs(f).length, 1, JSON.stringify(pendingJobs(f).map(job => ({ name: job.name, args: job.args }))));
     const state = structuredClone(f.state);
     await handlers.recordAnalysisComplete.handler(f.ctx, { ...old[2], catalogGeneration: 2 });
     await handlers.restoreAnalysisAfterFailure.handler(f.ctx, { ...old[2], claimedDirtyCount: 10 });
@@ -1164,7 +1194,7 @@ test("a restore during a claimed older-generation run gets one follow-up that pu
     const first = f.scheduled[0];
     const runId = f.state.analysisRunId;
     time.set(f.jobs.get(first[3]).scheduledTime);
-    f.ctx.runAction = async reference => {
+    f.onPhase = async reference => {
       if (reference !== "runDuplicateDetection") return;
       assert.equal(f.state.analysisClaimed, true);
       await requestRestoreAnalysis(f, handlers);
@@ -1183,7 +1213,7 @@ test("a restore during a claimed older-generation run gets one follow-up that pu
     assert.equal(f.state.restoreAnalysisResolvedVersion, undefined);
     assert.equal(f.jobs.get(f.state.analysisFunctionId).scheduledTime, f.state.lastRunAt + 5 * MINUTE);
     assert.equal((await handlers.analysisStatus.handler(f.ctx, {})).status, "queued");
-    f.ctx.runAction = async () => {};
+    f.onPhase = async () => {};
     time.set(f.jobs.get(f.state.analysisFunctionId).scheduledTime);
     await f.runScheduled(1);
     assert.equal(f.state.analyzedGeneration, 3);
@@ -1212,13 +1242,13 @@ test("canceled pending work is replaced by a restore and its stale completion ca
   assert.equal(f.state.restoreAnalysisResolvedVersion, undefined);
 });
 
-test("simultaneous scan and restore intents consume one shared follow-up and then settle as stale", async t => {
+test("simultaneous scan and restore intents consume one shared follow-up and then settle the generation failure", async t => {
   const time = clock(t), f = fixture(1, 0, scansOff);
   f.state.scheduled = false;
   successfulSession(f);
   await requestScanAnalysis(f);
   let runs = 0;
-  f.ctx.runAction = async reference => {
+  f.onPhase = async reference => {
     if (reference !== "runDuplicateDetection") return;
     if (runs++ === 0) await requestRestoreAnalysis(f);
     else { f.state.catalogGeneration++; f.state.dirtyCount++; }
@@ -1226,7 +1256,7 @@ test("simultaneous scan and restore intents consume one shared follow-up and the
   time.set(f.jobs.get(f.state.analysisFunctionId).scheduledTime);
   await f.runScheduled(0);
   assert.equal(f.scheduled.length, 2);
-  assert.equal(pendingJobs(f).length, 1);
+  assert.equal(pendingJobs(f).length, 1, JSON.stringify(pendingJobs(f).map(job => ({ name: job.name, args: job.args }))));
   assert.equal(f.state.scanAnalysisFollowUps, 0);
   assert.equal(f.state.restoreAnalysisFollowUps, 0);
   assert.equal(f.state.analysisMode, "restore");
@@ -1237,7 +1267,7 @@ test("simultaneous scan and restore intents consume one shared follow-up and the
   assert.equal(f.state.scanAnalysisResolvedVersion, 1);
   assert.equal(f.state.restoreAnalysisResolvedVersion, 1);
   const status = await scansOff.analysisStatus.handler(f.ctx, {});
-  assert.equal(status.status, "stale");
+  assert.equal(status.status, "failed");
   assert.equal(status.catalogCurrent, false);
   assert.match(status.error, /catalog changed/i);
   // A new distinct restore receives its own request and budget.
@@ -1263,10 +1293,11 @@ test("failed and oversized restore analysis report failure without automatic ret
         }
         return result;
       };
-      f.ctx.runAction = async (_reference, args) => duplicates.runDuplicateDetection.handler(f.ctx, args);
-    } else f.ctx.runAction = async () => { throw new Error("restore analysis fixture failure"); };
+      f.onPhase = async () => {};
+    } else f.onPhase = async () => { throw new Error("restore analysis fixture failure"); };
     time.set(f.jobs.get(f.state.analysisFunctionId).scheduledTime);
-    await assert.rejects(f.runScheduled(0), oversized ? /exceeds the explicit analysis limit/ : /fixture failure/);
+    await f.runScheduled(0);
+    assert.match(f.lastFailure, oversized ? /exceeds the explicit analysis limit/ : /fixture failure/);
     const status = await handlers.analysisStatus.handler(f.ctx, {});
     assert.equal(status.status, "failed");
     assert.match(status.error, oversized ? /250000/ : /fixture failure/);
@@ -1330,7 +1361,8 @@ test("a generation fence stopping real bounded collection keeps exactly one expl
       }
       return mutate(reference, args);
     };
-    await assert.rejects(f.runScheduled(0), /catalog changed/);
+    await f.runScheduled(0);
+    assert.match(f.lastFailure, /catalog changed/);
     assert.equal(f.scheduled.length, 2);
     assert.equal(f.state.analysisStatus, "queued");
     assert.equal(f.state[`${intent}AnalysisFollowUps`], 0);
@@ -1362,7 +1394,8 @@ test("a scan joining an automatic analyzer gets one explicit follow-up after a g
     }
     return mutate(reference, args);
   };
-  await assert.rejects(f.runScheduled(0), /catalog changed/);
+  await f.runScheduled(0);
+    assert.match(f.lastFailure, /catalog changed/);
   assert.equal(f.scheduled.length, 2);
   assert.equal(f.state.analysisMode, "scan");
   assert.equal(f.state.scanAnalysisFollowUps, 0);
@@ -1372,4 +1405,190 @@ test("a scan joining an automatic analyzer gets one explicit follow-up after a g
   assert.equal(f.state.scanAnalysisResolvedVersion, 1);
   assert.equal(f.state.analysisStatus, "completed");
   assert.equal(f.scheduled.length, 2);
+});
+
+// These regressions stop between real page checkpoints. The earlier tests
+// drain a complete queued run to retain their catalog/follow-up assertions.
+async function beginDurableFixture(f, handlers = scansOff) {
+  await handlers.runManualAnalysis.handler(f.ctx, { tenantId: f.ctx.tenantId });
+  assert.ok(f.state.analysisCheckpoint);
+  return f.continuations[0];
+}
+async function advanceFixture(f, entry = f.continuations.at(-1)) {
+  const job = f.jobs.get(entry[3]);
+  job.state = { kind: "inProgress" };
+  const result = await analysisRunner.advance.handler(f.ctx, entry[2]);
+  job.state = { kind: "success" };
+  return result;
+}
+
+test("durable pages transfer their owner atomically, and duplicate delivery cannot advance twice", async () => {
+  const f = fixture(3, 2, scansOff);
+  const first = await beginDurableFixture(f);
+  const deadline = f.state.analysisCheckpoint.deadline;
+  await advanceFixture(f, first);
+  const work = f.documents.get(f.state.analysisCheckpoint.workspaceId);
+  assert.equal(work.ownerFunctionId, f.state.analysisFunctionId);
+  assert.notEqual(f.state.analysisFunctionId, first[3]);
+  assert.equal(work.filesRead, 1);
+  const before = structuredClone([...f.documents]), scheduled = f.continuations.length;
+  assert.deepEqual(await analysisRunner.advance.handler(f.ctx, first[2]), { ignored: true });
+  assert.deepEqual([...f.documents], before);
+  assert.equal(f.continuations.length, scheduled);
+  assert.equal(f.state.analysisCheckpoint.deadline, deadline);
+  await f.drain();
+  assert.equal(f.state.analysisStatus, "completed");
+});
+
+test("a completed starter does not look stopped while its current page worker is pending", async () => {
+  const f = fixture(3, 2, scansOff);
+  f.state.scheduled = false;
+  await scansOff.requestAnalysis.handler(f.ctx, {});
+  const starter = f.scheduled[0];
+  f.jobs.get(starter[3]).state = { kind: "inProgress" };
+  await scansOff.runManualAnalysis.handler(f.ctx, starter[2]);
+  f.jobs.get(starter[3]).state = { kind: "success" };
+  assert.notEqual(f.state.analysisFunctionId, starter[3]);
+  assert.equal((await scansOff.analysisStatus.handler(f.ctx, {})).status, "running");
+  assert.match((await scansOff.requestAnalysis.handler(f.ctx, {})).message, /already queued or running/);
+  await f.drain();
+  assert.equal(f.state.analysisStatus, "completed");
+});
+
+test("legacy completion, failure and standalone actions cannot settle or reuse a durable owner", async () => {
+  const f = fixture(3, 2, scansOff);
+  await beginDurableFixture(f);
+  await advanceFixture(f);
+  const args = { tenantId: f.ctx.tenantId, analysisRunId: f.state.analysisRunId, catalogGeneration: 3 };
+  const before = structuredClone([...f.documents]);
+  await scansOff.finishManualAnalysis.handler(f.ctx, { ...args, success: true });
+  await scansOff.finishManualAnalysis.handler(f.ctx, { ...args, success: false, error: "delayed predecessor error" });
+  await scansOff.recordAnalysisComplete.handler(f.ctx, args);
+  await scansOff.restoreAnalysisAfterFailure.handler(f.ctx, { ...args, claimedDirtyCount: 100, error: "old automatic worker" });
+  await assert.rejects(duplicates.runDuplicateDetection.handler(f.ctx, { tenantId: args.tenantId,
+    analysisRunId: args.analysisRunId, generation: 3 }), /durable analysis owner/);
+  assert.deepEqual([...f.documents], before);
+  await f.drain();
+  assert.equal(f.state.analysisStatus, "completed");
+});
+
+test("a canceled durable worker recovers through cooldown and cannot leave an obsolete approval fence", async t => {
+  const time = clock(t), f = fixture(3, 3, scansOff);
+  await beginDurableFixture(f);
+  await advanceFixture(f);
+  const work = f.documents.get(f.state.analysisCheckpoint.workspaceId);
+  f.state.resultBuildRunId = work._id;
+  assert.equal(await publicationInProgress(f.ctx, f.state), true);
+  f.jobs.get(f.state.analysisFunctionId).state = { kind: "canceled" };
+  assert.equal((await scansOff.analysisStatus.handler(f.ctx, {})).status, "failed");
+  assert.equal(await publicationInProgress(f.ctx, f.state), false);
+  const retry = await scansOff.requestAnalysis.handler(f.ctx, {});
+  assert.equal(retry.scheduled, false);
+  assert.match(retry.message, /five minutes/i, "Immediate recovery retains the normal five-minute cooldown");
+  assert.equal(f.state.analysisCheckpoint, undefined);
+  assert.equal(work.status, "discarding");
+  assert.equal(await publicationInProgress(f.ctx, f.state), false);
+  const previous = structuredClone(f.rec);
+  time.set(time.now + 5 * MINUTE);
+  assert.equal((await scansOff.requestAnalysis.handler(f.ctx, {})).scheduled, true);
+  const mutate = f.ctx.runMutation;
+  f.ctx.runMutation = (reference, args) => reference === "collectDuplicatePage"
+    ? Promise.reject(new Error("new collection failed before publication")) : mutate(reference, args);
+  await f.runScheduled(0);
+  assert.match(f.lastFailure, /new collection failed/);
+  assert.equal(f.state.resultBuildRunId, work._id);
+  assert.equal(await publicationInProgress(f.ctx, f.state), false);
+  assert.deepEqual(f.rec, previous);
+});
+
+test("the two-hour deadline is absolute and expired owners recover without an action grace", async t => {
+  const time = clock(t), f = fixture(3, 2, scansOff);
+  const first = await beginDurableFixture(f);
+  const deadline = f.state.analysisCheckpoint.deadline;
+  assert.equal(deadline, time.now + 2 * 60 * MINUTE);
+  await advanceFixture(f, first);
+  const work = f.documents.get(f.state.analysisCheckpoint.workspaceId);
+  assert.equal(work.deadline, deadline);
+  assert.equal(work.expiresAt, deadline + 10 * MINUTE);
+  time.set(deadline);
+  assert.equal((await scansOff.analysisStatus.handler(f.ctx, {})).status, "failed");
+  assert.match((await scansOff.analysisStatus.handler(f.ctx, {})).error, /two-hour/);
+  const stale = await analysisRunner.advance.handler(f.ctx, first[2]);
+  assert.equal(stale.ignored, true);
+  assert.equal(f.state.analysisCheckpoint.deadline, deadline);
+  const old = f.continuations.at(-1);
+  assert.equal((await scansOff.requestAnalysis.handler(f.ctx, {})).scheduled, true);
+  assert.equal(f.jobs.get(old[3]).state.kind, "canceled");
+  assert.equal(work.status, "discarding");
+  assert.deepEqual(await analysisRunner.advance.handler(f.ctx, old[2]), { ignored: true });
+});
+
+test("an expired page records a visible bounded failure without touching previous output", async t => {
+  const time = clock(t), f = fixture(3, 3, scansOff);
+  await beginDurableFixture(f);
+  const previous = structuredClone({ cluster: f.cluster, rec: f.rec });
+  time.set(f.state.analysisCheckpoint.deadline);
+  const result = await advanceFixture(f);
+  assert.equal(result.failed, true);
+  assert.match(result.error, /two-hour/);
+  assert.equal(f.state.analysisStatus, "failed");
+  assert.equal(f.state.analysisCheckpoint, undefined);
+  assert.equal(f.state.resultBuildRunId, undefined);
+  assert.deepEqual({ cluster: f.cluster, rec: f.rec }, previous);
+});
+
+test("an early expiry cleanup cannot discard a live durable workspace or extend its deadline", async t => {
+  const time = clock(t), f = fixture(3, 2, scansOff);
+  f.live.fullHash = "a".repeat(64);
+  await beginDurableFixture(f);
+  await advanceFixture(f);
+  const work = f.documents.get(f.state.analysisCheckpoint.workspaceId), deadline = work.deadline;
+  assert.ok(f.tables.analysisEntries.length);
+  assert.deepEqual(await analysisWorkspace.discardWorkspace.handler(f.ctx, { workspaceId: work._id, expiredOnly: true }), { done: false });
+  assert.equal(work.status, "active");
+  assert.equal(work.deadline, deadline);
+  assert.ok(f.tables.analysisEntries.length);
+  time.set(work.expiresAt);
+  while (!(await analysisWorkspace.discardWorkspace.handler(f.ctx, { workspaceId: work._id, expiredOnly: true })).done) {}
+  assert.equal(f.documents.has(work._id), false);
+  assert.equal(f.tables.analysisEntries.length, 0);
+  assert.equal(f.tables.files.length, 2);
+});
+
+test("a failed nested page rolls back before the outer worker settles failure", async t => {
+  const f = fixture(3, 3, scansOff);
+  f.live.fullHash = "a".repeat(64);
+  await beginDurableFixture(f);
+  const previous = structuredClone({ cluster: f.cluster, rec: f.rec });
+  const mutate = f.ctx.runMutation, original = duplicates.collectDuplicatePage.handler;
+  t.mock.method(duplicates.collectDuplicatePage, "handler", async (ctx, args) => {
+    await original(ctx, args);
+    throw new Error("injected failure after page writes");
+  });
+  // Model Convex1.40's nested mutation savepoint. Real subtransaction rollback
+  // is also exercised by the anonymous local-backend end-to-end runner.
+  f.ctx.runMutation = async (reference, args) => {
+    if (reference !== "collectDuplicatePage") return mutate(reference, args);
+    const snapshot = structuredClone([...f.documents]);
+    try { return await mutate(reference, args); }
+    catch (error) {
+      const ids = new Set(snapshot.map(([id]) => id));
+      for (const id of [...f.documents.keys()]) if (!ids.has(id)) f.documents.delete(id);
+      for (const [id, saved] of snapshot) {
+        const current = f.documents.get(id);
+        for (const key of Object.keys(current)) delete current[key];
+        Object.assign(current, saved);
+      }
+      for (const [table, rows] of Object.entries(f.tables)) rows.splice(0, rows.length, ...[...f.documents.values()].filter(row => row._id.startsWith(table + ":")));
+      throw error;
+    }
+  };
+  const result = await advanceFixture(f);
+  assert.equal(result.failed, true);
+  assert.equal(f.tables.analysisEntries.length, 0, "Failed page staging was rolled back");
+  assert.equal(f.tables.analysisWorkspaces[0].filesRead, 0);
+  assert.equal(f.tables.analysisWorkspaces[0].status, "discarding");
+  assert.equal(f.state.analysisStatus, "failed");
+  assert.equal(f.state.resultBuildRunId, undefined);
+  assert.deepEqual({ cluster: f.cluster, rec: f.rec }, previous);
 });

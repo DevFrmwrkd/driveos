@@ -8,6 +8,7 @@ import ts from 'typescript';
 const source=process.env.DRIVEOS_TEST_WEB_SOURCE_ROOT||fileURLToPath(new URL('../apps/web/src',import.meta.url));
 const compile=file=>ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.ReactJSX,esModuleInterop:true}}).outputText;
 const exports={};new Function('exports',compile(path.join(source,'app/v2/live-model.ts')))(exports);
+const messages={};new Function('exports',compile(path.join(process.env.DRIVEOS_TEST_BACKEND_ROOT||fileURLToPath(new URL('../',import.meta.url)),'convex/activityMessage.ts')))(messages);
 const NOW=Date.parse('2026-12-04T06:00:00Z'),AT=NOW-60_000,TENANT='own-tenant';
 function fixture(){return {now:NOW,context:{tenant:{id:TENANT,name:'Synthetic workspace'},member:{role:'viewer'}},
  drives:[{_id:'drive-a',tenantId:TENANT,machineId:'machine-a',label:'Synthetic Media',mountPath:'/synthetic',usedBytes:0,capacityBytes:10,freeBytes:10}],
@@ -31,6 +32,22 @@ function harness(data,{lookupValue=undefined,resolveFailures=true}={}){
  function expand(node){if(Array.isArray(node))return node.map(expand);if(!node||typeof node!=='object')return node;if(typeof node.type==='function')return expand(node.type(node.props));return{...node,props:{...node.props,children:expand(node.props.children)}};}
  return{calls,transport,render(){let passes=0;do{assert.ok(passes++<8);cursor=0;dirty=false;tree=expand(Component({model:data,resolveFailures}));for(const next of pending.splice(0)){slots[next.index]={deps:next.deps};next.effect();}}while(dirty);return tree;},open(){const detail=[...nodes(tree)].find(n=>n.type==='details');assert.ok(detail);detail.props.onToggle({currentTarget:{open:true}});return this.render();},tab(label){const button=[...nodes(tree)].find(n=>n.type==='button'&&text(n).startsWith(label));assert.ok(button);button.props.onClick();return this.render();}};
 }
+
+test('bounded Activity fixture shows corrected queued requests alongside real zero-file completion and operation counts',()=>{
+ const f=fixture();
+ f.audit=[
+  audit({_id:'queued-old',action:'job_approve',message:'Queued scan for 0 file(s).'}),
+  audit({_id:'queued-new',action:'job_approve',message:messages.queuedJobMessage('scan',0)}),
+  audit({_id:'empty-completion',action:'scan_completed',entityType:'scanSession',message:'Scan completed: 0 files.'}),
+  audit({_id:'quarantine-queue',action:'job_approve',message:'Queued quarantine for 2 file(s).'}),
+ ].map(event=>({...event,message:messages.activityMessage(event)}));
+ const ui=harness(model(f)),tree=ui.render(),output=text(tree);
+ assert.equal([...nodes(tree)].filter(node=>node.type==='strong'&&text(node)==='Scan requested. File count is not known when queued.').length,2);
+ assert.doesNotMatch(output,/Queued scan for 0 file/);
+ assert.match(output,/Scan completed: 0 files/);assert.match(output,/Queued quarantine for 2 file\(s\)/);
+ assert.equal(f.audit.length,4);assert.deepEqual(ui.calls,[]);
+ assert.deepEqual([...nodes(tree)].filter(node=>node.props['data-activity-id']).map(node=>node.props['data-activity-id']),['queued-old','queued-new','empty-completion','quarantine-queue']);
+});
 
 test('saved event reasons remain immutable when a job later changes',()=>{const f=fixture();f.audit=[audit({failure:failure()})];f.jobs=[job({updatedAt:AT+5000,result:{error:'A later unrelated error'}})];const event=model(f).activity[0];assert.equal(event.title,'Scan failed');assert.equal(event.failure.source,'snapshot');assert.match(event.failure.reason,/Another scan/);assert.doesNotMatch(JSON.stringify(event),/unrelated/);assert.match(event.detail,/Synthetic Mac.*Synthetic Media/);});
 test('legacy fallback follows only the exact failed job and event timestamp',()=>{const f=fixture();f.audit=[audit()];f.jobs=[job()];assert.equal(model(f).activity[0].failure.source,'job');for(const patch of [{updatedAt:AT+1},{status:'completed'},{machineId:'other'},{tenantId:'foreign'}]){f.jobs=[job(patch)];const event=model(f).activity[0];assert.equal(event.failure.reasonRecorded,false);assert.doesNotMatch(JSON.stringify(event),/Another scan/);}});

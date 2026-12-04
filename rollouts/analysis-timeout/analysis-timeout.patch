@@ -1,0 +1,441 @@
+diff --git a/convex/activityMessage.ts b/convex/activityMessage.ts
+new file mode 100644
+--- /dev/null
++++ b/convex/activityMessage.ts
+@@ -0,0 +1,15 @@
++// Scan jobs do not enumerate their files when queued. An empty affected-file
++// list is an operation input, never evidence that a scan found zero files.
++export const SCAN_REQUEST_MESSAGE = "Scan requested. File count is not known when queued.";
++
++export function queuedJobMessage(action: string, fileCount: number): string {
++  return action === "scan" ? SCAN_REQUEST_MESSAGE : `Queued ${action} for ${fileCount} file(s).`;
++}
++
++/** Project only the old generated queue wording; retain stored history and
++ * preserve terminal scan counts, file-operation counts and unrelated messages. */
++export function activityMessage(event: { action?: unknown; entityType?: unknown; message: string }): string {
++  return event.action === "job_approve" && event.entityType === "cleanupJob" &&
++    /^Queued scan for \d+ file\(s\)\.$/.test(event.message)
++    ? SCAN_REQUEST_MESSAGE : event.message;
++}
+diff --git a/convex/analysisRunner.ts b/convex/analysisRunner.ts
+new file mode 100644
+--- /dev/null
++++ b/convex/analysisRunner.ts
+@@ -0,0 +1,115 @@
++import { ConvexError, v } from "convex/values";
++import { internalMutation } from "./_generated/server";
++import { internal } from "./_generated/api";
++import { analysisStateForTenant, catalogGeneration, ownsAnalysisRun } from "./catalogAnalysis";
++
++// One transaction advances one already bounded analysis page. The successor is
++// scheduled in the same commit as its checkpoint; no action accumulates the
++// thousands of system calls needed by a large catalog.
++export const MAX_DURABLE_ANALYSIS_MS = 2 * 60 * 60 * 1000;
++const runner = () => (internal as any).analysisRunner;
++const workspaceApi = () => (internal as any).analysisWorkspace;
++const scopeArgs = { tenantId: v.string(), analysisRunId: v.optional(v.number()) };
++
++export const begin = internalMutation({
++  args: { ...scopeArgs, generation: v.number(), claimedDirtyCount: v.optional(v.number()),
++    scanSessionId: v.optional(v.string()), machineId: v.optional(v.string()), automatic: v.boolean(), maxFiles: v.number() },
++  handler: async (ctx, args): Promise<any> => {
++    const state = await analysisStateForTenant(ctx, args.tenantId);
++    if (!ownsAnalysisRun(state, args.analysisRunId) || !state.analysisClaimed || state.analysisCheckpoint) return { started: false };
++    // Promote a legacy unnumbered starter once. Its delayed completion/error
++    // can no longer settle the numbered durable run.
++    const analysisRunId = state.analysisRunId ?? 1;
++    const checkpoint = { generation: args.generation, purpose: "duplicates" as const, token: crypto.randomUUID(),
++      deadline: Date.now() + MAX_DURABLE_ANALYSIS_MS, automatic: args.automatic, maxFiles: args.maxFiles,
++      ...(args.claimedDirtyCount === undefined ? {} : { claimedDirtyCount: args.claimedDirtyCount }),
++      ...(args.scanSessionId === undefined ? {} : { scanSessionId: args.scanSessionId }),
++      ...(args.machineId === undefined ? {} : { machineId: args.machineId }) };
++    const analysisFunctionId = await ctx.scheduler.runAfter(0, runner().advance,
++      { tenantId: args.tenantId, analysisRunId, token: checkpoint.token });
++    await ctx.db.patch(state._id, { analysisRunId, analysisFunctionId, analysisCheckpoint: checkpoint });
++    return { started: true };
++  },
++});
++
++async function retireWorkspace(ctx: any, workspaceId: string | undefined, scope: { tenantId: string; analysisRunId: number }) {
++  if (!workspaceId) return;
++  const id = ctx.db.normalizeId("analysisWorkspaces", workspaceId), work = id ? await ctx.db.get(id) : null;
++  if (!work || work.tenantId !== scope.tenantId || work.analysisRunId !== scope.analysisRunId || !work.owned) return;
++  await ctx.db.patch(work._id, { status: "discarding" });
++  await ctx.scheduler.runAfter(0, workspaceApi().discardWorkspace, { workspaceId });
++}
++
++export const advance = internalMutation({
++  args: { tenantId: v.string(), analysisRunId: v.number(), token: v.string() },
++  handler: async (ctx, args): Promise<any> => {
++    const state = await analysisStateForTenant(ctx, args.tenantId), saved = state?.analysisCheckpoint;
++    if (!ownsAnalysisRun(state, args.analysisRunId) || saved?.token !== args.token) return { ignored: true };
++    const checkpoint: any = { ...saved };
++    let workspaceId: string | undefined = checkpoint.workspaceId;
++    try {
++      const owner: any = state.analysisFunctionId ? await ctx.db.system.get(state.analysisFunctionId) : null;
++      if (!owner || !["pending", "inProgress"].includes(owner.state?.kind))
++        throw new ConvexError("The analysis worker was canceled or stopped before its next page.");
++      if (Date.now() >= checkpoint.deadline)
++        throw new ConvexError("Analysis exceeded its two-hour runtime limit. Previous complete results were preserved where publication had not begun.");
++      if (catalogGeneration(state) !== checkpoint.generation)
++        throw new ConvexError("The catalog changed during analysis. Run Scan & Analyze again after scanning finishes.");
++      let work: any;
++      if (!workspaceId) {
++        work = await ctx.runMutation(workspaceApi().startWorkspace, { tenantId: args.tenantId,
++          purpose: checkpoint.purpose, analysisRunId: args.analysisRunId, generation: checkpoint.generation,
++          maxFiles: checkpoint.maxFiles, checkpointToken: args.token });
++        workspaceId = String(work._id);
++        checkpoint.workspaceId = workspaceId;
++      } else {
++        const id = ctx.db.normalizeId("analysisWorkspaces", workspaceId);
++        work = id ? await ctx.db.get(id) : null;
++      }
++      if (!work || work.tenantId !== args.tenantId || work.analysisRunId !== args.analysisRunId ||
++          work.generation !== checkpoint.generation || work.purpose !== checkpoint.purpose || !work.owned)
++        throw new ConvexError("Analysis checkpoint no longer belongs to this run.");
++      const duplicateSteps: Record<string, any> = { collect: internal.duplicates.collectDuplicatePage,
++        publish: internal.duplicates.publishDuplicatePage, prune: internal.duplicates.pruneDuplicatePage };
++      const recommendationSteps: Record<string, any> = { collect: work.sequence === 0
++        ? internal.recommendations.initRecommendationWorkspace : internal.recommendations.collectRecommendationPage,
++        projects: internal.recommendations.stageRecommendationProjects, duplicates: internal.recommendations.collectDuplicateRecommendationPage,
++        ready: internal.recommendations.beginRecommendationPublication, delete: internal.recommendations.publishRecommendationBatch,
++        insert: internal.recommendations.publishRecommendationBatch };
++      const next = (checkpoint.purpose === "duplicates" ? duplicateSteps : recommendationSteps)[work.phase];
++      if (!next) throw new ConvexError("Invalid durable analysis phase.");
++      // Convex 1.40 executes this in a subtransaction. A bounded-page exception
++      // rolls back that page before the outer mutation records failure.
++      const progress: any = await ctx.runMutation(next, { workspaceId, sequence: work.sequence });
++      if (progress.phase === "done") {
++        await retireWorkspace(ctx, workspaceId, args);
++        if (checkpoint.purpose === "duplicates") {
++          checkpoint.purpose = "recommendations";
++          delete checkpoint.workspaceId;
++          workspaceId = undefined;
++        } else {
++          if (checkpoint.automatic) await ctx.runMutation(internal.scans.recordAnalysisComplete, {
++            tenantId: args.tenantId, analysisRunId: args.analysisRunId, checkpointToken: args.token,
++            catalogGeneration: checkpoint.generation, scanSessionId: checkpoint.scanSessionId, machineId: checkpoint.machineId });
++          else await ctx.runMutation(internal.scans.finishManualAnalysis, { tenantId: args.tenantId,
++            analysisRunId: args.analysisRunId, checkpointToken: args.token, catalogGeneration: checkpoint.generation, success: true });
++          return { completed: true };
++        }
++      }
++      checkpoint.token = crypto.randomUUID();
++      const analysisFunctionId = await ctx.scheduler.runAfter(0, runner().advance,
++        { tenantId: args.tenantId, analysisRunId: args.analysisRunId, token: checkpoint.token });
++      if (workspaceId) await ctx.db.patch(work._id, { ownerFunctionId: analysisFunctionId });
++      await ctx.db.patch(state._id, { analysisFunctionId, analysisCheckpoint: checkpoint });
++      return { continued: true, purpose: checkpoint.purpose };
++    } catch (error) {
++      await retireWorkspace(ctx, workspaceId, args);
++      if (checkpoint.automatic) await ctx.runMutation(internal.scans.restoreAnalysisAfterFailure, {
++        tenantId: args.tenantId, analysisRunId: args.analysisRunId, checkpointToken: args.token,
++        claimedDirtyCount: checkpoint.claimedDirtyCount ?? 0, catalogGeneration: checkpoint.generation, error: String(error) });
++      else await ctx.runMutation(internal.scans.finishManualAnalysis, { tenantId: args.tenantId,
++        analysisRunId: args.analysisRunId, checkpointToken: args.token, catalogGeneration: checkpoint.generation, success: false, error: String(error) });
++      return { failed: true, error: String(error) };
++    }
++  },
++});
+diff --git a/convex/analysisWorkspace.ts b/convex/analysisWorkspace.ts
+index 706b29c76e0ec36e9b2af11dcf800124d3ed9540..c394fdcec36b53ee20f7168f80915c38a629b90b 100644
+--- a/convex/analysisWorkspace.ts
++++ b/convex/analysisWorkspace.ts
+@@ -80,10 +80,12 @@ export async function finishPublication(ctx: any, work: any): Promise<void> {
+ }
+ 
+ export const startWorkspace = internalMutation({
+-  args: { tenantId: v.string(), purpose: v.string(), maxFiles: v.optional(v.number()), analysisRunId: v.optional(v.number()), generation: v.optional(v.number()) },
++  args: { tenantId: v.string(), purpose: v.string(), maxFiles: v.optional(v.number()), analysisRunId: v.optional(v.number()), generation: v.optional(v.number()), checkpointToken: v.optional(v.string()) },
+   handler: async (ctx, args): Promise<any> => {
+     if (!args.tenantId || !["duplicates", "recommendations"].includes(args.purpose)) throw new ConvexError("Invalid analysis workspace scope.");
+     let state = await analysisStateForTenant(ctx, args.tenantId);
++    if (state?.analysisCheckpoint && state.analysisCheckpoint.token !== args.checkpointToken)
++      throw new ConvexError("A durable analysis owner is already active.");
+     const generation = args.generation ?? catalogGeneration(state);
+     if (generation !== catalogGeneration(state)) throw new ConvexError("The catalog changed before analysis started.");
+     if (args.analysisRunId !== undefined && !ownsAnalysisRun(state, args.analysisRunId)) throw new ConvexError("Analysis owner is no longer current.");
+@@ -119,12 +121,15 @@ export const startWorkspace = internalMutation({
+       await ctx.scheduler.runAfter(0, cleanupReference(), { workspaceId: String(work._id) });
+     }
+     const now = Date.now();
++    const deadline = state.analysisCheckpoint?.deadline ?? now + WORKSPACE_LIFETIME_MS;
++    if (!Number.isFinite(deadline) || deadline <= now) throw new ConvexError("Analysis exceeded its bounded runtime.");
++    const expiresAt = state.analysisCheckpoint ? deadline + 10 * 60 * 1000 : now + CLEANUP_DELAY_MS;
+     const value = { tenantId: args.tenantId, purpose: args.purpose, generation, ...(args.analysisRunId === undefined ? {} : { analysisRunId: args.analysisRunId }),
+       owned: Boolean(state.scheduled), ...(state.scheduled && state.analysisFunctionId ? { ownerFunctionId: state.analysisFunctionId } : {}),
+       maxFiles: boundedLimit(args.maxFiles), cursor: null, sequence: 0, filesRead: 0,
+-      stageBytes: 0, entryCount: 0, phase: "collect", status: "active", deadline: now + WORKSPACE_LIFETIME_MS, expiresAt: now + CLEANUP_DELAY_MS };
++      stageBytes: 0, entryCount: 0, phase: "collect", status: "active", deadline, expiresAt };
+     const id = await ctx.db.insert("analysisWorkspaces", value);
+-    await ctx.scheduler.runAfter(CLEANUP_DELAY_MS, cleanupReference(), { workspaceId: String(id) });
++    await ctx.scheduler.runAfter(expiresAt - now, cleanupReference(), { workspaceId: String(id), expiredOnly: true });
+     return { ...value, _id: id };
+   },
+ });
+@@ -132,11 +137,15 @@ export const startWorkspace = internalMutation({
+ // Run-scoped scratch only. An expired/canceled worker can discard its own
+ // staging, but can never clear publication fences or delete catalog documents.
+ export const discardWorkspace = internalMutation({
+-  args: { workspaceId: v.string() },
++  args: { workspaceId: v.string(), expiredOnly: v.optional(v.boolean()) },
+   handler: async (ctx, args) => {
+     const id = ctx.db.normalizeId("analysisWorkspaces", args.workspaceId);
+     const work = id ? await ctx.db.get(id) : null;
+     if (!work) return { done: true };
++    if (args.expiredOnly && work.status === "active" && work.expiresAt > Date.now()) {
++      await ctx.scheduler.runAfter(work.expiresAt - Date.now(), cleanupReference(), args);
++      return { done: false };
++    }
+     await ctx.db.patch(work._id, { status: "discarding" });
+     const page = await ctx.db.query("analysisEntries").withIndex("by_workspace_kind_key", q => q.eq("workspaceId", args.workspaceId))
+       .paginate({ cursor: null, numItems: ANALYSIS_PAGE_ROWS, maximumBytesRead: ANALYSIS_PAGE_BYTES });
+diff --git a/convex/audit.ts b/convex/audit.ts
+index 3480ae9c71eec15a040aa32322e9638a68da6e8c..d6cc52f572484c67029e00beed9a94c6961b472a 100644
+--- a/convex/audit.ts
++++ b/convex/audit.ts
+@@ -2,6 +2,7 @@ import { v } from "convex/values";
+ import { mutation, query } from "./_generated/server";
+ import { requireMember } from "./access";
+ import { activityFailureForEvent, isJobFailureEvent } from "./activityFailure";
++import { activityMessage } from "./activityMessage";
+ 
+ const MAX_LEGACY_FAILURE_LOOKUPS = 8;
+ 
+@@ -26,7 +27,8 @@ export const list = query({
+         const job = id ? legacy.get(id) : null;
+         if (job?.tenantId === tenantId) failure = activityFailureForEvent(event, job);
+       }
+-      events.push(failure ? { ...event, failure } : event);
++      const message = activityMessage(event);
++      events.push({ ...event, message, ...(failure ? { failure } : {}) });
+     }
+     return events;
+   },
+diff --git a/convex/catalogAnalysis.ts b/convex/catalogAnalysis.ts
+index 824f6c6663d08d81731dfde4a343251409e71224..ca9943af4a922248fd3ee8089fc6f9060ef79e4a 100644
+--- a/convex/catalogAnalysis.ts
++++ b/convex/catalogAnalysis.ts
+@@ -5,6 +5,7 @@ interface CatalogAnalysisState {
+   scheduled?: boolean;
+   analysisRunId?: number;
+   analysisFunctionId?: string;
++  analysisCheckpoint?: { deadline: number };
+   scanAnalysisRequestVersion?: number;
+   scanAnalysisResolvedVersion?: number;
+   resultBuildRunId?: string;
+@@ -80,9 +81,22 @@ export async function cachedDuplicatesAreCurrent(ctx: any, tenantId: string): Pr
+ // approval stays available because it revalidates every file and keep copy.
+ export async function publicationInProgress(ctx: any, state: CatalogAnalysisState | null | undefined): Promise<boolean> {
+   if (!state?.resultBuildRunId) return false;
++  if (state.analysisCheckpoint) {
++    const owner = state.analysisFunctionId ? await ctx.db.system.get(state.analysisFunctionId) : null;
++    if (state.analysisCheckpoint.deadline <= Date.now() || !owner || !["pending", "inProgress"].includes(owner.state?.kind)) return false;
++  }
+   const id = ctx.db.normalizeId("analysisWorkspaces", state.resultBuildRunId);
+   const work = id ? await ctx.db.get(id) : null;
+-  return work?.status === "active" && work.deadline > Date.now();
++  if (work?.status !== "active" || work.deadline <= Date.now()) return false;
++  if (work.owned) {
++    if (!ownsAnalysisRun(state, work.analysisRunId)) return false;
++    if (work.ownerFunctionId) {
++      if (state.analysisFunctionId !== work.ownerFunctionId) return false;
++      const owner = await ctx.db.system.get(work.ownerFunctionId);
++      if (!owner || !["pending", "inProgress"].includes(owner.state?.kind)) return false;
++    }
++  }
++  return true;
+ }
+ 
+ export function canPublishAnalysis(state: CatalogAnalysisState | null | undefined, capturedGeneration: number | undefined): boolean {
+diff --git a/convex/jobUtils.ts b/convex/jobUtils.ts
+index ec4c1faf2a92c530a9ce6ceb3a9b654ffdf39227..f0d30248363696da7993bab2ddfd7ce6d9edaf1b 100644
+--- a/convex/jobUtils.ts
++++ b/convex/jobUtils.ts
+@@ -1,5 +1,6 @@
+ import { ConvexError } from "convex/values";
+ import { classifyFile } from "../packages/shared/src/index";
++import { queuedJobMessage } from "./activityMessage";
+ 
+ export const PROTECTED_CLASSES = new Set(["RAW", "EXPORT_FINAL", "PROJECT_FILE", "ADMIN", "ARCHIVE_MANIFEST"]);
+ export const CLEANUP_RECOMMENDATION_TYPES = new Set(["delete_cache", "delete_proxies", "remove_duplicate"]);
+@@ -57,7 +58,7 @@ export async function insertApprovedJob(ctx: any, input: {
+   await ctx.db.insert("auditLogs", {
+     tenantId: input.tenantId, machineId: input.machineId, actorId: input.requestedBy,
+     action: "job_approve", entityType: "cleanupJob", entityId: jobId,
+-    message: `Queued ${input.action} for ${input.fileIds?.length ?? 0} file(s).`, createdAt: now,
++    message: queuedJobMessage(input.action, input.fileIds?.length ?? 0), createdAt: now,
+   });
+   return jobId;
+ }
+diff --git a/convex/scans.ts b/convex/scans.ts
+index 5e9ea9576347fe5e64279a21c7e3a7e78d379cf9..867a29b8c39642340496ab49122b29cc9c1fa4f6 100644
+--- a/convex/scans.ts
++++ b/convex/scans.ts
+@@ -25,7 +25,7 @@ async function enqueueAnalysis(ctx: any, state: any, manual = false, context: an
+     manual ? internal.scans.runManualAnalysis : internal.scans.runPostScanAnalysis,
+     { tenantId: state.tenantId, ...context, analysisRunId });
+   await ctx.db.patch(state._id, { scheduled: true, analysisRunId, analysisFunctionId, analysisClaimed: false,
+-    analysisMode: scan ? "scan" : manual ? "manual" : "automatic", analysisStatus: "queued", analysisError: undefined });
++    analysisMode: scan ? "scan" : manual ? "manual" : "automatic", analysisStatus: "queued", analysisError: undefined, analysisCheckpoint: undefined });
+ }
+ 
+ async function releaseAnalysis(ctx: any, state: any, patch: any = {}, options: { scanFollowUp?: boolean; suppressAutomatic?: boolean } = {}) {
+@@ -33,8 +33,8 @@ async function releaseAnalysis(ctx: any, state: any, patch: any = {}, options: {
+     const job = await ctx.db.system.get(state.analysisFunctionId);
+     if (job?.state.kind === "pending") await ctx.scheduler.cancel(state.analysisFunctionId);
+   }
+-  const next = { ...state, ...patch, scheduled: false, analysisFunctionId: undefined, analysisClaimed: false };
+-  await ctx.db.patch(state._id, { ...patch, scheduled: false, analysisFunctionId: undefined, analysisClaimed: false });
++  const next = { ...state, ...patch, scheduled: false, analysisFunctionId: undefined, analysisClaimed: false, analysisCheckpoint: undefined };
++  await ctx.db.patch(state._id, { ...patch, scheduled: false, analysisFunctionId: undefined, analysisClaimed: false, analysisCheckpoint: undefined });
+   if (options.scanFollowUp || (!options.suppressAutomatic && hasRequestedScanAnalysis(next)))
+     await enqueueAnalysis(ctx, next, true, {}, true);
+   else if (!options.suppressAutomatic && AUTO_ANALYSIS_ENABLED && next.dirtyCount > 0) await enqueueAnalysis(ctx, next);
+@@ -70,18 +70,31 @@ async function finishAnalysis(ctx: any, state: any, success: boolean, generation
+ async function recoverAnalysisOwner(ctx: any, state: any): Promise<{ state: any; active: boolean }> {
+   if (!state?.scheduled) return { state, active: false };
+   const job = state.analysisFunctionId ? await ctx.db.system.get(state.analysisFunctionId) : null;
+-  if (job?.state.kind === "pending" || job?.state.kind === "inProgress") {
++  const expired = state.analysisCheckpoint && state.analysisCheckpoint.deadline <= Date.now();
++  if (!expired && (job?.state.kind === "pending" || job?.state.kind === "inProgress")) {
+     if (job.state.kind !== "pending" || AUTO_ANALYSIS_ENABLED || !job.name.endsWith(":runPostScanAnalysis"))
+       return { state, active: true };
+     await ctx.scheduler.cancel(state.analysisFunctionId);
+-  } else if (((job?.state.kind === "canceled" && state.analysisClaimed) ||
++  } else if (!state.analysisCheckpoint && ((job?.state.kind === "canceled" && state.analysisClaimed) ||
+     (!job && (state.analysisClaimed || !state.analysisFunctionId))) &&
+     state.lastRunAt + ANALYSIS_OWNER_GRACE_MS > Date.now()) {
+     return { state, active: true };
+   }
++  if (expired && job?.state.kind === "pending") await ctx.scheduler.cancel(state.analysisFunctionId);
++  // Durable pages are atomic mutations. Unlike a canceled legacy action they
++  // cannot keep writing after ownership changes, so no hour-long grace is
++  // needed; retire their scratch/fence immediately and retain the cooldown.
++  const checkpoint = state.analysisCheckpoint;
++  if (checkpoint?.workspaceId) {
++    const id = ctx.db.normalizeId("analysisWorkspaces", checkpoint.workspaceId), work = id ? await ctx.db.get(id) : null;
++    if (work?.tenantId === state.tenantId && work.analysisRunId === state.analysisRunId) {
++      await ctx.db.patch(work._id, { status: "discarding" });
++      await ctx.scheduler.runAfter(0, (internal as any).analysisWorkspace.discardWorkspace, { workspaceId: checkpoint.workspaceId });
++    }
++  }
+   const patch = { scheduled: false, analysisFunctionId: undefined, analysisClaimed: false,
+     dirtyCount: !catalogAnalysisIsCurrent(state) ? Math.max(1, state.dirtyCount) : state.dirtyCount,
+-    analysisStatus: "failed" as const, analysisError: "The previous analysis worker stopped before it finished. Run analysis again.",
++    analysisCheckpoint: undefined, analysisStatus: "failed" as const, analysisError: "The previous analysis worker stopped before it finished. Run analysis again.",
+     ...(hasRequestedScanAnalysis(state) ? { scanAnalysisResolvedVersion: state.scanAnalysisRequestVersion } : {}) };
+   await ctx.db.patch(state._id, patch);
+   return { state: { ...state, ...patch }, active: false };
+@@ -90,11 +103,13 @@ async function recoverAnalysisOwner(ctx: any, state: any): Promise<{ state: any;
+ async function analysisStatusForState(ctx: any, state: any) {
+   const current = catalogAnalysisIsCurrent(state);
+   const job = state?.analysisFunctionId ? await ctx.db.system.get(state.analysisFunctionId) : null;
+-  const stopped = state?.scheduled && (job ? ["failed", "canceled", "success"].includes(job.state.kind)
+-    : state.analysisFunctionId || state.lastRunAt + ANALYSIS_OWNER_GRACE_MS <= Date.now());
++  const expired = state?.analysisCheckpoint && state.analysisCheckpoint.deadline <= Date.now();
++  const stopped = state?.scheduled && (expired || (job ? ["failed", "canceled", "success"].includes(job.state.kind)
++    : state.analysisFunctionId || state.lastRunAt + ANALYSIS_OWNER_GRACE_MS <= Date.now()));
+   const status = stopped ? "failed" : state?.scheduled ? state.analysisClaimed ? "running" : "queued"
+     : state?.analysisStatus === "completed" && !current ? "stale" : state?.analysisStatus ?? (current ? "idle" : "stale");
+-  const error = stopped ? "The analysis worker stopped before it finished. Run analysis again."
++  const error = expired ? "Analysis exceeded its two-hour runtime limit. Run analysis again."
++    : stopped ? "The analysis worker stopped before it finished. Run analysis again."
+     : state?.analysisError ?? (status === "stale" ? "The catalog has changed since the last analysis." : null);
+   // A run that stopped after it began rewriting results leaves its fence up.
+   // Say which results stay hidden instead of only repeating the failure.
+@@ -224,11 +239,8 @@ export const runManualAnalysis = internalAction({
+       const captured = await ctx.runMutation(internal.scans.claimManualAnalysisRun, args);
+       if (captured === null) return;
+       generation = captured;
+-      const scope = { tenantId: args.tenantId, maxFiles: MANUAL_ANALYSIS_MAX_FILES,
+-        analysisRunId: args.analysisRunId, generation };
+-      await ctx.runAction(internal.duplicates.runDuplicateDetection, scope);
+-      await ctx.runAction(internal.recommendations.generateRecommendations, scope);
+-      await ctx.runMutation(internal.scans.finishManualAnalysis, { ...args, success: true, catalogGeneration: generation });
++      await ctx.runMutation((internal as any).analysisRunner.begin, { tenantId: args.tenantId,
++        maxFiles: MANUAL_ANALYSIS_MAX_FILES, analysisRunId: args.analysisRunId, generation, automatic: false });
+     } catch (error) {
+       await ctx.runMutation(internal.scans.finishManualAnalysis, { ...args, success: false, error: String(error), catalogGeneration: generation });
+       throw error;
+@@ -237,10 +249,10 @@ export const runManualAnalysis = internalAction({
+ });
+ 
+ export const finishManualAnalysis = internalMutation({
+-  args: { tenantId: v.string(), success: v.boolean(), error: v.optional(v.string()), catalogGeneration: v.optional(v.number()), analysisRunId: v.optional(v.number()) },
++  args: { tenantId: v.string(), success: v.boolean(), error: v.optional(v.string()), catalogGeneration: v.optional(v.number()), analysisRunId: v.optional(v.number()), checkpointToken: v.optional(v.string()) },
+   handler: async (ctx, args) => {
+     const state = await analysisStateForTenant(ctx, args.tenantId);
+-    if (!ownsAnalysisRun(state, args.analysisRunId)) return;
++    if (!ownsAnalysisRun(state, args.analysisRunId) || (state.analysisCheckpoint && state.analysisCheckpoint.token !== args.checkpointToken)) return;
+     const { current, followingUp } = await finishAnalysis(ctx, state, args.success, args.catalogGeneration, args.error);
+     await ctx.db.insert("auditLogs", { tenantId: args.tenantId, action: args.success ? "analysis_complete" : "analysis_failed",
+       entityType: "analysis", message: followingUp ? "The catalog changed during analysis; one bounded follow-up is queued." : args.success
+@@ -447,13 +459,13 @@ export const claimAnalysisRun = internalMutation({
+ });
+ 
+ export const restoreAnalysisAfterFailure = internalMutation({
+-  args: { tenantId: v.string(), claimedDirtyCount: v.number(), analysisRunId: v.optional(v.number()), error: v.optional(v.string()), catalogGeneration: v.optional(v.number()) },
++  args: { tenantId: v.string(), claimedDirtyCount: v.number(), analysisRunId: v.optional(v.number()), error: v.optional(v.string()), catalogGeneration: v.optional(v.number()), checkpointToken: v.optional(v.string()) },
+   handler: async (ctx, args) => {
+     const state = await ctx.db
+       .query("analysisState")
+       .withIndex("by_tenant", (q) => q.eq("tenantId", args.tenantId))
+       .first();
+-    if (!state || !ownsAnalysisRun(state, args.analysisRunId)) return;
++    if (!state || !ownsAnalysisRun(state, args.analysisRunId) || (state.analysisCheckpoint && state.analysisCheckpoint.token !== args.checkpointToken)) return;
+     await finishAnalysis(ctx, state, false, args.catalogGeneration, args.error, { dirtyCount: state.dirtyCount + args.claimedDirtyCount });
+   },
+ });
+@@ -476,15 +488,12 @@ export const runPostScanAnalysis = internalAction({
+     if (!claim.shouldRun) return { success: true };
+ 
+     try {
+-      const scope = { tenantId: args.tenantId, maxFiles: MANUAL_ANALYSIS_MAX_FILES,
+-        analysisRunId: claim.analysisRunId, generation: claim.catalogGeneration };
+-      await ctx.runAction(internal.duplicates.runDuplicateDetection, scope);
+-      await ctx.runAction(internal.recommendations.generateRecommendations, scope);
+-      await ctx.runMutation(internal.scans.recordAnalysisComplete, {
++      await ctx.runMutation((internal as any).analysisRunner.begin, {
+         tenantId: args.tenantId,
+         scanSessionId: args.scanSessionId,
+         machineId: args.machineId,
+-        catalogGeneration: claim.catalogGeneration,
++        generation: claim.catalogGeneration, maxFiles: MANUAL_ANALYSIS_MAX_FILES, automatic: true,
++        claimedDirtyCount: claim.claimedDirtyCount,
+         analysisRunId: claim.analysisRunId,
+       });
+     } catch (err) {
+@@ -508,10 +517,11 @@ export const recordAnalysisComplete = internalMutation({
+     machineId: v.optional(v.string()),
+     catalogGeneration: v.optional(v.number()),
+     analysisRunId: v.optional(v.number()),
++    checkpointToken: v.optional(v.string()),
+   },
+   handler: async (ctx, args) => {
+     const state = await analysisStateForTenant(ctx, args.tenantId || "");
+-    if (!ownsAnalysisRun(state, args.analysisRunId)) return;
++    if (!ownsAnalysisRun(state, args.analysisRunId) || (state.analysisCheckpoint && state.analysisCheckpoint.token !== args.checkpointToken)) return;
+     const { current, followingUp } = await finishAnalysis(ctx, state, true, args.catalogGeneration);
+     await ctx.db.insert("auditLogs", {
+       tenantId: args.tenantId || "",
+diff --git a/convex/schema.ts b/convex/schema.ts
+index d1a91e52bc15dc225274b7c3824b610ce4a09eb2..242b6719162219084c9708747f28fcf8f29f7b29 100644
+--- a/convex/schema.ts
++++ b/convex/schema.ts
+@@ -130,6 +130,14 @@ export default defineSchema({
+     analysisRunId: v.optional(v.number()),
+     analysisFunctionId: v.optional(v.id("_scheduled_functions")),
+     analysisClaimed: v.optional(v.boolean()),
++    // Durable bounded page chain. The token is single-use; the absolute
++    // deadline is fixed once and cannot be renewed by retries or replay.
++    analysisCheckpoint: v.optional(v.object({
++      generation: v.number(), purpose: v.union(v.literal("duplicates"), v.literal("recommendations")),
++      token: v.string(), deadline: v.number(), maxFiles: v.number(), automatic: v.boolean(),
++      workspaceId: v.optional(v.string()), claimedDirtyCount: v.optional(v.number()),
++      scanSessionId: v.optional(v.string()), machineId: v.optional(v.string()),
++    })),
+     resultBuildRunId: v.optional(v.string()),
+     duplicateResultGeneration: v.optional(v.number()),
+     analysisMode: v.optional(v.union(v.literal("manual"), v.literal("scan"), v.literal("automatic"))),

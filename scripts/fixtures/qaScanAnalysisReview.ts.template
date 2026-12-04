@@ -128,3 +128,19 @@ export const scratchCounts = internalQuery({
     return { workspaces: workspaces.length, nonemptyWorkspaces: entries };
   },
 });
+
+// Rendered Activity regression: these metadata-only events are confined to the
+// same exact localhost QA tenant as the real browser/agent integration flow.
+export const queuedScanActivityFixtures = internalMutation({
+  args: { tenantId: v.string() }, handler: async (ctx, args) => {
+    await scope(ctx, args.tenantId);
+    const rows = [
+      { action: "job_approve", entityType: "cleanupJob", message: "Queued scan for 0 file(s)." },
+      { action: "job_complete", entityType: "cleanupJob", message: "Scan completed: 0 files." },
+      { action: "job_approve", entityType: "cleanupJob", message: "Queued quarantine for 2 file(s)." },
+    ];
+    const ids = [];
+    for (const row of rows) ids.push(await ctx.db.insert("auditLogs", { tenantId: args.tenantId, ...row, createdAt: Date.now() }));
+    return ids;
+  },
+});

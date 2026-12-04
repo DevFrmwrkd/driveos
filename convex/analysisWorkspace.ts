@@ -80,10 +80,12 @@ export async function finishPublication(ctx: any, work: any): Promise<void> {
 }
 
 export const startWorkspace = internalMutation({
-  args: { tenantId: v.string(), purpose: v.string(), maxFiles: v.optional(v.number()), analysisRunId: v.optional(v.number()), generation: v.optional(v.number()) },
+  args: { tenantId: v.string(), purpose: v.string(), maxFiles: v.optional(v.number()), analysisRunId: v.optional(v.number()), generation: v.optional(v.number()), checkpointToken: v.optional(v.string()) },
   handler: async (ctx, args): Promise<any> => {
     if (!args.tenantId || !["duplicates", "recommendations"].includes(args.purpose)) throw new ConvexError("Invalid analysis workspace scope.");
     let state = await analysisStateForTenant(ctx, args.tenantId);
+    if (state?.analysisCheckpoint && state.analysisCheckpoint.token !== args.checkpointToken)
+      throw new ConvexError("A durable analysis owner is already active.");
     const generation = args.generation ?? catalogGeneration(state);
     if (generation !== catalogGeneration(state)) throw new ConvexError("The catalog changed before analysis started.");
     if (args.analysisRunId !== undefined && !ownsAnalysisRun(state, args.analysisRunId)) throw new ConvexError("Analysis owner is no longer current.");
@@ -119,12 +121,15 @@ export const startWorkspace = internalMutation({
       await ctx.scheduler.runAfter(0, cleanupReference(), { workspaceId: String(work._id) });
     }
     const now = Date.now();
+    const deadline = state.analysisCheckpoint?.deadline ?? now + WORKSPACE_LIFETIME_MS;
+    if (!Number.isFinite(deadline) || deadline <= now) throw new ConvexError("Analysis exceeded its bounded runtime.");
+    const expiresAt = state.analysisCheckpoint ? deadline + 10 * 60 * 1000 : now + CLEANUP_DELAY_MS;
     const value = { tenantId: args.tenantId, purpose: args.purpose, generation, ...(args.analysisRunId === undefined ? {} : { analysisRunId: args.analysisRunId }),
       owned: Boolean(state.scheduled), ...(state.scheduled && state.analysisFunctionId ? { ownerFunctionId: state.analysisFunctionId } : {}),
       maxFiles: boundedLimit(args.maxFiles), cursor: null, sequence: 0, filesRead: 0,
-      stageBytes: 0, entryCount: 0, phase: "collect", status: "active", deadline: now + WORKSPACE_LIFETIME_MS, expiresAt: now + CLEANUP_DELAY_MS };
+      stageBytes: 0, entryCount: 0, phase: "collect", status: "active", deadline, expiresAt };
     const id = await ctx.db.insert("analysisWorkspaces", value);
-    await ctx.scheduler.runAfter(CLEANUP_DELAY_MS, cleanupReference(), { workspaceId: String(id) });
+    await ctx.scheduler.runAfter(expiresAt - now, cleanupReference(), { workspaceId: String(id), expiredOnly: true });
     return { ...value, _id: id };
   },
 });
@@ -132,11 +137,15 @@ export const startWorkspace = internalMutation({
 // Run-scoped scratch only. An expired/canceled worker can discard its own
 // staging, but can never clear publication fences or delete catalog documents.
 export const discardWorkspace = internalMutation({
-  args: { workspaceId: v.string() },
+  args: { workspaceId: v.string(), expiredOnly: v.optional(v.boolean()) },
   handler: async (ctx, args) => {
     const id = ctx.db.normalizeId("analysisWorkspaces", args.workspaceId);
     const work = id ? await ctx.db.get(id) : null;
     if (!work) return { done: true };
+    if (args.expiredOnly && work.status === "active" && work.expiresAt > Date.now()) {
+      await ctx.scheduler.runAfter(work.expiresAt - Date.now(), cleanupReference(), args);
+      return { done: false };
+    }
     await ctx.db.patch(work._id, { status: "discarding" });
     const page = await ctx.db.query("analysisEntries").withIndex("by_workspace_kind_key", q => q.eq("workspaceId", args.workspaceId))
       .paginate({ cursor: null, numItems: ANALYSIS_PAGE_ROWS, maximumBytesRead: ANALYSIS_PAGE_BYTES });

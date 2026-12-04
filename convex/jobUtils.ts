@@ -1,5 +1,6 @@
 import { ConvexError } from "convex/values";
 import { classifyFile } from "../packages/shared/src/index";
+import { queuedJobMessage } from "./activityMessage";
 
 export const PROTECTED_CLASSES = new Set(["RAW", "EXPORT_FINAL", "PROJECT_FILE", "ADMIN", "ARCHIVE_MANIFEST"]);
 export const CLEANUP_RECOMMENDATION_TYPES = new Set(["delete_cache", "delete_proxies", "remove_duplicate"]);
@@ -57,7 +58,7 @@ export async function insertApprovedJob(ctx: any, input: {
   await ctx.db.insert("auditLogs", {
     tenantId: input.tenantId, machineId: input.machineId, actorId: input.requestedBy,
     action: "job_approve", entityType: "cleanupJob", entityId: jobId,
-    message: `Queued ${input.action} for ${input.fileIds?.length ?? 0} file(s).`, createdAt: now,
+    message: queuedJobMessage(input.action, input.fileIds?.length ?? 0), createdAt: now,
   });
   return jobId;
 }

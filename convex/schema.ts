@@ -130,6 +130,14 @@ export default defineSchema({
     analysisRunId: v.optional(v.number()),
     analysisFunctionId: v.optional(v.id("_scheduled_functions")),
     analysisClaimed: v.optional(v.boolean()),
+    // Durable bounded page chain. The token is single-use; the absolute
+    // deadline is fixed once and cannot be renewed by retries or replay.
+    analysisCheckpoint: v.optional(v.object({
+      generation: v.number(), purpose: v.union(v.literal("duplicates"), v.literal("recommendations")),
+      token: v.string(), deadline: v.number(), maxFiles: v.number(), automatic: v.boolean(),
+      workspaceId: v.optional(v.string()), claimedDirtyCount: v.optional(v.number()),
+      scanSessionId: v.optional(v.string()), machineId: v.optional(v.string()),
+    })),
     resultBuildRunId: v.optional(v.string()),
     // Generation whose duplicate groups are completely published (see
     // duplicateResultsAreCurrent). Cleared when a new group rewrite starts.
