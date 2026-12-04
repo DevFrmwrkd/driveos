@@ -75,6 +75,7 @@ jobs:
       # Run packaging and its native verification gate once. Retrying the whole
       # command repeats deterministic test failures and wastes a full build.
       - name: Build and verify desktop installer
+        timeout-minutes: 25
         run: npm run dist:${{ env.RELEASE_PLATFORM }} --workspace=apps/desktop
         env:
           # electron-builder: don't try to publish; just build artifacts.
