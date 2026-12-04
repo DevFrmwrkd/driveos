@@ -111,6 +111,7 @@ test("overview and lightweight routes never request optional catalogue data", ()
     "settings",
     "cleanup",
     "quarantine",
+    "scans",
   ]) {
     assert.ok(
       Object.values(queryNeeds(route(screen))).every(

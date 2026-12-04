@@ -25,6 +25,7 @@ const groups: { label: string; items: { id: string; label: string; icon: IconNam
     { id: "archive", label: "Archive", icon: "archive" },
   ] },
   { label: "Maintenance", items: [
+    { id: "scans", label: "Scan & Analyze", icon: "refresh" },
     { id: "duplicates", label: "Duplicates", icon: "copy" },
     { id: "cleanup", label: "Cleanup", icon: "broom" },
     { id: "quarantine", label: "Quarantine", icon: "archive" },
@@ -187,9 +188,9 @@ export default function V2Shell({ route, model, onNavigate, onScan, onSignOut, c
             <Icon name="search" size={17} /><span>Search workspace</span><kbd>⌘ / Ctrl K</kbd>
           </button>
           <a className={s.v1Link} href={v1HrefForRoute(route)}>Open V1<Icon name="external" size={14} /></a>
-          <button type="button" className={s.scanButton} aria-label="Scan & analyze" onClick={() => { setMobileOpen(false); onScan(); }}>
+          {route.screen !== "scans" && <button type="button" className={s.scanButton} aria-label="Scan & analyze" onClick={() => { setMobileOpen(false); onScan(); }}>
             <Icon name="refresh" size={16} /><span>Scan &amp; analyze</span>
-          </button>
+          </button>}
         </div>
       </header>
       <AgentUpdateNotice />

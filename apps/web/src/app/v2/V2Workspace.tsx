@@ -7,6 +7,7 @@ import { useAuthActions } from "@convex-dev/auth/react";
 import { api } from "@/convexApi";
 import { DB } from "@/data";
 import { useToast } from "@/components/components";
+import { ScanTrackerScreen } from "@/components/scan-tracker";
 import DashboardDraft from "../dashboard-draft/DashboardDraft";
 import V2Shell from "./V2Shell";
 import { makeDashboardModel, type DashboardModel } from "./live-model";
@@ -259,29 +260,13 @@ export default function V2Workspace({
           throw new Error(
             "The selected drives changed. Refresh and try again.",
           );
-        let queued = 0;
-        const failures: string[] = [];
-        for (const id of selected) {
-          if (!mounted.current) break;
-          try {
-            queued += (await queueScan({ driveId: id })).queued;
-          } catch (error) {
-            failures.push(
-              `${known.get(id)?.name || "Drive"}: ${errorText(error)}`,
-            );
-          }
-        }
-        if (!queued && failures.length) throw new Error(failures.join(" "));
-        return (
-          (queued
-            ? `${queued} drive scan request${queued === 1 ? "" : "s"} queued. The owning agents will pick them up.`
-            : "No new requests were queued. Existing requests may already be waiting or running.") +
-          (failures.length
-            ? " Some requests failed: " + failures.join(" ")
-            : "")
-        );
+        const { queued } = await queueScan({ driveIds: selected });
+        if (mounted.current) go("scans");
+        return queued
+          ? `${queued} drive scan request${queued === 1 ? "" : "s"} queued. Follow progress in Scan & Analyze.`
+          : "No new requests were queued. Existing requests may already be waiting or running. Follow their progress in Scan & Analyze.";
       }),
-    [perform, model, queueScan],
+    [perform, model, queueScan, go],
   );
   const requestAnalysis = useCallback(
     async () =>
@@ -363,7 +348,21 @@ export default function V2Workspace({
         route={route}
         core={core}
       >
-        {route.screen === "overview" ? (
+        {route.screen === "scans" ? (
+          <ScanTrackerScreen
+            tenantId={tenantId}
+            drives={drives || []}
+            agents={agents || []}
+            jobs={jobs || []}
+            scans={scans || []}
+            analysis={analysis}
+            canRequest={canRequest}
+            busy={busy}
+            onRequestScan={() => legacyScan()}
+            onRequestAnalysis={requestAnalysis}
+            onNavigate={go}
+          />
+        ) : route.screen === "overview" ? (
           <DashboardDraft
             embedded
             onNavigate={go}

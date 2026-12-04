@@ -35,6 +35,7 @@ export async function quarantineMachine(ctx: any, item: any, tenantId: string) {
 
 export async function insertApprovedJob(ctx: any, input: {
   tenantId: string; machineId: string; requestedBy: string; approvedBy?: string; action: string;
+  scanBatchId?: string; scanBatchSize?: number;
   fileIds?: string[]; bytes?: number; result?: any; recommendationId?: string;
   rollbackUntil?: number; purgeAfter?: boolean;
 }) {
@@ -45,6 +46,7 @@ export async function insertApprovedJob(ctx: any, input: {
   const now = Date.now();
   const jobId = await ctx.db.insert("cleanupJobs", {
     tenantId: input.tenantId, machineId: input.machineId, requestedBy: input.requestedBy,
+    ...(input.action === "scan" && input.scanBatchId ? { scanBatchId: input.scanBatchId, scanBatchSize: input.scanBatchSize } : {}),
     approvedBy: input.approvedBy ?? input.requestedBy, action: input.action, status: "approved",
     leaseRequired: true,
     affectedFileIds: input.fileIds ?? [], affectedBytes: input.bytes ?? 0,

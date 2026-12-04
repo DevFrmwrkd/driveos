@@ -313,6 +313,11 @@ export default defineSchema({
     recommendationId: v.optional(v.string()),
     machineId: v.optional(v.string()),
     requestedBy: v.string(), // teamMember ID
+    // Server-owned grouping for one dashboard Scan & Analyze request. The
+    // expected size prevents a bounded history window from looking complete
+    // when some drive jobs in the same batch are no longer included.
+    scanBatchId: v.optional(v.string()),
+    scanBatchSize: v.optional(v.number()),
     approvedBy: v.optional(v.string()), // teamMember ID
     action: v.string(), // "quarantine" | "restore" | "generate_manifest" | "create_folder_structure" | "mark_ignored"
     status: v.string(), // "draft" | "pending_approval" | "approved" | "queued" | "running" | "completed" | "failed" | "cancelled"

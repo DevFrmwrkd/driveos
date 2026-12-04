@@ -3,7 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { cleanLocalEnvironment, prepareWorkingBackend, verifyAnonymousConfiguration } from "./run-local-scan-analysis.mjs";
+import vm from "node:vm";
+import ts from "typescript";
+import { cleanLocalEnvironment, prepareWorkingBackend, verifyAnonymousConfiguration, resolveFunctionalScript } from "./run-local-scan-analysis.mjs";
 import { selectAgentExecution, runTestAgent } from "./lib/agent-test-runtime.mjs";
 
 test("the local runner removes hosted selection, inherited test targets and external email credentials", () => {
@@ -50,6 +52,64 @@ test("anonymous verification rejects hosted configuration, incorrect ports and a
   assert.throws(() => verifyAnonymousConfiguration(config, env.replace("anonymous:anonymous-agent", "prod:synthetic")));
   assert.throws(() => verifyAnonymousConfiguration(config, env.replace("http://127.0.0.1:3260", "https://synthetic.convex.cloud")));
   assert.throws(() => verifyAnonymousConfiguration(config, env.replace("http://127.0.0.1:3261", "http://127.0.0.1:9999")));
+});
+
+test("the functional harness selection rejects paths and links outside its script directory", t => {
+  const area = fs.mkdtempSync(path.join(os.tmpdir(), "driveos-functional-script-test-"));
+  const scripts = path.join(area, "scripts"); fs.mkdirSync(scripts);
+  const selected = path.join(scripts, "tracker.mjs"), outside = path.join(area, "outside.mjs"), wrongType = path.join(scripts, "wrong.txt");
+  fs.writeFileSync(selected, "// owned functional harness\n"); fs.writeFileSync(outside, "// external harness\n"); fs.writeFileSync(wrongType, "// wrong file type\n");
+  t.after(() => {
+    const resolved = fs.realpathSync(area);
+    assert.equal(path.dirname(resolved), fs.realpathSync(os.tmpdir()));
+    assert.ok(path.basename(resolved).startsWith("driveos-functional-script-test-"));
+    fs.rmSync(resolved, { recursive: true, force: true });
+  });
+  assert.equal(resolveFunctionalScript(selected, scripts), fs.realpathSync(selected));
+  for (const invalid of ["tracker.mjs", outside, scripts, wrongType, path.join(scripts, "missing.mjs")])
+    assert.throws(() => resolveFunctionalScript(invalid, scripts));
+  // Directory junctions work without Windows developer-mode symlink privileges.
+  const linked = path.join(scripts, "external");
+  fs.symlinkSync(area, linked, process.platform === "win32" ? "junction" : "dir");
+  assert.throws(() => resolveFunctionalScript(path.join(linked, "outside.mjs"), scripts), /inside/);
+});
+
+test("the disposable tracker interruption helper cancels only its unclaimed pending QA owner", async t => {
+  const source = fs.readFileSync(new URL("./fixtures/qaScanAnalysisReview.ts.template", import.meta.url), "utf8");
+  function fixture(overrides = {}) {
+    const exports = {}, canceled = [];
+    const state = { _id: "analysis-state", scheduled: true, analysisClaimed: false, analysisRunId: 4, analysisFunctionId: "scheduled-owner", ...overrides.state };
+    const scheduled = { name: "scans:runManualAnalysis", state: { kind: "pending" }, ...overrides.scheduled };
+    const environment = { CONVEX_CLOUD_URL: "http://127.0.0.1:3260", CONVEX_SITE_URL: "http://127.0.0.1:3261", ...overrides.environment };
+    const schema = new Proxy({}, { get: () => () => ({}) });
+    vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, {
+      exports, process: { env: environment }, URL, require(name) {
+        if (name === "convex/values") return { v: schema };
+        if (name === "./_generated/server") return { internalMutation: value => value, internalQuery: value => value };
+        if (name === "./_generated/api") return { internal: { scans: { runManualAnalysis: "scans:runManualAnalysis" } } };
+        throw new Error("Unexpected QA helper dependency " + name);
+      },
+    });
+    const ctx = { db: {
+      normalizeId: (table, id) => table === "tenants" && id === "qa-tenant" ? id : null,
+      get: async () => ({ name: overrides.tenantName ?? "DriveOS Scan Analysis QA" }),
+      query: table => { assert.equal(table, "analysisState"); return { withIndex: () => ({ first: async () => state }) }; },
+      system: { get: async id => { assert.equal(id, state.analysisFunctionId); return scheduled; } },
+      patch() { throw new Error("Interrupting a pending owner must not forge analysis state"); },
+    }, scheduler: { cancel: async id => canceled.push(id) } };
+    return { invoke: analysisRunId => exports.cancelPendingRun.handler(ctx, { tenantId: "qa-tenant", analysisRunId }), canceled };
+  }
+  const owned = fixture(); assert.equal((await owned.invoke(4)).canceled, true); assert.deepEqual(owned.canceled, ["scheduled-owner"]);
+  for (const [name, overrides, run] of [
+    ["hosted cloud URL", { environment: { CONVEX_CLOUD_URL: "https://synthetic.convex.cloud" } }, 4],
+    ["hosted site URL", { environment: { CONVEX_SITE_URL: "https://synthetic.convex.site" } }, 4],
+    ["non-QA tenant", { tenantName: "Real workspace" }, 4],
+    ["different run", {}, 5],
+    ["claimed worker", { state: { analysisClaimed: true } }, 4],
+    ["inactive state", { state: { scheduled: false } }, 4],
+    ["running worker", { scheduled: { state: { kind: "inProgress" } } }, 4],
+    ["unrelated function", { scheduled: { name: "scans:runPostScanAnalysis" } }, 4],
+  ]) await t.test(name, async () => { const unsafe = fixture(overrides); await assert.rejects(unsafe.invoke(run)); assert.deepEqual(unsafe.canceled, []); });
 });
 
 test("preparation copies current working sources and only disposable QA fixtures without linked environments", t => {

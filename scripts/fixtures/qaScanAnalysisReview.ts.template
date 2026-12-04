@@ -40,6 +40,18 @@ export const expeditePendingRun = internalMutation({ args: { tenantId: v.string(
   return { expedited: true, originalScheduledTime: scheduled.scheduledTime };
 } });
 
+// Deterministic worker-interruption coverage for the live scan tracker. Leave
+// the state untouched: the public status must detect the canceled real owner.
+export const cancelPendingRun = internalMutation({ args: { tenantId: v.string(), analysisRunId: v.number() }, handler: async (ctx, args) => {
+  const state = await scope(ctx, args.tenantId);
+  const scheduled: any = state.analysisFunctionId ? await ctx.db.system.get(state.analysisFunctionId) : null;
+  if (!state.scheduled || state.analysisClaimed || state.analysisRunId !== args.analysisRunId ||
+      scheduled?.state.kind !== "pending" || !scheduled.name.endsWith(":runManualAnalysis"))
+    throw new Error("Expected this QA tenant's unclaimed pending explicit analysis");
+  await ctx.scheduler.cancel(state.analysisFunctionId);
+  return { canceled: true, analysisRunId: state.analysisRunId };
+} });
+
 // Long metadata proves analysis does not retain full file records in the 64 MB
 // Convex JS isolate. These are synthetic database rows, never real media.
 export const seedMemoryPage = internalMutation({

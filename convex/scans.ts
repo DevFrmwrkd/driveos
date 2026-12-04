@@ -308,6 +308,36 @@ export const list = query({
   },
 });
 
+// A selected batch may contain more than the recent 50 scan receipts. Fetch
+// only receipts referenced by visible, tenant-owned scan jobs so the tracker
+// can verify them without paging the catalog or exposing arbitrary sessions.
+export const receiptsForJobs = query({
+  args: { jobIds: v.array(v.string()) },
+  handler: async (ctx, args) => {
+    const { tenantId } = await requireMember(ctx);
+    if (args.jobIds.length > 200) throw new ConvexError("Scan tracking supports up to 200 visible requests.");
+    const receipts = [];
+    const seen = new Set<string>();
+    for (const rawId of new Set(args.jobIds)) {
+      const jobId = ctx.db.normalizeId("cleanupJobs", rawId);
+      const job = jobId ? await ctx.db.get(jobId) : null;
+      if (!job || job.tenantId !== tenantId || job.action !== "scan" || !job.machineId || !job.result?.driveId) continue;
+      const sessionId = job.result.sessionId ?? job.result.scanSessionId;
+      if (typeof sessionId !== "string" || seen.has(sessionId) ||
+          (job.result.sessionId && job.result.scanSessionId && job.result.sessionId !== job.result.scanSessionId)) continue;
+      const id = ctx.db.normalizeId("scanSessions", sessionId);
+      const scan = id ? await ctx.db.get(id) : null;
+      if (!scan || scan.tenantId !== tenantId || scan.machineId !== job.machineId || scan.driveId !== job.result.driveId ||
+          scan.startedAt < job.createdAt) continue;
+      seen.add(sessionId);
+      receipts.push({ _id: scan._id, tenantId: scan.tenantId, machineId: scan.machineId, driveId: scan.driveId,
+        startedAt: scan.startedAt, completedAt: scan.completedAt, status: scan.status, filesScanned: scan.filesScanned,
+        errorsCount: scan.errorsCount, agentVersion: scan.agentVersion, analysisRequested: scan.analysisRequested });
+    }
+    return receipts;
+  },
+});
+
 // Agent-only (internal): open a scan session in the agent's tenant.
 export const start = internalMutation({
   args: {

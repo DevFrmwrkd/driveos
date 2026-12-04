@@ -4,6 +4,7 @@ export const V2_SCREENS = [
   "drive",
   "projects",
   "project",
+  "scans",
   "duplicates",
   "cleanup",
   "quarantine",

@@ -1,0 +1,62 @@
+# Scan tracker verification
+
+The tracker is in the web dashboard under **Maintenance → Scan & Analyze** in both dashboard versions. The desktop agent continues reporting its existing scan receipts and leased jobs; this change does not require a new agent protocol or installer release. Agents older than 1.2.5 are identified separately because they lack the current one-click and busy-scan fixes.
+
+## Local end-to-end command
+
+Requires the repository's locked dependencies and an already installed Playwright headless Chromium cache. The harness does not download a browser or use an existing personal browser profile.
+
+```sh
+npm run build --workspace=packages/shared
+npm run build --workspace=apps/agent
+node scripts/test-local-scan-tracker.mjs
+```
+
+The command creates a fresh anonymous Convex backend on `127.0.0.1:3260` and its HTTP site on `127.0.0.1:3261`. It copies the current working sources into a disposable app outside the checkout, removes inherited hosted-deployment configuration, and creates synthetic accounts, agents, and media folders. It refuses occupied backend ports rather than stopping an existing service. All browser requests stay on loopback; the browser uses a new private test profile and ephemeral local authentication.
+
+The real tracker React component and its subscriptions are bundled into a temporary browser fixture. A browser click invokes the actual authenticated scan mutation, the real agent scans the synthetic files through the HTTP API, scheduled analysis publishes results, and subscriptions update the tracker. The fixture can open the actual Cleanup screen. Remote font imports are removed only from the temporary CSS bundle to keep browser traffic on loopback. This verifies the feature across UI, API, agent, and backend; the production Next.js build and route tests separately cover integration into both application shells.
+
+## Verified scenarios
+
+The functional suite includes the existing 17 scan/analysis regressions and additional tracker checks, for **33 passing checks**:
+
+- A real browser click creates one batch for two drives, with the expected batch size retained on each job.
+- A busy real agent leaves the batch approved and waiting, without claiming/failing jobs or changing files.
+- Real completion receipts and current verified analysis produce successful tracking, confirmed counts, duplicate groups, and cleanup candidates.
+- Opening Cleanup shows the actual review screen without granting file-operation approval.
+- Canceling this synthetic tenant's unclaimed pending analysis worker produces the real public stopped-worker error. A clean agent retry and scheduled analysis recover verified results.
+- A multi-owner batch stays incomplete while another machine is waiting. A disconnected owning drive remains visible after a different drive succeeds. A matching clean retry resolves the failure, while earlier attempts stay in history.
+- An unclosed HTTP scan receipt with initialized counters remains completion-unconfirmed. Advancing the fixture's display clock tests aging last-seen evidence without pretending the receipt proves active scanning.
+- The local **Check desktop app** guide is available beside an earlier successful attempt when a newer desktop report is unfinished. Opening it instructs the operator to check the owning app and creates no scan job.
+- The actual subscribed component fits desktop, 390px, and 320px layouts without horizontal overflow or browser errors. Desktop and mobile screenshots were visually reviewed.
+- Another authenticated tenant cannot read the tracked jobs or sessions, or queue a selected drive from the tested workspace.
+- A separate real scan containing only unique protected media succeeds with zero duplicate groups and zero cleanup recommendations. Successful analysis does not depend on finding cleanup work.
+- After 51 metadata-only HTTP receipts push a successful linked receipt outside the newest-50 window, the real wrapper retrieves it with the bounded authenticated lookup and still verifies the attempt. The response omits root paths; another tenant receives no receipt, and a 201-ID request is rejected.
+- Controlled metadata-only requests exercise the actual authenticated job-lease protocol. A current lease shows scanning; advancing the display clock beyond its deadline shows completion-unconfirmed without turning initialized counters into a zero-file result.
+
+The retained baseline also verifies automatic classification, explicit analysis requests, unchanged-scan reuse, cooldown scheduling, rejected malformed/foreign requests, partial-scan behavior, background scan-only behavior, pause/resume, recommendation invalidation, and physical quarantine/restore/permanent deletion only after explicit approval of synthetic files.
+
+## Test harness safeguards
+
+`scripts/local-scan-analysis-runner.test.mjs` includes 14 passing assertions/subtests covering environment isolation, anonymous configuration, source copying, explicit agent runtime selection, functional-script path confinement, and interruption-helper guards. The interruption helper refuses hosted URLs, non-QA tenants, a different run, a claimed or running worker, an inactive state, and an unrelated scheduler function. Canceling a pending owner does not forge analysis-state fields.
+
+The existing bounded-memory analysis check passed after the functional suite: 6,000 synthetic unique hashes with 104,880,000 bytes of full metadata, a bounded 4,000-file recommendation, budget-failure preservation, and eventual scratch cleanup. The final December 4 run reported zero remaining workspaces and entries, and all owned process trees stopped.
+
+## Regression and build results
+
+- `npm test`: 588 passed, zero failures or skips (20 shared, 155 agent, 413 backend/web/script assertions and subtests).
+- New tracker coverage includes 31 model, 14 backend, and 20 UI interaction tests, with the runner/fixture guards above also in the normal regression command.
+- `npx tsc -p convex/tsconfig.json --noEmit`: passed.
+- `npm run build --workspace=apps/web -- --webpack`: passed, including the dashboard TypeScript check and both application routes. The default local Turbopack build rejected the dependency junction pointing to a sibling checkout, so the production build used Webpack. This PR does not change bundler configuration; CI installs normal dependencies.
+- Route coverage includes the new `#scans` deep link and Maintenance navigation, and removal of the redundant global scan action on that page.
+- Expensive GitHub Actions regression jobs now skip draft PRs. Marking a PR ready for review triggers the normal checks; main pushes and manual validation retain their existing behavior.
+
+## Future rollout order
+
+Deploy the backend before the dashboard: the UI uses the new selected-drive argument and the bounded `scans.receiptsForJobs` query. The schema additions are optional scan-job metadata; existing records and agents remain compatible. No new index, catalog migration, or installer release is needed for the tracker. This work does not perform either deployment.
+
+## Evidence and limitations
+
+Each run prints an `evidence/summary.json` path. Its `functionalEvidence` directory contains the detailed result list, redacted CLI/browser logs, and screenshots for waiting, success, analysis interruption, multi-owner work, recovery, unconfirmed receipts, mobile layouts, zero findings, older linked receipts, and current/expired leases. The parent summary records whether its owned process trees and listeners stopped.
+
+This verification uses the built Windows agent CLI and an owned headless Chromium on Windows. It does not claim new native macOS/Linux installer validation. No production scan, production export, deployment, or production-record deletion is part of this command.
