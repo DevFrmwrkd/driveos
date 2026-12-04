@@ -29,10 +29,10 @@ export function FileLocationActions({ location, toast, backendUrl = process.env.
   return <div className={s.locationActions}>
     <p className={s.context}>Computer: <strong>{context.computerName}</strong> · Drive: <strong>{context.driveName}</strong></p>
     <div className={s.actions}>
-      {href && <a href={href} onClick={() => setNotice("Continue in the DriveOS desktop app. If no app opens, install a release with folder-opening support, then try again.")}>{context.label}</a>}
+      {href && <a href={href} onClick={() => setNotice("Continue in the DriveOS desktop app. If no app opens, install DriveOS 1.2.6 or later, then try again.")}>{context.label}</a>}
       <button type="button" disabled={!copyable} onClick={copy}>Copy path</button>
     </div>
-    <p className={s.hint}>{!href && context.local && "Folder opening is unavailable for this location. "}{context.explanation}{href && " Requires an updated DriveOS desktop app with folder-opening support."}</p>
+    <p className={s.hint}>{!href && context.local && "Folder opening is unavailable for this location. "}{context.explanation}{href && " Requires DriveOS 1.2.6 or later on this computer."}</p>
     {notice && <p className={s.notice} role="status">{notice}</p>}
   </div>;
 }

@@ -3,3 +3,4 @@
 rollouts/catalog-index-only/index-only.patch text eol=lf -whitespace
 rollouts/catalog-analysis-memory/analysis-memory.patch text eol=lf -whitespace
 rollouts/catalog-analysis-memory/*.json text eol=lf
+rollouts/scan-tracker/scan-tracker.patch text eol=lf -whitespace

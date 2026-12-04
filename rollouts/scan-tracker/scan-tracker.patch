@@ -1,0 +1,360 @@
+diff --git a/convex/activityFailure.ts b/convex/activityFailure.ts
+new file mode 100644
+index 0000000..8e5b621
+--- /dev/null
++++ b/convex/activityFailure.ts
+@@ -0,0 +1,83 @@
++/** Bounded, display-only failure metadata. Never serialize a job's whole result. */
++export type ActivityFailureSnapshot = {
++  operation: string;
++  reason: string | null;
++  jobId: string;
++  machineId: string;
++  driveId?: string;
++};
++export type ActivityFailure = {
++  operation: string;
++  reason: string | null;
++  source: "snapshot" | "job" | "unavailable";
++  jobId?: string;
++  machineId?: string;
++  driveId?: string;
++};
++
++const object = (value: unknown): Record<string, unknown> | null =>
++  value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
++const identifier = (value: unknown): string | undefined =>
++  typeof value === "string" && value.length > 0 && value.length <= 256 && !/[\s\u0000-\u001f\u007f]/.test(value) ? value : undefined;
++const operation = (value: unknown): string =>
++  typeof value === "string" && /^[a-z][a-z0-9_]{0,79}$/.test(value) ? value : "unknown";
++
++export function safeFailureReason(value: unknown): string | null {
++  if (typeof value !== "string" || !value.trim()) return null;
++  // Cap work before regex processing. Output is bounded independently below.
++  let text = value.slice(0, 16_384).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ");
++  text = text
++    .replace(/-----BEGIN(?: [A-Z]+)* PRIVATE KEY-----[\s\S]*?(?:-----END(?: [A-Z]+)* PRIVATE KEY-----|$)/g, "[redacted private key]")
++    .replace(/\b(Bearer|Basic|Convex)\s+[^\s"'<>]+/gi, "$1 [redacted]")
++    .replace(/(\b(?:authorization|password|passwd|secret|client[_-]?secret|private[_-]?key|token|session[_-]?token|access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?key|admin[_-]?key|claim[_-]?token|cookie)\b["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, "$1[redacted]")
++    // The input cap may cut a very long JWT before its third segment. Redact
++    // the JWT-like prefix too, rather than leaking its first 2 KiB on output.
++    .replace(/\beyJ[A-Za-z0-9_.-]+/g, "[redacted]")
++    .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b/g, "[redacted]")
++    .replace(/\b[a-f0-9]{64}\b/gi, "[redacted]")
++    .replace(/(https?:\/\/)[^\s/@]+@/gi, "$1[redacted]@")
++    .replace(/([?&][^\s=&#"'<>]{1,80}=)[^\s&#"'<>]*/g, "$1[redacted]");
++  return text.trim().slice(0, 2000) || null;
++}
++
++/** Capture the terminal event's reason while preserving the authorized inputs. */
++export function makeActivityFailureSnapshot(jobValue: unknown, resultValue: unknown): ActivityFailureSnapshot | null {
++  const job = object(jobValue), result = object(resultValue);
++  const jobId = identifier(job?._id), machineId = identifier(job?.machineId);
++  if (!jobId || !machineId) return null;
++  const original = object(job?.result), driveId = identifier(original?.driveId);
++  return { operation: operation(job?.action), reason: safeFailureReason(result?.error), jobId, machineId,
++    ...(driveId ? { driveId } : {}) };
++}
++
++export function isJobFailureEvent(value: unknown): boolean {
++  const event = object(value);
++  return event?.action === "job_failed" && event.entityType === "cleanupJob";
++}
++
++/** Only the server-owned top-level field is a snapshot; public metadata is not. */
++export function activityFailureForEvent(eventValue: unknown, jobValue?: unknown): ActivityFailure | undefined {
++  const event = object(eventValue);
++  if (!event || !isJobFailureEvent(event)) return undefined;
++  const jobId = identifier(event.entityId), machineId = identifier(event.machineId);
++  const snapshot = object(event.failure);
++  const reportedOperation = typeof event.message === "string" ? /^Agent ([a-z][a-z0-9_]{0,79}) job failed\.$/.exec(event.message)?.[1] : undefined;
++  if (snapshot && jobId && machineId && snapshot.jobId === jobId && snapshot.machineId === machineId &&
++      (!reportedOperation || snapshot.operation === reportedOperation)) {
++    const driveId = identifier(snapshot.driveId);
++    return { operation: operation(snapshot.operation), reason: safeFailureReason(snapshot.reason), source: "snapshot",
++      jobId, machineId, ...(driveId ? { driveId } : {}) };
++  }
++  const job = object(jobValue);
++  // A newer retry's outcome must never explain a different historical event.
++  if (job && jobId && machineId && job._id === jobId && job.machineId === machineId &&
++      job.tenantId === event.tenantId && job.status === "failed" &&
++      typeof event.createdAt === "number" && Number.isFinite(event.createdAt) && event.createdAt > 0 &&
++      job.updatedAt === event.createdAt) {
++    const result = object(job.result), driveId = identifier(result?.driveId);
++    return { operation: operation(job.action), reason: safeFailureReason(result?.error), source: "job",
++      jobId, machineId, ...(driveId ? { driveId } : {}) };
++  }
++  return { operation: operation(reportedOperation), reason: null, source: "unavailable",
++    ...(jobId ? { jobId } : {}), ...(machineId ? { machineId } : {}) };
++}
+diff --git a/convex/audit.ts b/convex/audit.ts
+index 1750d4a..3480ae9 100644
+--- a/convex/audit.ts
++++ b/convex/audit.ts
+@@ -1,16 +1,51 @@
+ import { v } from "convex/values";
+ import { mutation, query } from "./_generated/server";
+ import { requireMember } from "./access";
++import { activityFailureForEvent, isJobFailureEvent } from "./activityFailure";
++
++const MAX_LEGACY_FAILURE_LOOKUPS = 8;
+ 
+ export const list = query({
+   args: {},
+   handler: async (ctx) => {
+     const { tenantId } = await requireMember(ctx);
+-    return await ctx.db
++    const result = await ctx.db
+       .query("auditLogs")
+       .withIndex("by_tenant_createdAt", (q) => q.eq("tenantId", tenantId))
+       .order("desc")
+-      .take(100);
++      .paginate({ numItems: 100, cursor: null, maximumRowsRead: 100, maximumBytesRead: 1_048_576 });
++    // Legacy job documents can approach 1 MiB. Keep these point reads inside
++    // the transaction budget instead of loading 100 arbitrary job results.
++    const legacy = new Map<string, any>();
++    const events = [];
++    for (const event of result.page) {
++      let failure = activityFailureForEvent(event);
++      if (failure?.source === "unavailable" && isJobFailureEvent(event) && event.entityId && event.machineId) {
++        const id = ctx.db.normalizeId("cleanupJobs", event.entityId);
++        if (id && !legacy.has(id) && legacy.size < MAX_LEGACY_FAILURE_LOOKUPS) legacy.set(id, await ctx.db.get(id));
++        const job = id ? legacy.get(id) : null;
++        if (job?.tenantId === tenantId) failure = activityFailureForEvent(event, job);
++      }
++      events.push(failure ? { ...event, failure } : event);
++    }
++    return events;
++  },
++});
++
++// Fetch one older event's reason only when the user opens its details. This
++// avoids expanding the feed's legacy read budget or returning a whole job.
++export const failureDetails = query({
++  args: { eventId: v.string() },
++  handler: async (ctx, args) => {
++    const { tenantId } = await requireMember(ctx);
++    const id = ctx.db.normalizeId("auditLogs", args.eventId);
++    const event = id ? await ctx.db.get(id) : null;
++    if (!event || event.tenantId !== tenantId || !isJobFailureEvent(event)) return null;
++    const known = activityFailureForEvent(event);
++    if (known?.source === "snapshot") return known;
++    const jobId = event.entityId ? ctx.db.normalizeId("cleanupJobs", event.entityId) : null;
++    const job = jobId ? await ctx.db.get(jobId) : null;
++    return activityFailureForEvent(event, job?.tenantId === tenantId ? job : undefined) ?? null;
+   },
+ });
+ 
+diff --git a/convex/cleanup.ts b/convex/cleanup.ts
+index 95800d3..992d30d 100644
+--- a/convex/cleanup.ts
++++ b/convex/cleanup.ts
+@@ -11,4 +11,5 @@
+ import { analysisStateForTenant, publicationInProgress } from "./catalogAnalysis";
++import { makeActivityFailureSnapshot } from "./activityFailure";
+ 
+ const EDITORS = ["admin", "producer", "editor", "assistant_editor"];
+ const ACTIVE_QUARANTINE = new Set(["quarantined", "pending_restore", "pending_purge"]);
+@@ -787,7 +788,8 @@ export const updateJobStatus = internalMutation({ args: {
+       }
+     }
+   }
++  const failure = args.status === "failed" ? makeActivityFailureSnapshot(job, result) : null;
+   await ctx.db.insert("auditLogs", { tenantId, machineId: job.machineId, action: `job_${args.status}`, entityType: "cleanupJob", entityId: job._id,
+-    message: `Agent ${job.action} job ${args.status}.`, createdAt: now });
++    message: `Agent ${job.action} job ${args.status}.`, ...(failure ? { failure } : {}), createdAt: now });
+   return { claimed: true, claimToken: lease.patch.claimToken ?? job.claimToken, leaseExpiresAt: lease.patch.leaseExpiresAt };
+ }});
+diff --git a/convex/drives.ts b/convex/drives.ts
+index 40b19cf..0cc08a0 100644
+--- a/convex/drives.ts
++++ b/convex/drives.ts
+@@ -98,29 +98,54 @@ export const list = query({
+ });
+ 
+ export const requestScan = mutation({
+-  args: { driveId: v.optional(v.string()) },
++  args: { driveId: v.optional(v.string()), driveIds: v.optional(v.array(v.string())) },
+   handler: async (ctx, args) => {
+     const member = await requireRole(ctx, ["admin", "producer", "editor", "assistant_editor"]);
++    if (args.driveIds !== undefined) {
++      if (args.driveId !== undefined) throw new ConvexError("Choose either one drive or a selected set of drives.");
++      if (!args.driveIds.length || args.driveIds.length > 100) throw new ConvexError("Select between 1 and 100 drives per scan request.");
++      if (new Set(args.driveIds).size !== args.driveIds.length) throw new ConvexError("Select each drive only once.");
++    }
+     const all = await ctx.db.query("drives").withIndex("by_tenant", q => q.eq("tenantId", member.tenantId)).collect();
+-    const drives = args.driveId ? all.filter(d => String(d._id) === args.driveId) : all;
++    const selectedIds = args.driveIds ? new Set(args.driveIds) : null;
++    const drives = selectedIds ? all.filter(d => selectedIds.has(String(d._id))) : args.driveId ? all.filter(d => String(d._id) === args.driveId) : all;
+     if (args.driveId && !drives.length) throw new ConvexError("Unknown drive.");
++    if (selectedIds && drives.length !== selectedIds.size) throw new ConvexError("A selected drive is no longer available in this workspace.");
+     const active = await ctx.db.query("cleanupJobs").withIndex("by_tenant", q => q.eq("tenantId", member.tenantId)).order("desc").take(200);
+-    const jobIds = [];
++    const pending = [];
+     for (const drive of drives) {
+-      if (!drive.machineId || drive.tier === "cloud") continue;
++      if (!drive.machineId || drive.tier === "cloud") {
++        if (selectedIds) throw new ConvexError("Every selected drive must be a local drive linked to an agent.");
++        continue;
++      }
+       const mid = ctx.db.normalizeId("machines", drive.machineId);
+       const machine = mid ? inTenant(await ctx.db.get(mid), member.tenantId) : null;
+-      if (!machine) continue;
++      if (!machine) {
++        if (selectedIds) throw new ConvexError("A selected drive has no linked agent in this workspace.");
++        continue;
++      }
+       const existing = active.find(j => j.action === "scan" && j.result?.driveId === String(drive._id) && ["approved", "queued", "running"].includes(j.status));
+       if (existing) continue;
+-      jobIds.push(await insertApprovedJob(ctx, {
+-        tenantId: member.tenantId, machineId: String(machine._id), requestedBy: member.email,
+-        action: "scan", result: { rootPath: drive.mountPath, driveId: String(drive._id), analyzeAfterScan: true },
+-      }));
++      pending.push({ drive, machine });
+     }
++    // The all-drive form must obey the same batch bound as an explicit set.
++    // Otherwise one request can exceed the bounded tracker feed permanently.
++    // Validate the complete plan before inserting any jobs or audit records.
++    if (pending.length > 100)
++      throw new ConvexError("Select up to 100 local drives per scan request. Use the drive list to scan a smaller set.");
++    // One invocation is one attempt, even when its jobs span multiple machines
++    // or share a creation timestamp with another request. Existing live jobs
++    // keep their original batch and are never silently counted in this one.
++    const scanBatchId = pending.length ? crypto.randomUUID() : undefined;
++    const jobIds = [];
++    for (const { drive, machine } of pending) jobIds.push(await insertApprovedJob(ctx, {
++      tenantId: member.tenantId, machineId: String(machine._id), requestedBy: member.email,
++      action: "scan", scanBatchId, scanBatchSize: pending.length,
++      result: { rootPath: drive.mountPath, driveId: String(drive._id), analyzeAfterScan: true },
++    }));
+     if (!jobIds.length && !active.some(j => j.action === "scan" && ["approved", "queued", "running"].includes(j.status)))
+       throw new ConvexError("No connected local drive can receive a scan. Add a drive in the local agent first.");
+-    return { queued: jobIds.length, jobIds };
++    return { queued: jobIds.length, jobIds, ...(scanBatchId ? { scanBatchId, scanBatchSize: jobIds.length } : {}) };
+   },
+ });
+ 
+diff --git a/convex/duplicates.ts b/convex/duplicates.ts
+index 78232ed..c4644b8 100644
+--- a/convex/duplicates.ts
++++ b/convex/duplicates.ts
+@@ -52,6 +52,12 @@ export const list = query({
+         locations.push({
+           fileId: file._id,
+           path: file.path,
++          // Bind a desktop reveal link to the owning workspace and computer.
++          // Names/platform/status come from the dashboard's existing scoped
++          // machine/drive queries; no additional catalogue reads are needed.
++          tenantId: file.tenantId,
++          machineId: file.machineId,
++          source: file.source,
+           drive,
+           role,
+           tag: isKeep ? "Recommended keep" : isProtected ? "Protected " + file.classification : file.classification,
+diff --git a/convex/http.ts b/convex/http.ts
+index 8bb88db..4b9f2ff 100644
+--- a/convex/http.ts
++++ b/convex/http.ts
+@@ -83,6 +83,12 @@ function post(path: string, handler: (ctx: any, body: any, machine: any, request
+ // tenantId, so a token for one workspace can never touch another's data.
+ const scoped = (body: any, machine: any) => ({ ...body, tenantId: machine.tenantId });
+ 
++// Read-only identity for a local desktop handoff. Ignore caller-supplied IDs:
++// the bearer token is the only authority for this machine and workspace.
++post("agentIdentity", async (_ctx, _body, machine) => ({
++  success: true, machineId: machine.machineId, tenantId: machine.tenantId, name: machine.name,
++}));
++
+ post("registerMachine", async (ctx, body, machine) => {
+   const machineId = await ctx.runMutation(internal.drives.registerMachine, { ...scoped(body, machine), machineId: machine.machineId });
+   return { success: true, machineId };
+diff --git a/convex/jobUtils.ts b/convex/jobUtils.ts
+index 783df11..ec4c1fa 100644
+--- a/convex/jobUtils.ts
++++ b/convex/jobUtils.ts
+@@ -35,6 +35,7 @@ export async function quarantineMachine(ctx: any, item: any, tenantId: string) {
+ 
+ export async function insertApprovedJob(ctx: any, input: {
+   tenantId: string; machineId: string; requestedBy: string; approvedBy?: string; action: string;
++  scanBatchId?: string; scanBatchSize?: number;
+   fileIds?: string[]; bytes?: number; result?: any; recommendationId?: string;
+   rollbackUntil?: number; purgeAfter?: boolean;
+ }) {
+@@ -45,6 +46,7 @@ export async function insertApprovedJob(ctx: any, input: {
+   const now = Date.now();
+   const jobId = await ctx.db.insert("cleanupJobs", {
+     tenantId: input.tenantId, machineId: input.machineId, requestedBy: input.requestedBy,
++    ...(input.action === "scan" && input.scanBatchId ? { scanBatchId: input.scanBatchId, scanBatchSize: input.scanBatchSize } : {}),
+     approvedBy: input.approvedBy ?? input.requestedBy, action: input.action, status: "approved",
+     leaseRequired: true,
+     affectedFileIds: input.fileIds ?? [], affectedBytes: input.bytes ?? 0,
+diff --git a/convex/scans.ts b/convex/scans.ts
+index b8d5a0c..74e2a3b 100644
+--- a/convex/scans.ts
++++ b/convex/scans.ts
+@@ -308,6 +308,36 @@ export const list = query({
+   },
+ });
+ 
++// A selected batch may contain more than the recent 50 scan receipts. Fetch
++// only receipts referenced by visible, tenant-owned scan jobs so the tracker
++// can verify them without paging the catalog or exposing arbitrary sessions.
++export const receiptsForJobs = query({
++  args: { jobIds: v.array(v.string()) },
++  handler: async (ctx, args) => {
++    const { tenantId } = await requireMember(ctx);
++    if (args.jobIds.length > 200) throw new ConvexError("Scan tracking supports up to 200 visible requests.");
++    const receipts = [];
++    const seen = new Set<string>();
++    for (const rawId of new Set(args.jobIds)) {
++      const jobId = ctx.db.normalizeId("cleanupJobs", rawId);
++      const job = jobId ? await ctx.db.get(jobId) : null;
++      if (!job || job.tenantId !== tenantId || job.action !== "scan" || !job.machineId || !job.result?.driveId) continue;
++      const sessionId = job.result.sessionId ?? job.result.scanSessionId;
++      if (typeof sessionId !== "string" || seen.has(sessionId) ||
++          (job.result.sessionId && job.result.scanSessionId && job.result.sessionId !== job.result.scanSessionId)) continue;
++      const id = ctx.db.normalizeId("scanSessions", sessionId);
++      const scan = id ? await ctx.db.get(id) : null;
++      if (!scan || scan.tenantId !== tenantId || scan.machineId !== job.machineId || scan.driveId !== job.result.driveId ||
++          scan.startedAt < job.createdAt) continue;
++      seen.add(sessionId);
++      receipts.push({ _id: scan._id, tenantId: scan.tenantId, machineId: scan.machineId, driveId: scan.driveId,
++        startedAt: scan.startedAt, completedAt: scan.completedAt, status: scan.status, filesScanned: scan.filesScanned,
++        errorsCount: scan.errorsCount, agentVersion: scan.agentVersion, analysisRequested: scan.analysisRequested });
++    }
++    return receipts;
++  },
++});
++
+ // Agent-only (internal): open a scan session in the agent's tenant.
+ export const start = internalMutation({
+   args: {
+diff --git a/convex/schema.ts b/convex/schema.ts
+index d51522f..8f38f5c 100644
+--- a/convex/schema.ts
++++ b/convex/schema.ts
+@@ -313,6 +313,11 @@ export default defineSchema({
+     recommendationId: v.optional(v.string()),
+     machineId: v.optional(v.string()),
+     requestedBy: v.string(), // teamMember ID
++    // Server-owned grouping for one dashboard Scan & Analyze request. The
++    // expected size prevents a bounded history window from looking complete
++    // when some drive jobs in the same batch are no longer included.
++    scanBatchId: v.optional(v.string()),
++    scanBatchSize: v.optional(v.number()),
+     approvedBy: v.optional(v.string()), // teamMember ID
+     action: v.string(), // "quarantine" | "restore" | "generate_manifest" | "create_folder_structure" | "mark_ignored"
+     status: v.string(), // "draft" | "pending_approval" | "approved" | "queued" | "running" | "completed" | "failed" | "cancelled"
+@@ -422,6 +427,12 @@ export default defineSchema({
+     entityId: v.optional(v.string()),
+     message: v.string(),
+     metadata: v.optional(v.any()),
++    // Server-owned event-time failure snapshot. Public audit.add does not
++    // accept this field; legacy events are enriched only through fenced reads.
++    failure: v.optional(v.object({
++      operation: v.string(), reason: v.union(v.string(), v.null()),
++      jobId: v.string(), machineId: v.string(), driveId: v.optional(v.string()),
++    })),
+     createdAt: v.number(),
+   })
+     .index("by_createdAt", ["createdAt"])

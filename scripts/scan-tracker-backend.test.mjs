@@ -8,7 +8,7 @@ import ts from "typescript";
 
 // Run the actual queue/read/receipt handlers with a small tenant-isolated
 // metadata fixture. No deployment, catalog export or file-corpus read.
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const root = process.env.DRIVEOS_TEST_BACKEND_ROOT || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const nodeRequire = createRequire(import.meta.url), modules = new Map();
 const ref = parts => new Proxy(() => {}, { get: (_target, key) => key === Symbol.toPrimitive ? () => parts.join(".") : ref([...parts, key]) });
 function load(filename) {
