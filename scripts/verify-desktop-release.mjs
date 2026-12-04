@@ -105,9 +105,8 @@ try {
   assert.equal(path.resolve(status().appDataDir), path.resolve(home));
   cli("pause"); assert.equal(status().paused, true);
   cli("resume"); assert.equal(status().paused, false);
-  if (process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_TEMP) {
-    await verifyDesktopUi({ executable: packaged.executable, fixture, home, env, release, platform, version: expected });
-  }
+  const uiSmokeProof = process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_TEMP
+    ? await verifyDesktopUi({ executable: packaged.executable, fixture, home, env, release, platform, version: expected }) : null;
   // Exercise every agent regression under the exact packaged Electron/Node
   // runtime, including busy scans and newer catalog/watcher compatibility.
   const tests = fs.readdirSync(path.join(repository, "apps/agent/dist"))
@@ -144,7 +143,7 @@ try {
     packagedAgentSha256: expectedBundleHash,
     nativeTestSummary,
     uiSmoke: { passed: process.env.GITHUB_ACTIONS === "true" && Boolean(process.env.RUNNER_TEMP),
-      artifact: `DriveOS-Agent-${platform}-ui-smoke.zip` },
+      artifact: `DriveOS-Agent-${platform}-ui-smoke.zip`, nativeFolderReveal: uiSmokeProof?.folderReveal ?? null },
     installerMatchesZip: true,
     artifacts: [zip, installer].map(filename => ({ name: path.basename(filename), sha256: digest(filename), size: fs.statSync(filename).size })) };
   fs.writeFileSync(path.join(release, `verification-${platform}.json`), JSON.stringify(proof, null, 2) + "\n");

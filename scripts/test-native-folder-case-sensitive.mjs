@@ -11,6 +11,18 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
 assert.equal(process.platform, "win32", "This check requires native Windows NTFS.");
+// Hosted Windows workspaces and RUNNER_TEMP may be ReFS. Per-directory case
+// sensitivity is an NTFS feature, so keep physical fixtures on SystemDrive.
+const systemDrive = process.env.SystemDrive || "C:";
+assert.match(systemDrive, /^[a-z]:$/i);
+const temporaryRoot = [os.tmpdir(), process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Temp")]
+  .filter(Boolean).flatMap(directory => {
+    try { return [fs.realpathSync(directory)]; } catch { return []; }
+  }).find(directory => path.parse(directory).root.toLowerCase() === `${systemDrive}\\`.toLowerCase() && fs.statSync(directory).isDirectory());
+assert.ok(temporaryRoot, "A system-volume temporary directory is required for native NTFS containment checks.");
+const volume = spawnSync("fsutil.exe", ["fsinfo", "volumeinfo", systemDrive], { encoding: "utf8", windowsHide: true });
+assert.equal(volume.status, 0, "Cannot verify the system volume filesystem for native folder containment.");
+assert.match(volume.stdout, /File System Name\s*:\s*NTFS/i, "The native case-sensitive folder fixture requires NTFS.");
 const desktop = process.env.DRIVEOS_TEST_DESKTOP_SOURCE_ROOT || fileURLToPath(new URL("../apps/desktop", import.meta.url));
 const filename = path.join(desktop, "src/folderReveal.ts"), module = { exports: {} };
 const code = ts.transpileModule(fs.readFileSync(filename, "utf8"), {
@@ -18,7 +30,7 @@ const code = ts.transpileModule(fs.readFileSync(filename, "utf8"), {
 }).outputText;
 new Function("require", "module", "exports", code)(createRequire(import.meta.url), module, module.exports);
 const { resolveRevealPath } = module.exports;
-const base = fs.mkdtempSync(path.join(os.tmpdir(), "driveos-reveal-case-native-"));
+const base = fs.mkdtempSync(path.join(temporaryRoot, "driveos-reveal-case-native-"));
 const tracked = path.join(base, "Media"), sibling = path.join(base, "media");
 try {
   const flag = spawnSync("fsutil.exe", ["file", "setCaseSensitiveInfo", base, "enable"], { encoding: "utf8", windowsHide: true });
@@ -45,7 +57,7 @@ try {
   ] }));
 } finally {
   const absolute = path.resolve(base);
-  assert.equal(path.dirname(absolute), path.resolve(os.tmpdir()));
+  assert.equal(path.dirname(absolute), temporaryRoot);
   assert.ok(path.basename(absolute).startsWith("driveos-reveal-case-native-"));
   fs.rmSync(absolute, { recursive: true, force: true });
 }

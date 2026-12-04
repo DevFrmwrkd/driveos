@@ -36,6 +36,12 @@ The review fix compares actual ancestor directory identities with bigint inode/d
 
 The identity suite now honors the release verifier's packaged-entry override, including `ELECTRON_RUN_AS_NODE=1`. Invalid/older overrides cannot silently use checkout code. All 12 identity cases pass against a fresh bundled agent under Node. No native Electron runtime was available locally, so this does not claim a newly validated installer payload under Electron.
 
+## Hosted native validation
+
+The desktop workflow supports `validation_only=true` (the manual default): it builds and verifies fresh Windows/Mac artifacts while skipping the entire release/tag staging job. No version bump or publication is needed to run these checks. The native GUI gate launches the exact extracted packaged app with a private disconnected profile on a disposable hosted runner, then supplies a synthetic loopback identity configuration. It exercises registered OS protocol dispatch, wrong-computer refusal, Cancel defaults, live identity rechecks, and actual Finder/File Explorer selection of an unchanged synthetic file. Only native confirmation responses are automated through the owned main-process debugger; that automation is labeled in the report. Missing OS/Automation support fails validation.
+
+Windows validates the packaged startup association before adding the owned test profile to the runner-only protocol command. Mac registers the extracted app with LaunchServices. The native NTFS check selects and verifies a SystemDrive NTFS temporary directory, avoiding a runner's ReFS workspace. Installer payload identity and Mac universal architectures retain the existing NSIS extraction / DMG mounting checks. Run-specific results and exact commit provenance are recorded in PR #78 and `verification-win.json` / `verification-mac.json` workflow artifacts.
+
 ## Release requirements
 
 Keep PR #78 a draft. Nothing is merged, deployed, installed, or published by this work. Before rollout, validate Windows and macOS installer protocol registration and native reveal using synthetic files, assign a new desktop version, and publish/install that release through the normal approved process. Do not replace the published 1.2.5 assets.
