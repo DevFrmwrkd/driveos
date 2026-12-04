@@ -5,7 +5,8 @@
   "outputDirectory": "apps/web/.next",
   "git": {
     "deploymentEnabled": {
-      "codex/agent-release-1.2.5": false
+      "codex/agent-release-1.2.5": false,
+      "codex/agent-update-notice-1.2.5": false
     }
   }
 }
