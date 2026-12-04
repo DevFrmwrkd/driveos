@@ -9,6 +9,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { verifyDesktopUi } from "./verify-desktop-ui.mjs";
+import { parseNativeTestSummary } from "./lib/native-test-summary.mjs";
 
 const require = createRequire(import.meta.url);
 const { extractFile } = require("@electron/asar");
@@ -118,14 +119,9 @@ try {
   const testOutput = run(packaged.executable, ["--test", ...tests], {
     cwd: fixture, env: { ...env, DRIVEOS_TEST_AGENT_ENTRY: packaged.bundle }, timeout: 240_000,
   });
-  // A zero exit code with no test output is not evidence that Electron ran
-  // the Node test runner. Require an actual completed TAP summary.
-  assert.ok(Number(testOutput.match(/^# tests (\d+)\r?$/m)?.[1]) > 0, "The packaged runtime must execute the native and scan-exit tests.");
-  assert.ok(Number(testOutput.match(/^# pass (\d+)\r?$/m)?.[1]) > 0, "The packaged runtime must report passing tests.");
-  assert.match(testOutput, /^# fail 0\r?$/m);
-  assert.match(testOutput, /^# cancelled 0\r?$/m);
-  assert.match(testOutput, /^# skipped 0\r?$/m, "Native packaged-agent regressions must not be skipped.");
+  // Preserve full TAP diagnostics even if the report contract rejects it.
   process.stdout.write(testOutput);
+  const nativeTestSummary = parseNativeTestSummary(testOutput, platform);
   if (platform === "mac") {
     fs.mkdirSync(mount);
     run("hdiutil", ["attach", "-readonly", "-nobrowse", "-mountpoint", mount, installer]);
@@ -147,9 +143,7 @@ try {
   }
   const proof = { version: expected, platform, runtimeArchitecture: process.arch,
     packagedAgentSha256: expectedBundleHash,
-    nativeTestSummary: { tests: Number(testOutput.match(/^# tests (\d+)\r?$/m)?.[1]),
-      pass: Number(testOutput.match(/^# pass (\d+)\r?$/m)?.[1]),
-      fail: 0, cancelled: 0, skipped: Number(testOutput.match(/^# skipped (\d+)\r?$/m)?.[1]) },
+    nativeTestSummary,
     uiSmoke: { passed: process.env.GITHUB_ACTIONS === "true" && Boolean(process.env.RUNNER_TEMP),
       artifact: `DriveOS-Agent-${platform}-ui-smoke.zip` },
     installerMatchesZip: true,

@@ -77,15 +77,10 @@ jobs:
           # Give electron's downloader more headroom before timing out.
           ELECTRON_GET_TIMEOUT: "120000"
 
-      # Retry the build too: electron-builder downloads NSIS/winCodeSign tools
-      # from a CDN that also occasionally returns 504. A retry clears it.
-      - name: Build desktop installer (with retry)
-        uses: nick-fields/retry@v3
-        with:
-          timeout_minutes: 25
-          max_attempts: 3
-          retry_wait_seconds: 30
-          command: npm run ${{ matrix.target }} --workspace=apps/desktop
+      # Run packaging and its native verification gate once. Retrying the whole
+      # command repeats deterministic test failures and wastes a full build.
+      - name: Build and verify desktop installer
+        run: npm run ${{ matrix.target }} --workspace=apps/desktop
         env:
           # electron-builder: don't try to publish; just build artifacts.
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -140,6 +135,7 @@ jobs:
           import fs from 'node:fs';
           import path from 'node:path';
           import crypto from 'node:crypto';
+          import { assertNativeTestSummary } from './scripts/lib/native-test-summary.mjs';
           const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
           const desktop = read('apps/desktop/package.json'), version = desktop.version;
           assert.match(version, /^\d+\.\d+\.\d+$/);
@@ -157,11 +153,7 @@ jobs:
             assert.equal(report.version, version);
             assert.equal(report.platform, platform);
             assert.match(report.packagedAgentSha256, /^[a-f0-9]{64}$/);
-            assert.ok(report.nativeTestSummary.tests > 0 && report.nativeTestSummary.pass > 0);
-            assert.equal(report.nativeTestSummary.fail, 0);
-            assert.equal(report.nativeTestSummary.cancelled, 0);
-            assert.equal(report.nativeTestSummary.skipped, 0);
-            assert.equal(report.nativeTestSummary.pass, report.nativeTestSummary.tests);
+            assertNativeTestSummary(report.nativeTestSummary, platform);
             assert.equal(report.installerMatchesZip, true);
             assert.equal(report.uiSmoke.passed, true);
             assert.equal(report.uiSmoke.artifact, `DriveOS-Agent-${platform}-ui-smoke.zip`);
@@ -181,9 +173,10 @@ jobs:
             `# DriveOS Agent ${version}: native build verification`, '',
             `Source commit: \`${process.env.GITHUB_SHA}\``, '',
             `Native Windows/macOS build run: ${url}`, '',
-            '| Platform | Packaged runtime architecture | Native tests | Failed | Canceled | Packaged agent SHA-256 |',
-            '| --- | --- | ---: | ---: | ---: | --- |',
-            ...reports.map(report => `| ${report.platform} | ${report.runtimeArchitecture} | ${report.nativeTestSummary.tests} | ${report.nativeTestSummary.fail} | ${report.nativeTestSummary.cancelled} | ${report.packagedAgentSha256} |`), '',
+            '| Platform | Packaged runtime architecture | Passed native tests | Windows-only exclusions | Packaged agent SHA-256 |',
+            '| --- | --- | ---: | ---: | --- |',
+            ...reports.map(report => `| ${report.platform} | ${report.runtimeArchitecture} | ${report.nativeTestSummary.pass} | ${report.nativeTestSummary.skipped} | ${report.packagedAgentSha256} |`), '',
+            'Every applicable native test must pass. Mac excludes exactly five named Windows-only named-pipe/namespace cases; Windows executes those cases. The JSON reports list the exclusions explicitly. Failures, canceled tests, missing tests and any other skips block staging.', '',
             'Each native gate verifies matching source/package/tag versions; the shipped agent bundle; actual packaged-runtime regressions including scan contention, lease handling, file protection and interrupted operations; and a real packaged Electron renderer/preload, Connect validation and pause/resume IPC smoke. The ZIP matches the Windows NSIS payload or mounted Mac DMG. Mac application and Electron binaries contain both x86_64 and arm64 architectures.', '',
             'UI screenshots and reports are included in the platform UI smoke ZIPs. SHA256SUMS covers both installers, both application ZIPs, both UI evidence ZIPs and both native JSON reports.', '',
             'These native gates use private synthetic data and a disconnected profile. Independent downloaded-byte verification and backend end-to-end validation must finish before publication. Those rollout results are recorded in the final release notes.', '',
