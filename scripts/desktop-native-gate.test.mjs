@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
+import fs from "node:fs";
 import test from "node:test";
-import { verifyDesktopFolderReveal } from "./verify-desktop-folder-reveal.mjs";
+import { verifyDesktopFolderReveal, windowsFolderEvidence } from "./verify-desktop-folder-reveal.mjs";
 
 test("native folder gate refuses local runs and paths outside the owned runner fixture before touching native apps", async () => {
   const previousActions = process.env.GITHUB_ACTIONS, previousTemp = process.env.RUNNER_TEMP;
@@ -27,4 +28,28 @@ test("native folder gate refuses local runs and paths outside the owned runner f
     if (previousActions === undefined) delete process.env.GITHUB_ACTIONS; else process.env.GITHUB_ACTIONS = previousActions;
     if (previousTemp === undefined) delete process.env.RUNNER_TEMP; else process.env.RUNNER_TEMP = previousTemp;
   }
+});
+
+test("Explorer proof requires the containing view and listed physical file, with highlighting reported separately", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "driveos-native-proof-"));
+  t.after(() => {
+    assert.equal(path.dirname(path.resolve(root)), path.resolve(os.tmpdir()));
+    assert.ok(path.basename(root).startsWith("driveos-native-proof-"));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const media = path.join(root, "media"), other = path.join(root, "other");
+  fs.mkdirSync(media); fs.mkdirSync(other);
+  const selected = path.join(media, "Native & keep.mov"), unrelated = path.join(other, "Native & keep.mov");
+  fs.writeFileSync(selected, "synthetic selected file"); fs.writeFileSync(unrelated, "unrelated file");
+  const view = { folder: media, items: [selected], selected: [] };
+  assert.deepEqual(windowsFolderEvidence({ windows: [view] }, media, selected), { opened: true, selected: false });
+  assert.deepEqual(windowsFolderEvidence({ windows: [{ ...view, selected: [selected] }] }, media, selected), { opened: true, selected: true });
+  assert.equal(windowsFolderEvidence({ windows: [{ ...view, items: [] }] }, media, selected).opened, false);
+  assert.equal(windowsFolderEvidence({ windows: [{ ...view, folder: other }] }, media, selected).opened, false);
+  assert.equal(windowsFolderEvidence({ windows: [{ ...view, items: [unrelated] }] }, media, selected).opened, false);
+  assert.equal(windowsFolderEvidence({ windows: [{ ...view, items: [], selected: [selected] }] }, media, selected).opened, false);
+  const alias = path.join(root, "alias");
+  fs.symlinkSync(media, alias, process.platform === "win32" ? "junction" : "dir");
+  assert.deepEqual(windowsFolderEvidence({ windows: [{ folder: alias, items: [path.join(alias, path.basename(selected))], selected: [] }] }, media, selected), { opened: true, selected: false });
+  assert.equal(fs.readFileSync(selected, "utf8"), "synthetic selected file");
 });

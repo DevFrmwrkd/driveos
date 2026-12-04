@@ -14,6 +14,25 @@ const within = (root, filename) => {
   return relative !== "" && relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
 };
 
+/** Selection is optional in Electron's native Windows fallback:
+ * https://www.electronjs.org/docs/latest/api/shell#shellshowiteminfolderfullpath
+ * https://github.com/electron/electron/blob/v33.4.11/shell/common/platform_util_win.cc
+ * Require the actual containing view and listed file; record selection apart. */
+export function windowsFolderEvidence(observation, media, selected) {
+  const expectedFile = fs.statSync(selected, { bigint: true }), expectedDirectory = fs.statSync(media, { bigint: true });
+  const sameEntry = (candidate, expected, directory = false) => {
+    try {
+      const actual = fs.statSync(fs.realpathSync(candidate), { bigint: true });
+      return (directory ? actual.isDirectory() : actual.isFile()) && actual.ino > 0n && actual.dev === expected.dev && actual.ino === expected.ino;
+    } catch { return false; }
+  };
+  const views = (observation?.windows || []).filter(window => sameEntry(window.folder, expectedDirectory, true));
+  return {
+    opened: views.some(window => (window.items || []).some(candidate => sameEntry(candidate, expectedFile))),
+    selected: views.some(window => (window.selected || []).some(candidate => sameEntry(candidate, expectedFile))),
+  };
+}
+
 export async function verifyDesktopFolderReveal({ main, executable, fixture, home, profile, evidence, platform }) {
   assert.equal(process.env.GITHUB_ACTIONS, "true", "Native folder checks require a disposable hosted runner.");
   assert.ok(process.env.RUNNER_TEMP && within(process.env.RUNNER_TEMP, fixture));
@@ -57,7 +76,8 @@ export async function verifyDesktopFolderReveal({ main, executable, fixture, hom
           $folder=[string]$window.Document.Folder.Self.Path;
           if($folder.StartsWith($root,[StringComparison]::OrdinalIgnoreCase)) {
             $selected=@(); foreach($item in $window.Document.SelectedItems()) {$selected += [string]$item.Path};
-            $rows += [pscustomobject]@{folder=$folder;location=[string]$window.LocationURL;title=[string]$window.LocationName;selected=$selected};
+            $items=@(); foreach($item in $window.Document.Folder.Items()) {$items += [string]$item.Path};
+            $rows += [pscustomobject]@{folder=$folder;location=[string]$window.LocationURL;title=[string]$window.LocationName;selected=$selected;items=$items};
           }
         } catch { if($errors.Count -lt 8){$errors += $_.Exception.Message} }
       }
@@ -136,64 +156,52 @@ export async function verifyDesktopFolderReveal({ main, executable, fixture, hom
     assert.equal(state.confirmations[0].defaultId, 1); assert.equal(state.confirmations[0].cancelId, 1);
     assert.deepEqual(state.confirmations[0].buttons, ["Show in folder", "Cancel"]);
     if (process.platform === "win32") {
-      // Hosted Windows can start without an initialized Explorer desktop. Open
-      // only the owned folder (never /select or the file) to establish the real
-      // Shell view, then clear its selection before the application's reveal.
-      execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
-        "(New-Object -ComObject Shell.Application).Open($env:DRIVEOS_NATIVE_REVEAL_DIRECTORY)"], {
-        encoding: "utf8", timeout: 20_000, windowsHide: true,
-        env: { ...process.env, DRIVEOS_NATIVE_REVEAL_DIRECTORY: media },
-      });
-      const readyUntil = Date.now() + 30_000;
-      while (Date.now() < readyUntil && windowsState().windows.length === 0) await delay(250);
-      assert.ok(lastWindowsObservation.windows.length > 0, "The hosted Windows GUI session must expose its owned Explorer folder.");
+      // Never prepare a folder view or select its file. Close only any existing
+      // owned fixture view, then require a NEW view from the app's native call.
       execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
         $root=$env:DRIVEOS_NATIVE_REVEAL_ROOT;
         foreach($window in (New-Object -ComObject Shell.Application).Windows()) {
-          try { if(([string]$window.Document.Folder.Self.Path).StartsWith($root,[StringComparison]::OrdinalIgnoreCase)) {
-            foreach($item in @($window.Document.SelectedItems())) {$window.Document.SelectItem($item,0)}
-          }} catch {}
+          try { if(([string]$window.Document.Folder.Self.Path).StartsWith($root,[StringComparison]::OrdinalIgnoreCase)) {$window.Quit()} } catch {}
         }`], {
         encoding: "utf8", timeout: 20_000, windowsHide: true,
         env: { ...process.env, DRIVEOS_NATIVE_REVEAL_ROOT: fixture },
       });
-      assert.ok(windowsState().windows.every(window => window.selected.length === 0), "The Explorer precondition must not preselect the synthetic file.");
+      const closedUntil = Date.now() + 30_000;
+      while (Date.now() < closedUntil && windowsState().windows.length > 0) await delay(250);
+      assert.equal(lastWindowsObservation.windows.length, 0, "No owned Explorer folder view may exist before the application's reveal.");
     }
     await evaluate("globalThis.__driveosNativeFolderGate.answer = 0");
     await dispatch(link());
     state = await until(value => value.reveals.length === 1, "approved native file-manager reveal");
     assert.equal(path.resolve(state.reveals[0]), path.resolve(fs.realpathSync(selected)));
-    let observed = false;
+    let observed = false, selectionObserved = false;
     const deadline = Date.now() + 30_000;
     while (Date.now() < deadline && !observed) {
       if (process.platform === "darwin") {
         try {
           const result = run("osascript", ["-e", 'tell application "Finder" to get POSIX path of ((item 1 of (get selection)) as alias)']);
           observed = fs.realpathSync(result) === fs.realpathSync(selected);
+          selectionObserved = observed;
         } catch (error) {
           if (/not authorized|not permitted|-1743/i.test(String(error.stderr || error.message)))
             throw new Error("The hosted Mac cannot inspect Finder selection: native Automation permission is unavailable.");
           // Finder may still be opening the first window / selecting the item.
         }
       } else {
-        const expectedFile = fs.statSync(selected, { bigint: true });
-        observed = windowsState().windows.some(window => window.selected.some(candidate => {
-          try {
-            const canonical = fs.realpathSync(candidate), actualFile = fs.statSync(canonical, { bigint: true });
-            return actualFile.isFile() && (canonical === fs.realpathSync(selected) ||
-              (actualFile.ino > 0n && actualFile.dev === expectedFile.dev && actualFile.ino === expectedFile.ino));
-          } catch { return false; }
-        }));
+        const native = windowsFolderEvidence(windowsState(), media, selected);
+        observed = native.opened; selectionObserved = native.selected;
       }
       if (!observed) await delay(250);
     }
-    assert.equal(observed, true, "The native file manager must select the synthetic file; dispatch alone is not success.");
+    assert.equal(observed, true, "The native file manager must open the exact containing folder and expose the synthetic file; dispatch alone is not success.");
     assert.equal(fs.readFileSync(selected, "utf8"), bytes);
     assert.equal(calls.length, 4, "Wrong-owner and Cancel use one identity read each; approval verifies twice.");
     assert.ok(calls.every(call => call.path === "/api/agentIdentity" && call.authorized && call.body === "{}"));
     const proof = { status: "passed", platform, packagedApplication: true, nativeProtocolDispatch: true,
-      nativeFileManagerSelectedSyntheticFile: true, confirmation: "automated owned main-process response; Cancel default checked",
-      checks: ["registered native protocol", "wrong computer refused", "Cancel leaves files untouched", "approval rechecks live identity", "real Finder/File Explorer selection", "synthetic content unchanged"], identityReads: calls.length };
+      nativeFileManagerOpenedContainingFolder: true, nativeFileManagerSelectedSyntheticFile: selectionObserved,
+      confirmation: "automated owned main-process response; Cancel default checked",
+      checks: ["registered native protocol", "wrong computer refused", "Cancel leaves files untouched", "approval rechecks live identity",
+        process.platform === "win32" ? "new real Explorer containing-folder view lists the synthetic file" : "real Finder selection", "synthetic content unchanged"], identityReads: calls.length };
     fs.writeFileSync(path.join(evidence, "native-folder-reveal.json"), JSON.stringify(proof, null, 2) + "\n");
     console.log("Native packaged folder reveal passed: " + JSON.stringify(proof));
     return proof;
