@@ -58,7 +58,7 @@ function store(t) {
   let now = 2_000_000_000_000;
   t.mock.method(Date, "now", () => now);
   const clock = { get now() { return now; }, set(value) { now = value; }, advance(ms) { now += ms; } };
-  let sequence = 0;
+  let sequence = 0, runningMutationId;
   const tables = new Map();
   const documents = new Map();
   const jobs = new Map();
@@ -133,7 +133,10 @@ function store(t) {
         scheduledTime: now + delay, state: { kind: "pending" } });
       return id;
     },
-    cancel: async id => { jobs.get(id).state = { kind: "canceled" }; },
+    cancel: async id => {
+      assert.notEqual(id, runningMutationId, "ScheduledFunctionCancelingItself: running mutations remain pending");
+      jobs.get(id).state = { kind: "canceled" };
+    },
   };
   // Scheduled and internal functions run without a signed-in caller.
   const system = { db, scheduler, auth: { getUserIdentity: async () => null } };
@@ -156,7 +159,11 @@ function store(t) {
       const job = pending().sort((a, b) => a.scheduledTime - b.scheduledTime)[0];
       if (!job) return ran;
       if (job.scheduledTime > now) now = job.scheduledTime;
-      job.state = { kind: "inProgress" };
+      const previousMutation = runningMutationId;
+      if (job.name === "analysisRunner:advance") {
+        runningMutationId = job._id;
+        job.state = { kind: "pending" };
+      } else job.state = { kind: "inProgress" };
       try {
         const result = await dispatch(job.name, job.args[0]);
         if (job.state.kind !== "canceled") job.state = { kind: "success" };
@@ -164,7 +171,7 @@ function store(t) {
       } catch (error) {
         job.state = { kind: "failed" };
         ran.push({ job, error });
-      }
+      } finally { runningMutationId = previousMutation; }
     }
     throw new Error("Scheduled work did not settle within the bounded queue.");
   }

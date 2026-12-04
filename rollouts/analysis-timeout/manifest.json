@@ -7,7 +7,7 @@
   "deploymentReady": false,
   "backendBaselineVerified": false,
   "requiresFreshBaselineVerification": true,
-  "patchSha256": "b7cb6d759b947649d1728ecb04b9003760ce896fc6f883dd7b3eac7287560767",
+  "patchSha256": "36283576e72216dcd33f1e8b951c04e8044152f56b737a23d084cd8b9938e5d2",
   "baselineEvidenceSha256": "ea4804fe04f85b44310b5a1e5b0d92eba24c5d378ca9c8e276aec51af2199048",
   "changedFiles": [
     {
@@ -43,7 +43,7 @@
     {
       "path": "convex/scans.ts",
       "beforeSha256": "11648fc374340501c3a9e62176f525f22838ab622e1a1203d14d2def60a0d177",
-      "afterSha256": "780439ccab6ef0dfa8b2a6a4280d94f4834636863da50b06ea4befb04d77e05c"
+      "afterSha256": "345166beb97bfa4db3fc676fd829874d3abc5efe7baf751f4b91b3bdfbd49195"
     },
     {
       "path": "convex/schema.ts",

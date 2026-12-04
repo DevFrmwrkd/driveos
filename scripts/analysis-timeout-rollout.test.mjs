@@ -135,12 +135,12 @@ test("the prepared production source executes every new durable-owner regression
   for (const key of Object.keys(environment)) if (/^(CONVEX_|NEXT_PUBLIC_|DRIVEOS_|AUTH_|RESEND_|NODE_OPTIONS$)/i.test(key)) delete environment[key];
   delete environment.NODE_TEST_CONTEXT;
   environment.DRIVEOS_TEST_BACKEND_ROOT = prepared;
-  const selected = "durable pages|completed starter|legacy completion|canceled durable|two-hour deadline|expired page|early expiry|failed nested page";
+  const selected = "durable pages|completed starter|legacy completion|canceled durable|two-hour deadline|expired page|early expiry|failed nested page|durable checkpoint finishers|durable stale-generation handoff|external legacy completion";
   const output = execFileSync(process.execPath, ["--test", "--test-reporter=tap", `--test-name-pattern=${selected}`, "scripts/catalog-analysis.test.mjs"], {
     cwd: repository, env: environment, windowsHide: true, timeout: 50_000, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 2 * 1024 ** 2,
   });
   const totals = Object.fromEntries([...output.matchAll(/^# (tests|pass|fail|skipped|cancelled) (\d+)\r?$/gm)].map(match => [match[1], Number(match[2])]));
-  assert.equal(totals.pass, 8, "All eight coordinator cases must execute against composed handlers");
+  assert.equal(totals.pass, 15, "All fifteen coordinator and pending-mutation cases must execute against composed handlers");
   assert.equal(totals.fail, 0); assert.equal(totals.cancelled, 0);
 });
 

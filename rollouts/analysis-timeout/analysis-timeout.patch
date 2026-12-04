@@ -1,5 +1,6 @@
 diff --git a/convex/activityMessage.ts b/convex/activityMessage.ts
 new file mode 100644
+index 0000000..1d99079
 --- /dev/null
 +++ b/convex/activityMessage.ts
 @@ -0,0 +1,15 @@
@@ -20,6 +21,7 @@ new file mode 100644
 +}
 diff --git a/convex/analysisRunner.ts b/convex/analysisRunner.ts
 new file mode 100644
+index 0000000..081ad70
 --- /dev/null
 +++ b/convex/analysisRunner.ts
 @@ -0,0 +1,115 @@
@@ -139,7 +141,7 @@ new file mode 100644
 +  },
 +});
 diff --git a/convex/analysisWorkspace.ts b/convex/analysisWorkspace.ts
-index 706b29c76e0ec36e9b2af11dcf800124d3ed9540..c394fdcec36b53ee20f7168f80915c38a629b90b 100644
+index 706b29c..c394fdc 100644
 --- a/convex/analysisWorkspace.ts
 +++ b/convex/analysisWorkspace.ts
 @@ -80,10 +80,12 @@ export async function finishPublication(ctx: any, work: any): Promise<void> {
@@ -192,7 +194,7 @@ index 706b29c76e0ec36e9b2af11dcf800124d3ed9540..c394fdcec36b53ee20f7168f80915c38
      const page = await ctx.db.query("analysisEntries").withIndex("by_workspace_kind_key", q => q.eq("workspaceId", args.workspaceId))
        .paginate({ cursor: null, numItems: ANALYSIS_PAGE_ROWS, maximumBytesRead: ANALYSIS_PAGE_BYTES });
 diff --git a/convex/audit.ts b/convex/audit.ts
-index 3480ae9c71eec15a040aa32322e9638a68da6e8c..d6cc52f572484c67029e00beed9a94c6961b472a 100644
+index 3480ae9..d6cc52f 100644
 --- a/convex/audit.ts
 +++ b/convex/audit.ts
 @@ -2,6 +2,7 @@ import { v } from "convex/values";
@@ -214,7 +216,7 @@ index 3480ae9c71eec15a040aa32322e9638a68da6e8c..d6cc52f572484c67029e00beed9a94c6
      return events;
    },
 diff --git a/convex/catalogAnalysis.ts b/convex/catalogAnalysis.ts
-index 824f6c6663d08d81731dfde4a343251409e71224..ca9943af4a922248fd3ee8089fc6f9060ef79e4a 100644
+index 824f6c6..ca9943a 100644
 --- a/convex/catalogAnalysis.ts
 +++ b/convex/catalogAnalysis.ts
 @@ -5,6 +5,7 @@ interface CatalogAnalysisState {
@@ -250,7 +252,7 @@ index 824f6c6663d08d81731dfde4a343251409e71224..ca9943af4a922248fd3ee8089fc6f906
  
  export function canPublishAnalysis(state: CatalogAnalysisState | null | undefined, capturedGeneration: number | undefined): boolean {
 diff --git a/convex/jobUtils.ts b/convex/jobUtils.ts
-index ec4c1faf2a92c530a9ce6ceb3a9b654ffdf39227..f0d30248363696da7993bab2ddfd7ce6d9edaf1b 100644
+index ec4c1fa..f0d3024 100644
 --- a/convex/jobUtils.ts
 +++ b/convex/jobUtils.ts
 @@ -1,5 +1,6 @@
@@ -270,10 +272,10 @@ index ec4c1faf2a92c530a9ce6ceb3a9b654ffdf39227..f0d30248363696da7993bab2ddfd7ce6
    return jobId;
  }
 diff --git a/convex/scans.ts b/convex/scans.ts
-index 5e9ea9576347fe5e64279a21c7e3a7e78d379cf9..867a29b8c39642340496ab49122b29cc9c1fa4f6 100644
+index 5e9ea95..823bda6 100644
 --- a/convex/scans.ts
 +++ b/convex/scans.ts
-@@ -25,7 +25,7 @@ async function enqueueAnalysis(ctx: any, state: any, manual = false, context: an
+@@ -25,16 +25,20 @@ async function enqueueAnalysis(ctx: any, state: any, manual = false, context: an
      manual ? internal.scans.runManualAnalysis : internal.scans.runPostScanAnalysis,
      { tenantId: state.tenantId, ...context, analysisRunId });
    await ctx.db.patch(state._id, { scheduled: true, analysisRunId, analysisFunctionId, analysisClaimed: false,
@@ -281,8 +283,14 @@ index 5e9ea9576347fe5e64279a21c7e3a7e78d379cf9..867a29b8c39642340496ab49122b29cc
 +    analysisMode: scan ? "scan" : manual ? "manual" : "automatic", analysisStatus: "queued", analysisError: undefined, analysisCheckpoint: undefined });
  }
  
- async function releaseAnalysis(ctx: any, state: any, patch: any = {}, options: { scanFollowUp?: boolean; suppressAutomatic?: boolean } = {}) {
-@@ -33,8 +33,8 @@ async function releaseAnalysis(ctx: any, state: any, patch: any = {}, options: {
+-async function releaseAnalysis(ctx: any, state: any, patch: any = {}, options: { scanFollowUp?: boolean; suppressAutomatic?: boolean } = {}) {
+-  if (state.analysisFunctionId) {
++async function releaseAnalysis(ctx: any, state: any, patch: any = {}, options: { scanFollowUp?: boolean; suppressAutomatic?: boolean; checkpointToken?: string } = {}) {
++  // A running scheduled mutation still appears pending. Its validated
++  // checkpoint finisher must return normally, never cancel its own job. Only
++  // external/legacy release paths cancel pending work.
++  const finishingCheckpoint = state.analysisCheckpoint && state.analysisCheckpoint.token === options.checkpointToken;
++  if (state.analysisFunctionId && !finishingCheckpoint) {
      const job = await ctx.db.system.get(state.analysisFunctionId);
      if (job?.state.kind === "pending") await ctx.scheduler.cancel(state.analysisFunctionId);
    }
@@ -293,7 +301,31 @@ index 5e9ea9576347fe5e64279a21c7e3a7e78d379cf9..867a29b8c39642340496ab49122b29cc
    if (options.scanFollowUp || (!options.suppressAutomatic && hasRequestedScanAnalysis(next)))
      await enqueueAnalysis(ctx, next, true, {}, true);
    else if (!options.suppressAutomatic && AUTO_ANALYSIS_ENABLED && next.dirtyCount > 0) await enqueueAnalysis(ctx, next);
-@@ -70,18 +70,31 @@ async function finishAnalysis(ctx: any, state: any, success: boolean, generation
+@@ -42,7 +46,7 @@ async function releaseAnalysis(ctx: any, state: any, patch: any = {}, options: {
+ 
+ // An explicit scan can share an in-flight analyzer. Only a current generation
+ // satisfies that intent; catalog churn gets one bounded follow-up, not a loop.
+-async function finishAnalysis(ctx: any, state: any, success: boolean, generation?: number, error?: string, patch: any = {}) {
++async function finishAnalysis(ctx: any, state: any, success: boolean, generation?: number, error?: string, patch: any = {}, checkpointToken?: string) {
+   const current = success && canPublishAnalysis(state, generation);
+   // A generation fence may stop bounded collection before either builder can
+   // complete. Spend the same one existing scan follow-up for that newer catalog.
+@@ -56,12 +60,12 @@ async function finishAnalysis(ctx: any, state: any, success: boolean, generation
+     analysisError: current ? undefined : success ? "The catalog changed during analysis. Run Scan & Analyze again to refresh the results." : error || "Analysis failed. Try analysis again.",
+     analysisCompletedAt: completedAt };
+   if (requested && (success || supersededGeneration) && !current && (state.scanAnalysisFollowUps ?? 0) > 0) {
+-    await releaseAnalysis(ctx, state, { ...common, scanAnalysisFollowUps: state.scanAnalysisFollowUps - 1 }, { scanFollowUp: true });
++    await releaseAnalysis(ctx, state, { ...common, scanAnalysisFollowUps: state.scanAnalysisFollowUps - 1 }, { scanFollowUp: true, checkpointToken });
+     return { current, followingUp: true };
+   }
+   await releaseAnalysis(ctx, state, { ...common,
+     ...(requested ? { scanAnalysisResolvedVersion: state.scanAnalysisRequestVersion } : {}) },
+-  { suppressAutomatic: requested || state.analysisMode === "scan" });
++  { suppressAutomatic: requested || state.analysisMode === "scan", checkpointToken });
+   return { current, followingUp: false };
+ }
+ 
+@@ -70,18 +74,31 @@ async function finishAnalysis(ctx: any, state: any, success: boolean, generation
  async function recoverAnalysisOwner(ctx: any, state: any): Promise<{ state: any; active: boolean }> {
    if (!state?.scheduled) return { state, active: false };
    const job = state.analysisFunctionId ? await ctx.db.system.get(state.analysisFunctionId) : null;
@@ -328,7 +360,7 @@ index 5e9ea9576347fe5e64279a21c7e3a7e78d379cf9..867a29b8c39642340496ab49122b29cc
      ...(hasRequestedScanAnalysis(state) ? { scanAnalysisResolvedVersion: state.scanAnalysisRequestVersion } : {}) };
    await ctx.db.patch(state._id, patch);
    return { state: { ...state, ...patch }, active: false };
-@@ -90,11 +103,13 @@ async function recoverAnalysisOwner(ctx: any, state: any): Promise<{ state: any;
+@@ -90,11 +107,13 @@ async function recoverAnalysisOwner(ctx: any, state: any): Promise<{ state: any;
  async function analysisStatusForState(ctx: any, state: any) {
    const current = catalogAnalysisIsCurrent(state);
    const job = state?.analysisFunctionId ? await ctx.db.system.get(state.analysisFunctionId) : null;
@@ -345,7 +377,7 @@ index 5e9ea9576347fe5e64279a21c7e3a7e78d379cf9..867a29b8c39642340496ab49122b29cc
      : state?.analysisError ?? (status === "stale" ? "The catalog has changed since the last analysis." : null);
    // A run that stopped after it began rewriting results leaves its fence up.
    // Say which results stay hidden instead of only repeating the failure.
-@@ -224,11 +239,8 @@ export const runManualAnalysis = internalAction({
+@@ -224,11 +243,8 @@ export const runManualAnalysis = internalAction({
        const captured = await ctx.runMutation(internal.scans.claimManualAnalysisRun, args);
        if (captured === null) return;
        generation = captured;
@@ -359,7 +391,7 @@ index 5e9ea9576347fe5e64279a21c7e3a7e78d379cf9..867a29b8c39642340496ab49122b29cc
      } catch (error) {
        await ctx.runMutation(internal.scans.finishManualAnalysis, { ...args, success: false, error: String(error), catalogGeneration: generation });
        throw error;
-@@ -237,10 +249,10 @@ export const runManualAnalysis = internalAction({
+@@ -237,11 +253,11 @@ export const runManualAnalysis = internalAction({
  });
  
  export const finishManualAnalysis = internalMutation({
@@ -368,11 +400,13 @@ index 5e9ea9576347fe5e64279a21c7e3a7e78d379cf9..867a29b8c39642340496ab49122b29cc
    handler: async (ctx, args) => {
      const state = await analysisStateForTenant(ctx, args.tenantId);
 -    if (!ownsAnalysisRun(state, args.analysisRunId)) return;
+-    const { current, followingUp } = await finishAnalysis(ctx, state, args.success, args.catalogGeneration, args.error);
 +    if (!ownsAnalysisRun(state, args.analysisRunId) || (state.analysisCheckpoint && state.analysisCheckpoint.token !== args.checkpointToken)) return;
-     const { current, followingUp } = await finishAnalysis(ctx, state, args.success, args.catalogGeneration, args.error);
++    const { current, followingUp } = await finishAnalysis(ctx, state, args.success, args.catalogGeneration, args.error, {}, args.checkpointToken);
      await ctx.db.insert("auditLogs", { tenantId: args.tenantId, action: args.success ? "analysis_complete" : "analysis_failed",
        entityType: "analysis", message: followingUp ? "The catalog changed during analysis; one bounded follow-up is queued." : args.success
-@@ -447,13 +459,13 @@ export const claimAnalysisRun = internalMutation({
+         ? current ? "Duplicate detection and cleanup analysis completed."
+@@ -447,14 +463,14 @@ export const claimAnalysisRun = internalMutation({
  });
  
  export const restoreAnalysisAfterFailure = internalMutation({
@@ -384,11 +418,13 @@ index 5e9ea9576347fe5e64279a21c7e3a7e78d379cf9..867a29b8c39642340496ab49122b29cc
        .withIndex("by_tenant", (q) => q.eq("tenantId", args.tenantId))
        .first();
 -    if (!state || !ownsAnalysisRun(state, args.analysisRunId)) return;
+-    await finishAnalysis(ctx, state, false, args.catalogGeneration, args.error, { dirtyCount: state.dirtyCount + args.claimedDirtyCount });
 +    if (!state || !ownsAnalysisRun(state, args.analysisRunId) || (state.analysisCheckpoint && state.analysisCheckpoint.token !== args.checkpointToken)) return;
-     await finishAnalysis(ctx, state, false, args.catalogGeneration, args.error, { dirtyCount: state.dirtyCount + args.claimedDirtyCount });
++    await finishAnalysis(ctx, state, false, args.catalogGeneration, args.error, { dirtyCount: state.dirtyCount + args.claimedDirtyCount }, args.checkpointToken);
    },
  });
-@@ -476,15 +488,12 @@ export const runPostScanAnalysis = internalAction({
+ 
+@@ -476,15 +492,12 @@ export const runPostScanAnalysis = internalAction({
      if (!claim.shouldRun) return { success: true };
  
      try {
@@ -407,7 +443,7 @@ index 5e9ea9576347fe5e64279a21c7e3a7e78d379cf9..867a29b8c39642340496ab49122b29cc
          analysisRunId: claim.analysisRunId,
        });
      } catch (err) {
-@@ -508,10 +517,11 @@ export const recordAnalysisComplete = internalMutation({
+@@ -508,11 +521,12 @@ export const recordAnalysisComplete = internalMutation({
      machineId: v.optional(v.string()),
      catalogGeneration: v.optional(v.number()),
      analysisRunId: v.optional(v.number()),
@@ -416,12 +452,14 @@ index 5e9ea9576347fe5e64279a21c7e3a7e78d379cf9..867a29b8c39642340496ab49122b29cc
    handler: async (ctx, args) => {
      const state = await analysisStateForTenant(ctx, args.tenantId || "");
 -    if (!ownsAnalysisRun(state, args.analysisRunId)) return;
+-    const { current, followingUp } = await finishAnalysis(ctx, state, true, args.catalogGeneration);
 +    if (!ownsAnalysisRun(state, args.analysisRunId) || (state.analysisCheckpoint && state.analysisCheckpoint.token !== args.checkpointToken)) return;
-     const { current, followingUp } = await finishAnalysis(ctx, state, true, args.catalogGeneration);
++    const { current, followingUp } = await finishAnalysis(ctx, state, true, args.catalogGeneration, undefined, {}, args.checkpointToken);
      await ctx.db.insert("auditLogs", {
        tenantId: args.tenantId || "",
+       machineId: args.machineId,
 diff --git a/convex/schema.ts b/convex/schema.ts
-index d1a91e52bc15dc225274b7c3824b610ce4a09eb2..242b6719162219084c9708747f28fcf8f29f7b29 100644
+index d1a91e5..242b671 100644
 --- a/convex/schema.ts
 +++ b/convex/schema.ts
 @@ -130,6 +130,14 @@ export default defineSchema({

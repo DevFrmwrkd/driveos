@@ -39,7 +39,7 @@ function intact() { for (const [file, checksum] of hashes) assert.equal(digest(f
 async function noCleanup() { assert.ok((await query('cleanup', 'listJobs')).every(job => job.action === 'scan')); assert.deepEqual(await query('cleanup', 'listQuarantine'), []); intact(); }
 async function waitFor(read, ready, name, timeout = 180000) { const end = Date.now() + timeout; do { const value = await read(); if (await ready(value)) return value; await sleep(50); } while (Date.now() < end); throw Error('Timed out: ' + name); }
 async function expire() { await qa('timeoutExpireSettledCooldown'); }
-async function statusDone(expected = 'completed') {
+async function statusDone(expected = 'completed', timeoutMs = 180000) {
   return waitFor(() => query('scans', 'analysisStatus'), async status => {
     if (status.status === 'queued') {
       const current = await qaQuery('state');
@@ -47,7 +47,7 @@ async function statusDone(expected = 'completed') {
     }
     if (expected === 'completed') assert.notEqual(status.status, 'failed', status.error);
     return status.status === expected && (expected !== 'completed' || status.catalogCurrent);
-  }, 'analysis ' + expected);
+  }, 'analysis ' + expected, timeoutMs);
 }
 async function rawResults() {
   const output = {};
@@ -78,6 +78,13 @@ try {
   cli(['init', '--machine', machine.machineName, '--owner', email, '--convex', site, '--auth-token', machine.token, '--roots', media, '--full-hash', '--central-quarantine', '--quarantine', path.join(fixture, 'quarantine')], 'init');
   cli(['scan-now', '--full-hash'], 'small-scan'); await statusDone(); await scratchGone(); const small = await rawResults(); assert.ok(small.counts.duplicateClusters > 0 && small.counts.recommendations > 0);
   mark('real one-click agent scan automatically publishes initial duplicate and cleanup results under the invocation budget');
+  if (!baseline) {
+    await qa('timeoutStartNativeCancelProbe'); const native = await waitFor(() => qaQuery('timeoutNativeCancelProbeResult'), value => value?.done, 'native scheduler self-cancel negative control', 30000);
+    assert.ok(['pending', 'inProgress'].includes(native.runningState), 'Capture the actual live state of the running scheduled mutation');
+    if (process.env.DRIVEOS_TEST_NATIVE_SELF_CANCEL_EXPECTATION === 'reject') assert.equal(native.rejected, true, 'Selected strict SDK/backend must reject the native self-cancel negative control');
+    observations.push({ kind: 'native-self-cancel-negative-control', ...native }); await qa('timeoutClearNativeCancelProbe');
+    mark('native scheduler negative control records its actual live state independently of the strict analysis-worker guard');
+  }
   // Small backend-only copy regression, before the trace feed grows large.
   const activityIds = await qa('timeoutActivityFixtures'); const activity = await query('audit', 'list');
   assert.equal(activity.find(row => row._id === activityIds[0]).message, baseline ? 'Queued scan for 0 file(s).' : 'Scan requested. File count is not known when queued.');
@@ -95,7 +102,7 @@ try {
     for (const work of await qaQuery('timeoutWorkspaces')) await admin.mutation(anyApi.analysisWorkspace.discardWorkspace, { workspaceId: String(work._id) });
     await scratchGone(); await noCleanup(); mark('pre-fix main baseline exceeds the same deterministic per-invocation call budget on 4102 synthetic catalog records and preserves old published rows');
   } else {
-    await statusDone(); const largeElapsedMs = Date.now() - largeStarted; await scratchGone(); const large = await rawResults();
+    await statusDone('completed', scaleOnly ? 300000 : 180000); const largeElapsedMs = Date.now() - largeStarted; await scratchGone(); const large = await rawResults();
     if (!recoveryOnly) { assert.ok(large.counts.duplicateClusters > 500); const skewed = (await query('duplicates', 'list')).find(group => group.hashKey === 'timeout-giant-group'); assert.ok(skewed); assert.equal(skewed.fileCount, 512); assert.equal(skewed.fileIds.length, 512); assert.match(skewed.explanation, /512 more/); }
     else assert.ok(large.counts.duplicateClusters > 0 && large.counts.recommendations > 0);
     await noCleanup(); mark(recoveryOnly ? '518-row recovery catalog publishes real scan and analysis results across multiple page checkpoints' : '4102-row adversarial catalog completes through real scheduled pages:512 distinct projects,512 duplicate pairs,1024-member skewed hash group and1536 unique cache keys');
@@ -122,10 +129,17 @@ try {
     }
     const steps = await trace(), continuations = steps.filter(step => step.name === 'analysisRunner.advance'); assert.ok(continuations.length > 100);
     assert.ok(steps.every(step => step.calls <= 16), 'Every registered invocation stays under the same deterministic service-call ceiling');
+    const terminal = steps.filter(step => step.protectedExecutingOwner && step.terminalOutcome);
+    assert.ok(terminal.some(step => step.terminalOutcome === 'success'), 'A real running scheduled worker must finish successfully');
+    assert.ok(terminal.some(step => step.terminalOutcome === 'failure'), 'A real running scheduled worker must settle a page failure');
+    const liveOwners = continuations.filter(step => step.protectedExecutingOwner), runningOwnerStates = [...new Set(liveOwners.map(step => step.ownerState))];
+    assert.ok(liveOwners.length > 0 && runningOwnerStates.every(state => ['pending', 'inProgress'].includes(state)), 'Capture the actual running scheduled-mutation states without substituting a simulated state');
+    assert.ok(terminal.every(step => step.schedulerCancelAttempts === 0 && step.selfCancelAttempts === 0), 'Success and failure finishers must never try to cancel their executing mutation');
     // Convex freezes the mutation clock within each transaction. The wrapper's
     // elapsedMs is NOT a wall-duration measurement for mutation continuations;
     // only the external Node clock measures total scan-to-analysis duration.
     observations.push({ kind: 'bounded-real-invocations', invocations: steps.length, continuations: continuations.length, maxCalls: Math.max(...steps.map(step => step.calls)), catalogRows, externalScanToAnalysisMs: largeElapsedMs,
+      strictSelfCancel: { runningOwnerStates, runningPendingObserved: runningOwnerStates.includes('pending'), successes: terminal.filter(step => step.terminalOutcome === 'success').length, failures: terminal.filter(step => step.terminalOutcome === 'failure').length, schedulerCancelAttempts: terminal.reduce((n, step) => n + step.schedulerCancelAttempts, 0), selfCancelAttempts: terminal.reduce((n, step) => n + step.selfCancelAttempts, 0) },
       timingLimitation: 'Mutation Date.now is transaction-frozen; per-step elapsedMs is diagnostic only and is not used as a timing assertion. This gate bounds service calls, not the exact hosted wall-time threshold.' });
     mark('recorded real scheduled invocations stay individually bounded in service calls while full analysis spans many checkpoints');
   }

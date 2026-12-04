@@ -16,13 +16,41 @@ export const timeoutSeedPage = internalMutation({ args: { tenantId: v.string(), 
   return { inserted: args.count };
 } });
 
-export const timeoutTrace = internalMutation({ args: { tenantId: v.string(), name: v.string(), calls: v.number(), elapsedMs: v.number(), failed: v.boolean() }, handler: async (ctx, args) => {
+export const timeoutTrace = internalMutation({ args: { tenantId: v.string(), name: v.string(), calls: v.number(), elapsedMs: v.number(), failed: v.boolean(),
+  schedulerCancelAttempts: v.number(), selfCancelAttempts: v.number(), protectedExecutingOwner: v.boolean(), ownerState: v.string(), terminalOutcome: v.optional(v.string()) }, handler: async (ctx, args) => {
   await scope(ctx, args.tenantId, true);
   await ctx.db.insert("auditLogs", { tenantId: args.tenantId, action: "qa_timeout_step", entityType: "localQa", message: args.name, metadata: args, createdAt: Date.now() });
 } });
 export const timeoutTracePage = internalQuery({ args: { tenantId: v.string(), cursor: v.union(v.null(), v.string()) }, handler: async (ctx, args) => {
   await scope(ctx, args.tenantId, true);
   return ctx.db.query("auditLogs").withIndex("by_tenant_createdAt", (q: any) => q.eq("tenantId", args.tenantId)).paginate({ cursor: args.cursor, numItems: 64, maximumBytesRead: 1048576 });
+} });
+
+// Negative control for the actual SDK/backend scheduler, separate from the
+// analysis workers. This one local probe deliberately tries self-cancellation.
+export const timeoutStartNativeCancelProbe = internalMutation({ args: { tenantId: v.string() }, handler: async (ctx, args): Promise<any> => {
+  await scope(ctx, args.tenantId);
+  const id = await ctx.db.insert("analysisEntries", { tenantId: args.tenantId, workspaceId: `qa-native-cancel:${args.tenantId}`, kind: "qa-native-cancel", key: "probe", value: { done: false }, bytes: 256 });
+  const jobId = await ctx.scheduler.runAfter(0, (internal as any).qaScanAnalysisReview.timeoutNativeCancelProbe, { tenantId: args.tenantId, entryId: id });
+  await ctx.db.patch(id, { value: { done: false, jobId } }); return { started: true };
+} });
+export const timeoutNativeCancelProbe = internalMutation({ args: { tenantId: v.string(), entryId: v.id("analysisEntries") }, handler: async (ctx, args): Promise<any> => {
+  await scope(ctx, args.tenantId);
+  const entry = await ctx.db.get(args.entryId); if (entry?.tenantId !== args.tenantId || entry.kind !== "qa-native-cancel") throw Error("Expected the isolated local scheduler probe");
+  const owner: any = await ctx.db.system.get(entry.value.jobId);
+  let rejected = false, error = "";
+  try { await ctx.scheduler.cancel(entry.value.jobId); } catch (failure) { rejected = true; error = String(failure); }
+  await ctx.db.patch(entry._id, { value: { done: true, runningState: owner?.state.kind ?? "missing", rejected, error } }); return { done: true };
+} });
+export const timeoutNativeCancelProbeResult = internalQuery({ args: { tenantId: v.string() }, handler: async (ctx, args) => {
+  await scope(ctx, args.tenantId);
+  const entry = await ctx.db.query("analysisEntries").withIndex("by_workspace_kind_key", (q: any) => q.eq("workspaceId", `qa-native-cancel:${args.tenantId}`).eq("kind", "qa-native-cancel").eq("key", "probe")).first();
+  return entry?.value ?? null;
+} });
+export const timeoutClearNativeCancelProbe = internalMutation({ args: { tenantId: v.string() }, handler: async (ctx, args) => {
+  await scope(ctx, args.tenantId);
+  const entry = await ctx.db.query("analysisEntries").withIndex("by_workspace_kind_key", (q: any) => q.eq("workspaceId", `qa-native-cancel:${args.tenantId}`).eq("kind", "qa-native-cancel").eq("key", "probe")).first();
+  if (entry) await ctx.db.delete(entry._id); return { cleared: true };
 } });
 export const timeoutWorkspaces = internalQuery({ args: { tenantId: v.string() }, handler: async (ctx, args) => {
   await scope(ctx, args.tenantId);

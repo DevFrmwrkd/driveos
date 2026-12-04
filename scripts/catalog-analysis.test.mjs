@@ -146,8 +146,8 @@ function fixture(generation = 1, analyzedGeneration = 0, handlers = scans) {
   const session = { _id: "scanSessions:1", tenantId, machineId: "machines:1", rootPath: "/review", status: "running", filesScanned: 0, bytesScanned: 0 };
   const tables = { analysisState: [state], files: [live, deleted], duplicateClusters: [cluster], recommendations: [rec], auditLogs: [], scanSessions: [session], projects: [], workspaceSettings: [], analysisWorkspaces: [], analysisEntries: [] };
   const documents = new Map(Object.values(tables).flat().map(row => [row._id, row]));
-  const reads = [], scheduled = [], gcScheduled = [], continuations = [], phaseEvents = new Set();
-  let f;
+  const reads = [], scheduled = [], gcScheduled = [], continuations = [], canceled = [], phaseEvents = new Set();
+  let f, runningMutationId;
   const serials = Object.fromEntries(Object.entries(tables).map(([table, rows]) => [table, rows.length]));
   const jobs = new Map();
   const db = {
@@ -202,7 +202,11 @@ function fixture(generation = 1, analyzedGeneration = 0, handlers = scans) {
       jobs.set(id, { _id: id, name: `scans:${reference}`, args: [structuredClone(args)], scheduledTime: Date.now() + delay, state: { kind: "pending" } });
       return id;
     },
-    cancel: async id => { jobs.get(id).state = { kind: "canceled" }; },
+    cancel: async id => {
+      canceled.push(id);
+      assert.notEqual(id, runningMutationId, "ScheduledFunctionCancelingItself: a running mutation stays pending and cannot cancel itself");
+      jobs.get(id).state = { kind: "canceled" };
+    },
   } };
   const dispatch = async (reference, args) => {
     const definition = reference === "beginDurableAnalysis" ? analysisRunner.begin : reference === "advanceDurableAnalysis" ? analysisRunner.advance
@@ -226,9 +230,16 @@ function fixture(generation = 1, analyzedGeneration = 0, handlers = scans) {
   ctx.runAction = async () => {};
   async function runJob(entry) {
     const [, reference, args, id] = entry, job = jobs.get(id);
-    job.state = { kind: "inProgress" };
+    const previousMutation = runningMutationId;
+    if (reference === "advanceDurableAnalysis") {
+      // Convex exposes a scheduled mutation as pending until its transaction
+      // commits; only actions have an inProgress state.
+      runningMutationId = id;
+      job.state = { kind: "pending" };
+    } else job.state = { kind: "inProgress" };
     try { const result = await dispatch(reference, args); if (job.state.kind !== "canceled") job.state = { kind: "success" }; return result; }
     catch (error) { job.state = { kind: "failed" }; throw error; }
+    finally { runningMutationId = previousMutation; }
   }
   async function drain() {
     let steps = 0;
@@ -239,7 +250,7 @@ function fixture(generation = 1, analyzedGeneration = 0, handlers = scans) {
       if (result?.failed) { f.lastFailure = result.error; return result; }
     }
   }
-  return f = { ctx, state, cluster, rec, live, deleted, session, tables, documents, reads, scheduled, gcScheduled, continuations, jobs, drain,
+  return f = { ctx, state, cluster, rec, live, deleted, session, tables, documents, reads, scheduled, gcScheduled, continuations, canceled, jobs, drain, runJob,
     setHandlers: next => { handlers = next; },
     async runScheduled(index) {
       await runJob(scheduled[index]);
@@ -1415,12 +1426,65 @@ async function beginDurableFixture(f, handlers = scansOff) {
   return f.continuations[0];
 }
 async function advanceFixture(f, entry = f.continuations.at(-1)) {
-  const job = f.jobs.get(entry[3]);
-  job.state = { kind: "inProgress" };
-  const result = await analysisRunner.advance.handler(f.ctx, entry[2]);
-  job.state = { kind: "success" };
-  return result;
+  return f.runJob(entry);
 }
+
+test("durable checkpoint finishers never cancel their pending scheduled mutation", async t => {
+  for (const automatic of [false, true]) for (const failure of [false, true]) await t.test(
+    `${automatic ? "automatic" : "manual"} ${failure ? "expected page failure" : "success"}`,
+    async () => {
+      const handlers = automatic ? scans : scansOff, f = fixture(3, 2, handlers);
+      if (failure) f.onPhase = async () => { throw new Error("expected checkpoint failure"); };
+      if (automatic) await handlers.runPostScanAnalysis.handler(f.ctx, { tenantId: f.ctx.tenantId });
+      else await handlers.runManualAnalysis.handler(f.ctx, { tenantId: f.ctx.tenantId });
+      const first = f.continuations[0];
+      assert.equal(f.jobs.get(first[3]).state.kind, "pending");
+      await assert.doesNotReject(f.drain());
+      assert.deepEqual(f.canceled, [], "A verified terminal checkpoint must not cancel its own pending scheduler row");
+      assert.equal(f.jobs.get(first[3]).state.kind, "success", "Expected failures commit their recorded failure rather than aborting the mutation");
+      if (!failure) assert.equal(f.state.analysisStatus, "completed");
+      else {
+        assert.match(f.lastFailure, /expected checkpoint failure/);
+        assert.equal(f.state.analysisCheckpoint, undefined);
+        if (automatic) {
+          assert.equal(f.state.analysisStatus, "queued");
+          assert.equal(f.scheduled.length, 1);
+          assert.equal(f.jobs.get(f.state.analysisFunctionId).state.kind, "pending", "The bounded automatic retry remains executable");
+          assert.equal(f.state.dirtyCount, 1);
+        } else assert.equal(f.state.analysisStatus, "failed");
+      }
+    });
+});
+
+test("durable stale-generation handoff schedules its bounded follow-up without self-canceling", async () => {
+  const f = fixture(3, 2, scansOff);
+  Object.assign(f.state, { analysisMode: "scan", scanAnalysisRequestVersion: 1, scanAnalysisResolvedVersion: 0, scanAnalysisFollowUps: 1 });
+  await beginDurableFixture(f);
+  const old = f.continuations[0];
+  f.onPhase = async () => { f.state.catalogGeneration++; f.state.dirtyCount++; };
+  await assert.doesNotReject(f.drain());
+  assert.match(f.lastFailure, /catalog changed/);
+  assert.equal(f.jobs.get(old[3]).state.kind, "success");
+  assert.deepEqual(f.canceled, []);
+  assert.equal(f.scheduled.length, 1);
+  assert.equal(f.state.scanAnalysisFollowUps, 0);
+  assert.equal(f.jobs.get(f.state.analysisFunctionId).state.kind, "pending");
+  f.onPhase = undefined;
+  await f.runScheduled(0);
+  assert.equal(f.state.analysisStatus, "completed");
+  assert.equal(f.state.analyzedGeneration, 4);
+  assert.equal(f.state.scanAnalysisResolvedVersion, 1);
+});
+
+test("external legacy completion still cancels its pending owner", async () => {
+  const f = fixture(3, 2, scansOff);
+  const id = await f.ctx.scheduler.runAfter(0, "runManualAnalysis", { tenantId: f.ctx.tenantId, analysisRunId: 7 });
+  Object.assign(f.state, { analysisRunId: 7, analysisFunctionId: id });
+  await scansOff.finishManualAnalysis.handler(f.ctx, { tenantId: f.ctx.tenantId, analysisRunId: 7, catalogGeneration: 3, success: true });
+  assert.deepEqual(f.canceled, [id]);
+  assert.equal(f.jobs.get(id).state.kind, "canceled");
+  assert.equal(f.state.analysisStatus, "completed");
+});
 
 test("durable pages transfer their owner atomically, and duplicate delivery cannot advance twice", async () => {
   const f = fixture(3, 2, scansOff);
@@ -1479,7 +1543,9 @@ test("a canceled durable worker recovers through cooldown and cannot leave an ob
   const work = f.documents.get(f.state.analysisCheckpoint.workspaceId);
   f.state.resultBuildRunId = work._id;
   assert.equal(await publicationInProgress(f.ctx, f.state), true);
-  f.jobs.get(f.state.analysisFunctionId).state = { kind: "canceled" };
+  const canceledWorker = f.state.analysisFunctionId;
+  await f.ctx.scheduler.cancel(canceledWorker);
+  assert.deepEqual(f.canceled, [canceledWorker], "External pending cancellation remains supported");
   assert.equal((await scansOff.analysisStatus.handler(f.ctx, {})).status, "failed");
   assert.equal(await publicationInProgress(f.ctx, f.state), false);
   const retry = await scansOff.requestAnalysis.handler(f.ctx, {});

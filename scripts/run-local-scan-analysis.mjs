@@ -8,6 +8,7 @@ import net from "node:net";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 import { exportJWK, exportPKCS8, generateKeyPair } from "jose";
 import { installIndexOnlyLifecycle } from "./lib/index-only-lifecycle.mjs";
 import { selectAgentExecution } from "./lib/agent-test-runtime.mjs";
@@ -23,7 +24,9 @@ const inside = (parent, child) => {
 };
 const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 export function localBackendStartupFailure(output) {
-  return /\berror TS\d+:|\bCannot find module ['"]|\bCould not resolve ["']/.test(output);
+  // The CLI colors the severity, error code and module path independently.
+  // Match the diagnostic text, rather than requiring adjacent ANSI spans.
+  return /\berror TS\d+:|\bCannot find module ['"]|\bCould not resolve ["']/.test(stripVTControlCharacters(output));
 }
 
 export function cleanLocalEnvironment(source) {
@@ -97,7 +100,9 @@ export function resolveFunctionalScript(filename, scriptsDirectory = path.join(r
 export async function runLocalScanAnalysis({ backendSource = repository, memoryOnly = false,
   agentEntry = path.join(repository, "apps/agent/dist/index.js"), agentRuntime = process.execPath,
   functionalScript = path.join(repository, "scripts/test-local-scan-analysis.mjs"),
-  configureBackend, memoryChecks = true } = {}) {
+  configureBackend, memoryChecks = true,
+  convexCli = path.join(repository, "node_modules/convex/bin/main.js"),
+  dependencyDirectory = path.join(repository, "node_modules") } = {}) {
   assert.ok(path.isAbsolute(backendSource), "The backend source must be an absolute local path");
   backendSource = fs.realpathSync(backendSource);
   assert.equal(typeof memoryOnly, "boolean");
@@ -110,10 +115,13 @@ export async function runLocalScanAnalysis({ backendSource = repository, memoryO
   const app = path.join(area, "app"), evidence = path.join(area, "evidence"), data = path.join(area, "data");
   fs.mkdirSync(evidence); fs.mkdirSync(data);
   const environment = cleanLocalEnvironment(process.env);
-  const cli = path.join(repository, "node_modules/convex/bin/main.js");
+  assert.ok(path.isAbsolute(convexCli) && path.isAbsolute(dependencyDirectory), "Select only explicit local SDK/dependency paths");
+  const cli = fs.realpathSync(convexCli);
+  dependencyDirectory = fs.realpathSync(dependencyDirectory);
   const owned = [], secrets = ["DriveOS-local-QA-2026!"], logs = { backend: "", functional: "", memory: "" };
   let backend, config, watchdog, functionalDirectory;
-  const summary = { status: "failed", app, evidence, backendSource, memoryOnly, agent, functionalScript: functionalEntry, backendUrl, siteUrl, timeoutMinutes: 15 };
+  const sdkVersion = JSON.parse(fs.readFileSync(path.join(path.dirname(cli), "../package.json"), "utf8")).version;
+  const summary = { status: "failed", app, evidence, backendSource, memoryOnly, agent, functionalScript: functionalEntry, backendUrl, siteUrl, timeoutMinutes: 15, sdkVersion };
   function collectSecrets() {
     try { const value = JSON.parse(fs.readFileSync(path.join(app, ".convex/local/default/config.json"), "utf8")); secrets.push(value.adminKey, value.instanceSecret); } catch {}
     if (functionalDirectory && inside(data, functionalDirectory)) {
@@ -211,7 +219,7 @@ export async function runLocalScanAnalysis({ backendSource = repository, memoryO
     watchdog = setTimeout(() => { summary.timedOut = true; process.emit("SIGTERM"); }, TIMEOUT_MS);
     await lifecycle.run(() => freePort(CLOUD_PORT)); await lifecycle.run(() => freePort(SITE_PORT));
     assert.ok(fs.statSync(cli).isFile(), "Install locked dependencies first");
-    summary.sources = prepareWorkingBackend(backendSource, app, { qaFixturePath: path.join(repository, "scripts/fixtures/qaScanAnalysisReview.ts.template"), dependencyDirectory: path.join(repository, "node_modules") }).copied;
+    summary.sources = prepareWorkingBackend(backendSource, app, { qaFixturePath: path.join(repository, "scripts/fixtures/qaScanAnalysisReview.ts.template"), dependencyDirectory }).copied;
     // Optional integration instrumentation is confined to the fresh owned copy;
     // it never changes the checkout or selects a hosted deployment.
     if (configureBackend) await configureBackend({ app, environment });
@@ -221,6 +229,7 @@ export async function runLocalScanAnalysis({ backendSource = repository, memoryO
       verifyAnonymousConfiguration(value, fs.readFileSync(path.join(app, ".env.local"), "utf8")); return value;
     }, Boolean, "owned anonymous configuration");
     secrets.push(config.adminKey, config.instanceSecret);
+    summary.localBackendVersion = config.backendVersion ?? null;
     await waitFor(async () => {
       const response = await fetch(`${backendUrl}/instance_name`, { redirect: "error", signal: AbortSignal.any([lifecycle.signal, AbortSignal.timeout(5000)]) });
       return response.ok ? response.text() : "";

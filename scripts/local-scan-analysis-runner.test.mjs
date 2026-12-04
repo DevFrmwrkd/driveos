@@ -117,6 +117,25 @@ test("owned backend startup detects terminal type/module failures without mistak
   for (const output of ["Preparing Convex functions…", "Convex functions ready!", "Using cached local backend"]) assert.equal(localBackendStartupFailure(output), false);
 });
 
+test("startup diagnostics recognize independently colored TypeScript severity and code spans", () => {
+  // Captured shape from the real CEOauQ startup failure: the reset and gray
+  // code span split `error` from ` TS2339:`, so the raw-text regex missed it.
+  const captured = "\x1b[96mconvex/qaPr80Cancellation.ts\x1b[0m:\x1b[93m9\x1b[0m:\x1b[93m332\x1b[0m - \x1b[91merror\x1b[0m\x1b[90m TS2339: \x1b[0mProperty 'state' does not exist on type '{ _id: Id<\"_scheduled_functions\">; } | { ...; }'.";
+  for (const output of [captured,
+    "\x1b[91merror\x1b[0m \x1b[90mTS2322:\x1b[0m Type 'string' is not assignable to type 'number'.",
+    "\x1b[31mCannot find\x1b[0m module \x1b[33m'convex/values'\x1b[0m",
+    'Could \x1b[31mnot\x1b[0m resolve \x1b[33m"./missing-module"\x1b[0m',
+  ]) assert.equal(localBackendStartupFailure(output), true);
+});
+
+test("normal colored and linked startup output is not a terminal diagnostic", () => {
+  for (const output of [
+    "\x1b[2K\r\x1b[36mPreparing Convex functions…\x1b[0m",
+    "\x1b[32m✔ 21:10:12 Convex functions ready! (3.87s)\x1b[0m",
+    "\x1b]8;;https://docs.convex.dev\x07Using cached local backend\x1b]8;;\x07",
+  ]) assert.equal(localBackendStartupFailure(output), false);
+});
+
 test("preparation copies current working sources and only disposable QA fixtures without linked environments", t => {
   const area = fs.mkdtempSync(path.join(os.tmpdir(), "driveos-local-runner-test-"));
   const source = path.join(area, "source"), output = path.join(area, "app");

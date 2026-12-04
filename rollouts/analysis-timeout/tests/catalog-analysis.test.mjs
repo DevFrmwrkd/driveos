@@ -150,7 +150,7 @@ function fixture(generation = 1, analyzedGeneration = 0, handlers = scans) {
   const tables = { analysisState: [state], files: [live, deleted], duplicateClusters: [cluster], recommendations: [rec], auditLogs: [], scanSessions: [session], projects: [], workspaceSettings: [], analysisWorkspaces: [], analysisEntries: [] };
   const documents = new Map(Object.values(tables).flat().map(row => [row._id, row]));
   const reads = [], scheduled = [], gcScheduled = [], continuations = [], phaseEvents = new Set();
-  let f;
+  let f, runningMutationId;
   const serials = Object.fromEntries(Object.entries(tables).map(([table, rows]) => [table, rows.length]));
   const jobs = new Map();
   const db = {
@@ -205,7 +205,10 @@ function fixture(generation = 1, analyzedGeneration = 0, handlers = scans) {
       jobs.set(id, { _id: id, name: `scans:${reference}`, args: [structuredClone(args)], scheduledTime: Date.now() + delay, state: { kind: "pending" } });
       return id;
     },
-    cancel: async id => { jobs.get(id).state = { kind: "canceled" }; },
+    cancel: async id => {
+      assert.notEqual(id, runningMutationId, "ScheduledFunctionCancelingItself: a running mutation stays pending and cannot cancel itself");
+      jobs.get(id).state = { kind: "canceled" };
+    },
   } };
   const dispatch = async (reference, args) => {
     const definition = reference === "beginDurableAnalysis" ? analysisRunner.begin : reference === "advanceDurableAnalysis" ? analysisRunner.advance
@@ -229,9 +232,16 @@ function fixture(generation = 1, analyzedGeneration = 0, handlers = scans) {
   ctx.runAction = async () => {};
   async function runJob(entry) {
     const [, reference, args, id] = entry, job = jobs.get(id);
-    job.state = { kind: "inProgress" };
+    const previousMutation = runningMutationId;
+    if (reference === "advanceDurableAnalysis") {
+      // Scheduled mutations remain pending until their transaction commits;
+      // only actions have an inProgress scheduler state.
+      runningMutationId = id;
+      job.state = { kind: "pending" };
+    } else job.state = { kind: "inProgress" };
     try { const result = await dispatch(reference, args); if (job.state.kind !== "canceled") job.state = { kind: "success" }; return result; }
     catch (error) { job.state = { kind: "failed" }; throw error; }
+    finally { runningMutationId = previousMutation; }
   }
   async function drain() {
     let steps = 0;

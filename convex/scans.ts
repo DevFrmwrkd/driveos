@@ -47,8 +47,12 @@ async function enqueueAnalysis(ctx: any, state: any, mode: AnalysisMode = "autom
     analysisMode: mode, analysisStatus: "queued", analysisError: undefined, analysisCheckpoint: undefined });
 }
 
-async function releaseAnalysis(ctx: any, state: any, patch: any = {}, options: { explicitFollowUp?: boolean; suppressAutomatic?: boolean } = {}) {
-  if (state.analysisFunctionId) {
+async function releaseAnalysis(ctx: any, state: any, patch: any = {}, options: { explicitFollowUp?: boolean; suppressAutomatic?: boolean; checkpointToken?: string } = {}) {
+  // A running scheduled mutation still appears pending. Its validated
+  // checkpoint finisher must return normally, never cancel its own job. Only
+  // external/legacy release paths cancel pending work.
+  const finishingCheckpoint = state.analysisCheckpoint && state.analysisCheckpoint.token === options.checkpointToken;
+  if (state.analysisFunctionId && !finishingCheckpoint) {
     const job = await ctx.db.system.get(state.analysisFunctionId);
     if (job?.state.kind === "pending") await ctx.scheduler.cancel(state.analysisFunctionId);
   }
@@ -63,7 +67,7 @@ async function releaseAnalysis(ctx: any, state: any, patch: any = {}, options: {
 // An explicit scan or restore can share an in-flight analyzer. Only a current
 // generation satisfies those intents; catalog churn gets one shared, bounded
 // follow-up, not a loop or one follow-up per intent.
-async function finishAnalysis(ctx: any, state: any, success: boolean, generation?: number, error?: string, patch: any = {}) {
+async function finishAnalysis(ctx: any, state: any, success: boolean, generation?: number, error?: string, patch: any = {}, checkpointToken?: string) {
   const current = success && canPublishAnalysis(state, generation);
   // Bounded collection stops immediately when a new scan invalidates its
   // generation. Preserve the existing single follow-up for that newer catalog,
@@ -83,11 +87,11 @@ async function finishAnalysis(ctx: any, state: any, success: boolean, generation
   if (requested && (success || supersededGeneration) && !current && (scanFollowUps > 0 || restoreFollowUps > 0)) {
     await releaseAnalysis(ctx, state, { ...common,
       ...(scanFollowUps > 0 ? { scanAnalysisFollowUps: scanFollowUps - 1 } : {}),
-      ...(restoreFollowUps > 0 ? { restoreAnalysisFollowUps: restoreFollowUps - 1 } : {}) }, { explicitFollowUp: true });
+      ...(restoreFollowUps > 0 ? { restoreAnalysisFollowUps: restoreFollowUps - 1 } : {}) }, { explicitFollowUp: true, checkpointToken });
     return { current, followingUp: true };
   }
   await releaseAnalysis(ctx, state, { ...common, ...settledExplicitRequests(state) },
-    { suppressAutomatic: requested || state.analysisMode === "scan" || state.analysisMode === "restore" });
+    { suppressAutomatic: requested || state.analysisMode === "scan" || state.analysisMode === "restore", checkpointToken });
   return { current, followingUp: false };
 }
 
@@ -299,7 +303,7 @@ export const finishManualAnalysis = internalMutation({
   handler: async (ctx, args) => {
     const state = await analysisStateForTenant(ctx, args.tenantId);
     if (!ownsAnalysisRun(state, args.analysisRunId) || (state.analysisCheckpoint && state.analysisCheckpoint.token !== args.checkpointToken)) return;
-    const { current, followingUp } = await finishAnalysis(ctx, state, args.success, args.catalogGeneration, args.error);
+    const { current, followingUp } = await finishAnalysis(ctx, state, args.success, args.catalogGeneration, args.error, {}, args.checkpointToken);
     await ctx.db.insert("auditLogs", { tenantId: args.tenantId, action: args.success ? "analysis_complete" : "analysis_failed",
       entityType: "analysis", message: followingUp ? "The catalog changed during analysis; one bounded follow-up is queued." : args.success
         ? current ? "Duplicate detection and cleanup analysis completed."
@@ -512,7 +516,7 @@ export const restoreAnalysisAfterFailure = internalMutation({
       .withIndex("by_tenant", (q) => q.eq("tenantId", args.tenantId))
       .first();
     if (!state || !ownsAnalysisRun(state, args.analysisRunId) || (state.analysisCheckpoint && state.analysisCheckpoint.token !== args.checkpointToken)) return;
-    await finishAnalysis(ctx, state, false, args.catalogGeneration, args.error, { dirtyCount: state.dirtyCount + args.claimedDirtyCount });
+    await finishAnalysis(ctx, state, false, args.catalogGeneration, args.error, { dirtyCount: state.dirtyCount + args.claimedDirtyCount }, args.checkpointToken);
   },
 });
 
@@ -568,7 +572,7 @@ export const recordAnalysisComplete = internalMutation({
   handler: async (ctx, args) => {
     const state = await analysisStateForTenant(ctx, args.tenantId || "");
     if (!ownsAnalysisRun(state, args.analysisRunId) || (state.analysisCheckpoint && state.analysisCheckpoint.token !== args.checkpointToken)) return;
-    const { current, followingUp } = await finishAnalysis(ctx, state, true, args.catalogGeneration);
+    const { current, followingUp } = await finishAnalysis(ctx, state, true, args.catalogGeneration, undefined, {}, args.checkpointToken);
     await ctx.db.insert("auditLogs", {
       tenantId: args.tenantId || "",
       machineId: args.machineId,
