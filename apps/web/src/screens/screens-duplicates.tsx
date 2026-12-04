@@ -66,21 +66,26 @@ function ClusterCard({ cluster, go, toast }: ScreenProps) {
   </>;
 }
 
-export function DuplicateCenter({ go, toast, requestAnalysis, actionBusy }: ScreenProps) {
+export function DuplicateCenter({ go, toast, requestAnalysis, actionBusy, params = {} }: ScreenProps) {
   const [kind, setKind] = React.useState("all");
   const [risk, setRisk] = React.useState("all");
   const [scope, setScope] = React.useState("all");
-  const list = DB.duplicates.filter(cluster => (kind === "all" || cluster.kind === kind) && (risk === "all" || cluster.risk === risk) &&
+  const driveId = params.id;
+  const selectedDrive = driveId && Object.hasOwn(DB.driveById, driveId) ? DB.driveById[driveId] : undefined;
+  const groups = DB.duplicates.filter(cluster => !driveId || (selectedDrive && (cluster.locations || []).some((location: any) => location.drive === driveId)));
+  const list = groups.filter(cluster => (kind === "all" || cluster.kind === kind) && (risk === "all" || cluster.risk === risk) &&
     (scope === "all" || (scope === "drives" && new Set((cluster.locations || []).map((location: any) => location.drive)).size > 1) ||
       (scope === "cloud" && (cluster.locations || []).some((location: any) => DB.driveById[location.drive]?.status === "cloud")) ||
       (scope === "project" && cluster.project !== "—")));
-  const recoverBytes = (level: string) => DB.duplicates.filter(cluster => cluster.risk === level).reduce((sum, cluster) => sum + (cluster.wastedBytes || 0), 0);
+  const recoverBytes = (level: string) => groups.filter(cluster => cluster.risk === level).reduce((sum, cluster) => sum + (cluster.wastedBytes || 0), 0);
   return <div className="page-inner">
     <PageHead eyebrow="Maintenance" title="Duplicate Center" desc="Review the latest duplicate analysis and select redundant copies. Files move only after the agent confirms the approved job." actions={[<button key="refresh" className="btn" title="Analyze the current catalog without scanning the disk again" disabled={actionBusy} onClick={() => void requestAnalysis()}><Icon name="refresh" size={15} />Re-run analysis</button>]} />
+    <div className="filter-bar"><label>Drive <select aria-label="Filter duplicates by drive" className="select" value={driveId || ""} onChange={event => go("duplicates", event.target.value ? { id: event.target.value } : {})}><option value="">All drives</option>{driveId && !selectedDrive && <option value={driveId}>Drive unavailable</option>}{DB.drives.map(drive => <option key={drive.id} value={drive.id}>{drive.name}</option>)}</select></label>{driveId && <button className="btn sm" onClick={() => go("duplicates")}>Show all drives</button>}</div>
+    <p className="muted" role="status">{driveId ? selectedDrive ? `Groups with a displayed copy on ${selectedDrive.name}. Matching copies on other drives and the recommended keep copy remain visible. ` : "This drive is unavailable in this workspace. " : ""}This view covers up to 100 open groups and 20 displayed locations per group. Counts and estimates describe this window, not the full catalogue.</p>
     <div className="card card-pad" style={{ marginBottom: "var(--gap)", display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 18 }}>
-      {[["Last analysis total", formatBytes(DB.duplicates.reduce((sum, cluster) => sum + (cluster.totalBytes || 0), 0))], ["Safe candidates", formatBytes(recoverBytes("safe"))], ["Needs review", formatBytes(recoverBytes("review"))], ["Protected", formatBytes(recoverBytes("danger"))]].map(([label, value]) => <div key={label}><div className="eyebrow">{label}</div><div className="stat-num" style={{ fontSize: 24, marginTop: 8 }}>{value}</div></div>)}
+      {[["Total in this window", formatBytes(groups.reduce((sum, cluster) => sum + (cluster.totalBytes || 0), 0))], ["Safe candidates", formatBytes(recoverBytes("safe"))], ["Needs review", formatBytes(recoverBytes("review"))], ["Protected", formatBytes(recoverBytes("danger"))]].map(([label, value]) => <div key={label}><div className="eyebrow">{label}</div><div className="stat-num" style={{ fontSize: 24, marginTop: 8 }}>{value}</div></div>)}
     </div>
     <div className="filter-bar"><Icon name="filter" size={15} /><Seg value={kind} onChange={setKind} options={[{ value: "all", label: "All" }, { value: "exact", label: "Exact" }, { value: "likely", label: "Likely" }, { value: "same_name", label: "Same name" }, { value: "stock_reuse", label: "Stock" }]} /><Seg value={risk} onChange={setRisk} options={[{ value: "all", label: "Any risk" }, { value: "safe", label: "Safe" }, { value: "review", label: "Review" }, { value: "danger", label: "Protected" }]} /><select aria-label="Duplicate locations" className="select" value={scope} onChange={event => setScope(event.target.value)}><option value="all">All locations</option><option value="drives">Across drives</option><option value="project">Inside a project</option><option value="cloud">Cloud duplicates</option></select></div>
-    {list.length ? <div style={{ display: "grid", gap: "var(--gap)" }}>{list.map(cluster => <ClusterCard key={cluster.id} cluster={cluster} go={go} toast={toast} />)}</div> : <div className="card"><div className="empty"><Icon name="checkCircle" size={24} /><h3>No duplicates match</h3><div className="muted">Run analysis after scanning, or adjust the filters.</div></div></div>}
+    {list.length ? <div style={{ display: "grid", gap: "var(--gap)" }}>{list.map(cluster => <ClusterCard key={cluster.id} cluster={cluster} go={go} toast={toast} />)}</div> : <div className="card"><div className="empty"><Icon name="search" size={24} /><h3>{driveId && !selectedDrive ? "Drive unavailable" : "No displayed groups match"}</h3><div className="muted">An empty window does not prove the full catalogue has no duplicates. Check analysis status or adjust the filters.</div></div></div>}
   </div>;
 }

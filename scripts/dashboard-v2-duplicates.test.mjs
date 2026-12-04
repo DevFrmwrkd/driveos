@@ -8,8 +8,9 @@ import ts from "typescript";
 const sourceRoot =
   process.env.DRIVEOS_TEST_WEB_SOURCE_ROOT ||
   fileURLToPath(new URL("../apps/web/src", import.meta.url));
-const filename = path.join(sourceRoot, "app/v2/V2DuplicateCenter.tsx");
-const code = ts.transpileModule(fs.readFileSync(filename, "utf8"), {
+function compiled(relative) {
+const filename = path.join(sourceRoot, relative);
+return ts.transpileModule(fs.readFileSync(filename, "utf8"), {
   compilerOptions: {
     module: ts.ModuleKind.CommonJS,
     target: ts.ScriptTarget.ES2022,
@@ -18,17 +19,20 @@ const code = ts.transpileModule(fs.readFileSync(filename, "utf8"), {
   },
   fileName: filename,
 }).outputText;
+}
+const code = compiled("app/v2/V2DuplicateCenter.tsx");
+const legacyCode = compiled("screens/screens-duplicates.tsx");
 const element = (type, props, key) => ({ type, props: props || {}, key });
 const Fragment = Symbol("Fragment");
 
 // Execute the actual TSX and event closures. Only React's element/hook boundary,
 // decorative icons, CSS and Convex mutation transport are replaced. No backend,
 // authentication, browser or production data is loaded.
-function harness(groups = [], overrides = {}) {
+function harness(groups = [], overrides = {}, legacy = false) {
   const banks = new Map(),
     calls = [],
     notices = [],
-    destinations = [];
+    destinations = [], navigation = [];
   let bank, cursor, activeKey, active;
   const hooks = {
     useState(initial) {
@@ -64,6 +68,7 @@ function harness(groups = [], overrides = {}) {
     },
     projectById: {},
   };
+  db.drives = Object.entries(db.driveById).map(([id, drive]) => ({ id, ...drive }));
   let transport = async (name, args) =>
     name === "cleanup.queueQuarantine"
       ? { queued: args.fileIds.length, jobIds: ["job-one"] }
@@ -81,6 +86,13 @@ function harness(groups = [], overrides = {}) {
     if (name === "@/data") return { DB: db };
     if (name === "@/components/icons")
       return { Icon: (props) => element("svg", { "data-icon": props.name }) };
+    if (name === "@/components") return {
+      Icon: () => null,
+      Badge: (props) => element("span", props),
+      Seg: () => null,
+      PageHead: (props) => element("header", { children: [props.title, props.desc, props.actions] }),
+    };
+    if (name === "@/components/duplicate-quarantine-confirmation") return { DuplicateQuarantineConfirmation: () => null };
     if (name === "@/lib/download")
       return { formatBytes: (bytes) => `${bytes} bytes` };
     if (name === "@/convexApi")
@@ -99,16 +111,16 @@ function harness(groups = [], overrides = {}) {
       };
     throw new Error(`Unexpected duplicate-review dependency: ${name}`);
   }
-  new Function("require", "module", "exports", code)(
+  new Function("require", "module", "exports", legacy ? legacyCode : code)(
     require,
     module,
     module.exports,
   );
-  const Component = module.exports.V2DuplicateCenter;
+  const Component = legacy ? module.exports.DuplicateCenter : module.exports.V2DuplicateCenter;
   const props = {
     canRequest: true,
     actionBusy: false,
-    go: (screen) => destinations.push(screen),
+    go: (screen, params) => { destinations.push(screen); navigation.push({ screen, params }); },
     toast: (...args) => notices.push(args),
     requestAnalysis: async () => {},
     ...overrides,
@@ -141,6 +153,7 @@ function harness(groups = [], overrides = {}) {
     calls,
     notices,
     destinations,
+    navigation,
     props,
     transport(value) {
       transport = value;
@@ -271,6 +284,61 @@ test("window statistics and an empty catalogue never imply full-corpus coverage 
   );
   assert.deepEqual(ui.calls, []);
 });
+
+for (const legacy of [false, true]) {
+  const layout = legacy ? "V1" : "V2";
+  const scopedProps = (id) => legacy ? { params: { id } } : { driveId: id };
+  test(`${layout} drive filter retains the full cross-drive comparison and original keeper`, () => {
+    const matching = group(), unrelated = group({ id: "unrelated", name: "Unrelated cloud copy", locations: [{ drive: "cloud", path: "/cloud/only" }], totalBytes: 900, wastedBytes: 800 });
+    const ui = harness([matching, unrelated], scopedProps("volumeB"), legacy);
+    const tree = legacy ? ui.render() : expandCard(ui);
+    assert.match(text(tree), /displayed copy on Volume B/);
+    assert.match(text(tree), /\/synthetic\/volumeA\/clip.mov/);
+    assert.match(text(tree), /\/synthetic\/volumeB\/clip.mov/);
+    assert.match(text(tree), /Recommended keep/);
+    assert.doesNotMatch(text(tree), /Unrelated cloud copy|\/cloud\/only/);
+    assert.doesNotMatch(text(tree), /900 bytes|800 bytes/);
+    assert.equal(field(tree, "Filter duplicates by drive").props.value, "volumeB");
+    assert.match(text(tree), /100 open groups/);
+    assert.match(text(tree), /20/);
+    assert.equal(matching.locations.length, 3);
+    assert.equal(matching.recommendedKeepFileId, "keep");
+    assert.deepEqual(ui.calls, []);
+  });
+  test(`${layout} unknown or removed drive fails closed and can clear its filter`, () => {
+    const ui = harness([group()], scopedProps("removed-drive"), legacy);
+    const tree = ui.render();
+    assert.match(text(tree), /Drive unavailable/);
+    assert.doesNotMatch(text(tree), /Synthetic clip.mov/);
+    button(tree, "Show all drives").props.onClick();
+    assert.deepEqual(ui.navigation, [{ screen: "duplicates", params: undefined }]);
+    assert.deepEqual(ui.calls, []);
+  });
+  test(`${layout} drive dropdown navigates without queueing jobs and all drives restores the whole window`, () => {
+    const ui = harness([group()], scopedProps("volumeA"), legacy);
+    field(ui.render(), "Filter duplicates by drive").props.onChange({ target: { value: "volumeB" } });
+    field(ui.render(), "Filter duplicates by drive").props.onChange({ target: { value: "" } });
+    assert.deepEqual(ui.navigation, [{ screen: "duplicates", params: { id: "volumeB" } }, { screen: "duplicates", params: {} }]);
+    Object.assign(ui.props, legacy ? { params: {} } : { driveId: undefined });
+    assert.match(text(ui.render()), /Synthetic clip.mov/);
+    assert.deepEqual(ui.calls, []);
+  });
+  test(`${layout} a drive with no displayed matches never claims a clean catalogue`, () => {
+    const ui = harness([group()], scopedProps("cloud"), legacy);
+    assert.match(text(ui.render()), /No displayed groups match/);
+    assert.match(text(ui.render()), /does not prove the full catalogue has no duplicates/);
+    assert.doesNotMatch(text(ui.render()), /Synthetic clip.mov/);
+    assert.deepEqual(ui.calls, []);
+  });
+  test(`${layout} inherited object keys cannot impersonate a workspace drive`, () => {
+    for (const id of ["constructor", "__proto__", "toString"]) {
+      const ui = harness([group()], scopedProps(id), legacy);
+      assert.match(text(ui.render()), /This drive is unavailable in this workspace/);
+      assert.doesNotMatch(text(ui.render()), /Synthetic clip.mov|displayed copy on undefined/);
+      assert.deepEqual(ui.calls, []);
+    }
+  });
+}
 
 test("search, match, risk and location filters use the scoped collection", () => {
   const exact = group(),

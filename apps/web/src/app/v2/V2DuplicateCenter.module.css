@@ -71,6 +71,25 @@
   color: var(--dup-muted);
   line-height: 1.7;
 }
+.driveScope {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+.driveScope .filter {
+  min-width: 0;
+  max-width: 100%;
+}
+.driveScope select {
+  min-width: 0;
+  max-width: 100%;
+}
+.driveScope p {
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
+}
 .primary,
 .secondary {
   display: inline-flex;

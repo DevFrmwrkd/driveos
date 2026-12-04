@@ -8,6 +8,7 @@ import { ScanAnalysisStatus } from "@/components/scan-analysis-status";
 import { ScanTrackerScreen } from "@/components/scan-tracker";
 import { AgentUpdateNotice } from "@/components/agent-update-notice";
 import { scanRequestFeedback } from "@/lib/scan-analysis";
+import { routeForScreen, routeFromHash as sharedRouteFromHash } from "./v2/routes";
 import { useQuery, useMutation, Authenticated, Unauthenticated, AuthLoading } from "convex/react";
 import { useAuthActions } from "@convex-dev/auth/react";
 import { api } from "@/convexApi";
@@ -72,11 +73,10 @@ const SCREEN_IDS = new Set([
 const DEFAULT_OWNER = "";
 
 function routeFromHash(hash: string) {
-  const raw = hash.replace(/^#/, "").trim();
-  if (!raw) return { screen: "dashboard", params: {} };
-  const [screen, id] = raw.split("/");
+  const parsed = sharedRouteFromHash(hash);
+  const screen = parsed.screen === "overview" ? "dashboard" : parsed.screen;
   if (!SCREEN_IDS.has(screen)) return { screen: "dashboard", params: {} };
-  return { screen, params: id ? { id } : {} };
+  return { screen, params: parsed.params };
 }
 
 function resolveOwnerId(record: any) {
@@ -425,10 +425,12 @@ function Workspace() {
   const lastSync = latestSync ? new Date(latestSync).toLocaleString() : "Never";
 
   const go = useCallback((screen: string, params = {}) => {
-    setRoute({ screen, params });
+    const normalized = routeForScreen(screen, params);
+    const next = routeFromHash("#" + normalized.screen + (normalized.params.id ? "/" + encodeURIComponent(normalized.params.id) : ""));
+    setRoute(next);
     if (pageRef.current) pageRef.current.scrollTop = 0;
     try {
-      window.location.hash = screen + (params && (params as any).id ? "/" + (params as any).id : "");
+      window.location.hash = next.screen + (next.params.id ? "/" + encodeURIComponent(next.params.id) : "");
     } catch (e) {}
   }, []);
 
@@ -468,7 +470,11 @@ function Workspace() {
 
     syncRouteFromHash();
     window.addEventListener("hashchange", syncRouteFromHash);
-    return () => window.removeEventListener("hashchange", syncRouteFromHash);
+    window.addEventListener("popstate", syncRouteFromHash);
+    return () => {
+      window.removeEventListener("hashchange", syncRouteFromHash);
+      window.removeEventListener("popstate", syncRouteFromHash);
+    };
   }, []);
 
   // Tweaks: accent + density

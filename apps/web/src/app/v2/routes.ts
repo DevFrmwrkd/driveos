@@ -28,6 +28,13 @@ export function routeForScreen(
 ): V2Route {
   if (screen === "dashboard") return overview();
   if (!screens.has(screen)) return overview();
+  if (screen === "duplicates" && params.id !== undefined) {
+    const id = params.id;
+    // An invalid drive filter must never silently open all duplicate groups.
+    if (!id || /[\s\u0000-\u001f\u007f/#?<>]/.test(id) || id.length > 256)
+      return overview();
+    return { screen, params: { id } };
+  }
   if (screen === "drive" || screen === "project") {
     const id = params.id;
     if (!id || /[\s\u0000-\u001f\u007f/#?<>]/.test(id) || id.length > 256)
@@ -38,14 +45,14 @@ export function routeForScreen(
 }
 
 export function routeFromHash(hash: string): V2Route {
-  const raw = hash.replace(/^#/, "").trim();
-  if (!raw) return overview();
+  const raw = hash.replace(/^#/, "");
+  if (!raw.trim()) return overview();
   const pieces = raw.split("/");
   if (pieces.length > 2) return overview();
   try {
     return routeForScreen(
       pieces[0],
-      pieces[1] ? { id: decodeURIComponent(pieces[1]) } : {},
+      pieces.length === 2 ? { id: decodeURIComponent(pieces[1]) } : {},
     );
   } catch {
     return overview();

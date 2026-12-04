@@ -47,13 +47,24 @@ The existing bounded-memory analysis check passed after the functional suite: 6,
 
 ## Regression and build results
 
-- `npm test`: 616 passed, zero failures or skips (20 shared, 155 agent, 441 backend/web/script assertions and subtests).
+- `npm test`: 629 passed, zero failures or skips (20 shared, 155 agent, 454 backend/web/script assertions and subtests).
 - New tracker coverage includes 31 model, 14 backend, and 20 UI interaction tests, with the runner/fixture guards above also in the normal regression command.
 - Activity failure coverage adds 10 backend and 18 UI/model regressions: immutable saved reasons, strict historical job matching, tenant boundaries, bounded legacy lookups, on-demand details, safe unknown messages, operation-specific guidance, and credential redaction including truncated token inputs.
 - `npx tsc -p convex/tsconfig.json --noEmit`: passed.
 - `npm run build --workspace=apps/web -- --webpack`: passed, including the dashboard TypeScript check and both application routes. The default local Turbopack build rejected the dependency junction pointing to a sibling checkout, so the production build used Webpack. This PR does not change bundler configuration; CI installs normal dependencies.
 - Route coverage includes the new `#scans` deep link and Maintenance navigation, and removal of the redundant global scan action on that page.
 - Expensive GitHub Actions regression jobs now skip draft PRs. Marking a PR ready for review triggers the normal checks; main pushes and manual validation retain their existing behavior.
+
+## Drive shortcuts and duplicate review
+
+Both layouts now expose **View duplicates** from drive cards, table rows, and selected-drive details. The shortcut opens the existing Duplicate Center at `#duplicates/<driveId>`; its drive dropdown and **Show all drives** action share that route. Maintenance → Duplicates opens the workspace-wide view. Deep links, reload, and browser back/forward preserve the selected scope. Unknown or removed drives show an unavailable state; malformed filters never silently expand to all groups.
+
+Filtering selects whole groups with a displayed location on that drive. It preserves every returned comparison location, the original recommended keeper, protection rules, and explicit quarantine confirmation. Statistics describe the selected groups. This remains the existing bounded global window of up to 100 open groups and 20 displayed locations per group: it is not a complete per-drive search. The page discloses that limit, and an empty view never claims the drive is free of duplicates. No new query, index, analysis run, or automatic file action is introduced.
+
+- Automated component tests execute both layouts' filtering, cross-drive keeper context, scoped statistics, unavailable/inherited-key drive IDs, clearing/changing scope, and qualified empty states. Route tests execute card/table/detail shortcuts, stop-propagation behavior, deep-link validation, and history restoration.
+- The focused navigation/duplicate suites pass all 35 tests, including 13 added for the drive shortcut/filter. The full regression command and production Webpack dashboard build also pass after this addition.
+- The offline browser preview uses the actual Drives, Drive Detail, and Duplicate Center source components with synthetic data. **13 behavior checks and 3 viewport checks (1280/390/320px) passed**, including card/table/detail shortcuts, cross-drive keep comparison, clearing, back/forward, direct-link reload, unavailable/no-match states, and existing tracker/Activity navigation. There were no browser/CSP errors, external requests, or API calls. Its query transport is stubbed and every mutation throws; this browser pass does not claim a new live backend cleanup run.
+- The previously completed 36 real-backend/agent end-to-end checks and memory gate above remain applicable to unchanged backend and file-operation code. This navigation addition does not change that code or repeat production reads.
 
 ## Future rollout order
 

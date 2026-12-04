@@ -325,6 +325,7 @@ export default function V2Workspace({
     toast: push,
     route,
     params: route.params,
+    driveId: route.screen === "duplicates" ? route.params.id : undefined,
     tenantId,
     requestScan: legacyScan,
     requestAnalysis:
