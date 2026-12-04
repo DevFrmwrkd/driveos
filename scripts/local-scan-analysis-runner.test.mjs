@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
-import { cleanLocalEnvironment, prepareWorkingBackend, verifyAnonymousConfiguration, resolveFunctionalScript } from "./run-local-scan-analysis.mjs";
+import { cleanLocalEnvironment, prepareWorkingBackend, verifyAnonymousConfiguration, resolveFunctionalScript, localBackendStartupFailure } from "./run-local-scan-analysis.mjs";
 import { selectAgentExecution, runTestAgent } from "./lib/agent-test-runtime.mjs";
 
 test("the local runner removes hosted selection, inherited test targets and external email credentials", () => {
@@ -112,6 +112,30 @@ test("the disposable tracker interruption helper cancels only its unclaimed pend
   ]) await t.test(name, async () => { const unsafe = fixture(overrides); await assert.rejects(unsafe.invoke(run)); assert.deepEqual(unsafe.canceled, []); });
 });
 
+test("owned backend startup detects terminal type/module failures without mistaking normal readiness for failure", () => {
+  for (const output of ["convex/scans.ts:3:4 - error TS2339: missing function", "Cannot find module 'convex/values'", 'Could not resolve "./missing-module"']) assert.equal(localBackendStartupFailure(output), true);
+  for (const output of ["Preparing Convex functions…", "Convex functions ready!", "Using cached local backend"]) assert.equal(localBackendStartupFailure(output), false);
+});
+
+test("startup diagnostics recognize independently colored TypeScript severity and code spans", () => {
+  // Captured shape from the real CEOauQ startup failure: the reset and gray
+  // code span split `error` from ` TS2339:`, so the raw-text regex missed it.
+  const captured = "\x1b[96mconvex/qaPr80Cancellation.ts\x1b[0m:\x1b[93m9\x1b[0m:\x1b[93m332\x1b[0m - \x1b[91merror\x1b[0m\x1b[90m TS2339: \x1b[0mProperty 'state' does not exist on type '{ _id: Id<\"_scheduled_functions\">; } | { ...; }'.";
+  for (const output of [captured,
+    "\x1b[91merror\x1b[0m \x1b[90mTS2322:\x1b[0m Type 'string' is not assignable to type 'number'.",
+    "\x1b[31mCannot find\x1b[0m module \x1b[33m'convex/values'\x1b[0m",
+    'Could \x1b[31mnot\x1b[0m resolve \x1b[33m"./missing-module"\x1b[0m',
+  ]) assert.equal(localBackendStartupFailure(output), true);
+});
+
+test("normal colored and linked startup output is not a terminal diagnostic", () => {
+  for (const output of [
+    "\x1b[2K\r\x1b[36mPreparing Convex functions…\x1b[0m",
+    "\x1b[32m✔ 21:10:12 Convex functions ready! (3.87s)\x1b[0m",
+    "\x1b]8;;https://docs.convex.dev\x07Using cached local backend\x1b]8;;\x07",
+  ]) assert.equal(localBackendStartupFailure(output), false);
+});
+
 test("preparation copies current working sources and only disposable QA fixtures without linked environments", t => {
   const area = fs.mkdtempSync(path.join(os.tmpdir(), "driveos-local-runner-test-"));
   const source = path.join(area, "source"), output = path.join(area, "app");
@@ -149,6 +173,12 @@ test("preparation copies current working sources and only disposable QA fixtures
   prepareWorkingBackend(source, externalOutput, { qaFixturePath: externalFixture });
   assert.equal(fs.readFileSync(path.join(externalOutput, "convex/qaScanAnalysisReview.ts"), "utf8"), "// external disposable QA helper\n");
   assert.equal(fs.existsSync(path.join(source, "convex/qaScanAnalysisReview.ts")), false);
+  const sourceOnly = path.join(area, "source-only"), sourceOnlyApp = path.join(area, "source-only-app");
+  fs.cpSync(source, sourceOnly, { recursive: true, filter: filename => path.basename(filename) !== "node_modules" });
+  assert.equal(fs.existsSync(path.join(sourceOnly, "node_modules")), false);
+  prepareWorkingBackend(sourceOnly, sourceOnlyApp, { qaFixturePath: externalFixture, dependencyDirectory: path.join(source, "node_modules") });
+  assert.equal(fs.realpathSync(path.join(sourceOnlyApp, "node_modules")), fs.realpathSync(path.join(source, "node_modules")));
+  assert.equal(fs.existsSync(path.join(sourceOnly, "node_modules")), false, "A prepared source artifact remains unchanged when test dependencies come from the checkout");
   assert.throws(() => prepareWorkingBackend(source, output), /fresh app directory/);
   assert.throws(() => prepareWorkingBackend(source, path.join(source, "inside-app")), /outside the checkout/);
 });

@@ -1,0 +1,39 @@
+// Disposable-only instrumentation. Original registration builders and inferred
+// handler/validator types remain intact; only their execution is instrumented.
+import { makeFunctionReference, getFunctionName } from "convex/server";
+const LIMIT = 16;
+export async function beginQaBudget<T>(context: T, args: any, name: string) {
+  for (const value of [process.env.CONVEX_CLOUD_URL, process.env.CONVEX_SITE_URL]) { const u = new URL(value || ""); if (u.protocol !== "http:" || !["localhost", "127.0.0.1", "[::1]"].includes(u.hostname)) throw Error("QA budget requires disposable loopback"); }
+  const raw: any = context; let calls = 0; const started = Date.now(); let tenantId = args.tenantId;
+  if (!tenantId && args.workspaceId && raw.db) { const id = raw.db.normalizeId("analysisWorkspaces", args.workspaceId); tenantId = id ? (await raw.db.get(id))?.tenantId : undefined; }
+  const finisher = ["scans.finishManualAnalysis", "scans.recordAnalysisComplete", "scans.restoreAnalysisAfterFailure"].includes(name);
+  const state = raw.db && tenantId && (name === "analysisRunner.advance" || finisher)
+    ? await raw.db.query("analysisState").withIndex("by_tenant", (q: any) => q.eq("tenantId", tenantId)).first() : null;
+  const presentedToken = name === "analysisRunner.advance" ? args.token : args.checkpointToken;
+  const executingOwner = state?.analysisCheckpoint && state.analysisCheckpoint.token === presentedToken ? state.analysisFunctionId : undefined;
+  const owner = executingOwner ? await raw.db.system.get(executingOwner) : null;
+  let schedulerCancelAttempts = 0, selfCancelAttempts = 0;
+  const proxy = new Proxy(raw, { get(target, property) {
+    if (["runMutation", "runQuery", "runAction"].includes(String(property)) && typeof target[property] === "function") return (...input: any[]) => { if (++calls > LIMIT) throw Error(`QA_INDIVIDUAL_INVOCATION_CALL_LIMIT: ${name} exceeded ${LIMIT} service calls`); return target[property](...input); };
+    if (property === "scheduler") return new Proxy(target.scheduler, { get(scheduler, key) {
+      if (key === "runAfter") return (delay: any, reference: any, payload: any) => scheduler.runAfter(getFunctionName(reference) === "analysisRunner:advance" ? Math.max(delay, 35) : delay, reference, payload);
+      if (key === "cancel") return async (id: any) => { schedulerCancelAttempts++; if (executingOwner && String(id) === String(executingOwner)) { selfCancelAttempts++; throw Error("QA_STRICT_SELF_CANCEL_REJECTED: a scheduled mutation must not cancel itself"); } return scheduler.cancel(id); };
+      return scheduler[key];
+    } });
+    return target[property];
+  } });
+  const observation = { context: proxy as T, failed: false, async finish() {
+    if (raw.db && tenantId && !observation.failed && name !== "analysisRunner.advance") {
+      const control = await raw.db.query("analysisEntries").withIndex("by_workspace_kind_key", (q: any) => q.eq("workspaceId", `qa-timeout-control:${tenantId}`).eq("kind", "qa-timeout-control").eq("key", "control")).first();
+      if (control?.value?.failFunction === name) throw Error("QA_INJECTED_PAGE_FAILURE_AFTER_WRITES: nested page must roll back");
+    }
+    if (tenantId) {
+      const metadata = { tenantId, name, calls, elapsedMs: Date.now() - started, failed: observation.failed,
+        schedulerCancelAttempts, selfCancelAttempts, protectedExecutingOwner: Boolean(executingOwner), ownerState: owner?.state?.kind ?? "none",
+        ...(finisher && executingOwner ? { terminalOutcome: name === "scans.restoreAnalysisAfterFailure" || args.success === false ? "failure" : "success" } : {}) };
+      if (raw.db) await raw.db.insert("auditLogs", { tenantId, action: "qa_timeout_step", entityType: "localQa", message: name, metadata, createdAt: Date.now() });
+      else await raw.runMutation(makeFunctionReference("qaScanAnalysisReview:timeoutTrace"), metadata);
+    }
+  } };
+  return observation;
+}

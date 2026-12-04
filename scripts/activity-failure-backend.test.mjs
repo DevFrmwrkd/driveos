@@ -27,6 +27,7 @@ function load(filename) {
 }
 const audit = load(path.join(root, "convex/audit.ts"));
 const cleanup = load(path.join(root, "convex/cleanup.ts"));
+const { insertApprovedJob } = load(path.join(root, "convex/jobUtils.ts"));
 const { safeFailureReason, makeActivityFailureSnapshot } = load(path.join(root, "convex/activityFailure.ts"));
 
 function fixture({ signedIn = true, role = "viewer" } = {}) {
@@ -73,6 +74,49 @@ test("legacy failures expose their exact reason and operation without changing t
   assert.equal(visible.message, "Agent scan job failed."); assert.deepEqual(event, before);
   assert.equal(f.reads[0].table, "auditLogs"); assert.equal(f.reads[0].index, "by_tenant_createdAt");
   assert.deepEqual(f.reads[0].options, { numItems: 100, cursor: null, maximumRowsRead: 100, maximumBytesRead: 1_048_576 });
+});
+
+test("new scan queue events never treat affected-file inputs as discovered scan counts", async () => {
+  for (const fileIds of [undefined, [], ["files:one", "files:two"]]) {
+    const f = fixture();
+    const jobId = await insertApprovedJob(f.ctx, { tenantId: f.tenantId, machineId: f.machineId,
+      requestedBy: "synthetic@driveos.test", action: "scan", fileIds, result: { driveId: f.driveId } });
+    const [visible] = await f.list();
+    assert.equal(visible.entityId, jobId);
+    assert.equal(visible.message, "Scan requested. File count is not known when queued.");
+    assert.equal(f.docs.get(visible._id).message, visible.message);
+    assert.deepEqual(f.docs.get(jobId).affectedFileIds, fileIds ?? []);
+  }
+});
+
+test("legacy scan queue wording is corrected only in the read projection without fetching jobs or changing history", async () => {
+  const f = fixture();
+  const rows = [0, 12].map(count => f.add("auditLogs", { tenantId: f.tenantId, action: "job_approve", entityType: "cleanupJob",
+    entityId: "cleanupJobs:expired", machineId: f.machineId, message: `Queued scan for ${count} file(s).`, createdAt: f.now }));
+  const before = structuredClone(rows), visible = await f.list();
+  assert.ok(visible.every(event => event.message === "Scan requested. File count is not known when queued."));
+  assert.deepEqual(rows, before);
+  assert.equal(f.pointReads.some(id => id.startsWith("cleanupJobs:")), false);
+  assert.deepEqual(f.reads.filter(read => read.table === "auditLogs").map(read => read.options),
+    [{ numItems: 100, cursor: null, maximumRowsRead: 100, maximumBytesRead: 1_048_576 }]);
+});
+
+test("real zero-file completions, file-operation counts and unrelated queue messages remain unchanged", async () => {
+  const f = fixture();
+  const cases = [
+    { action: "scan_completed", entityType: "scanSession", message: "Scan completed: 0 files." },
+    { action: "job_completed", entityType: "cleanupJob", message: "Queued scan for 0 file(s)." },
+    { action: "job_approve", entityType: "other", message: "Queued scan for 0 file(s)." },
+    { action: "job_approve", entityType: "cleanupJob", message: "Queued quarantine for 2 file(s)." },
+    { action: "job_approve", entityType: "cleanupJob", message: "Queued purge for 0 file(s)." },
+    { action: "job_approve", entityType: "cleanupJob", message: "Custom scan request for 0 files." },
+  ].map(value => f.add("auditLogs", { ...value, tenantId: f.tenantId, createdAt: f.now }));
+  const visible = new Map((await f.list()).map(event => [event._id, event]));
+  for (const original of cases) assert.equal(visible.get(original._id).message, original.message);
+  for (const [action, fileIds] of [["quarantine", ["files:one", "files:two"]], ["restore", ["files:one"]], ["purge", []]]) {
+    const jobId = await insertApprovedJob(f.ctx, { tenantId: f.tenantId, machineId: f.machineId, requestedBy: "synthetic@driveos.test", action, fileIds });
+    assert.equal((await f.list()).find(event => event.entityId === jobId).message, `Queued ${action} for ${fileIds.length} file(s).`);
+  }
 });
 
 test("legacy enrichment requires exact tenant, machine, failure state, and event-time identity", async () => {

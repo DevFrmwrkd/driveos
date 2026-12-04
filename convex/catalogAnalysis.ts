@@ -5,6 +5,7 @@ interface CatalogAnalysisState {
   scheduled?: boolean;
   analysisRunId?: number;
   analysisFunctionId?: string;
+  analysisCheckpoint?: { deadline: number };
   scanAnalysisRequestVersion?: number;
   scanAnalysisResolvedVersion?: number;
   resultBuildRunId?: string;
@@ -88,9 +89,22 @@ export async function cachedDuplicatesAreCurrent(ctx: any, tenantId: string): Pr
 // approval stays available because it revalidates every file and keep copy.
 export async function publicationInProgress(ctx: any, state: CatalogAnalysisState | null | undefined): Promise<boolean> {
   if (!state?.resultBuildRunId) return false;
+  if (state.analysisCheckpoint) {
+    const owner = state.analysisFunctionId ? await ctx.db.system.get(state.analysisFunctionId) : null;
+    if (state.analysisCheckpoint.deadline <= Date.now() || !owner || !["pending", "inProgress"].includes(owner.state?.kind)) return false;
+  }
   const id = ctx.db.normalizeId("analysisWorkspaces", state.resultBuildRunId);
   const work = id ? await ctx.db.get(id) : null;
-  return work?.status === "active" && work.deadline > Date.now();
+  if (work?.status !== "active" || work.deadline <= Date.now()) return false;
+  if (work.owned) {
+    if (!ownsAnalysisRun(state, work.analysisRunId)) return false;
+    if (work.ownerFunctionId) {
+      if (state.analysisFunctionId !== work.ownerFunctionId) return false;
+      const owner = await ctx.db.system.get(work.ownerFunctionId);
+      if (!owner || !["pending", "inProgress"].includes(owner.state?.kind)) return false;
+    }
+  }
+  return true;
 }
 
 export function canPublishAnalysis(state: CatalogAnalysisState | null | undefined, capturedGeneration: number | undefined): boolean {

@@ -1,0 +1,306 @@
+{
+  "formatVersion": 1,
+  "scope": "production root module metadata only",
+  "verifiedAt": "2026-12-04T11:50:29.676Z",
+  "deployment": "determined-anaconda-827",
+  "baselineRelease": "desktop-v1.2.6",
+  "baselineReleaseSourceCommit": "9218c81d89b892e13a159664610157b66b3ec21b",
+  "baseProfile": "scan-tracker",
+  "baseProfilePatchSha256": "31ce270305b4b157c256cc85f828dd5d8d1dcba5a7fb0b391bd108aa2a5c8b92",
+  "rootModules": [
+    {
+      "path": "_deps/3EE4OKR2.js",
+      "hash": "0dae4560e051cbc6a920f6bf62c747f3c5226f93cc02cc54f30a8e5b6e388acb",
+      "environment": "isolate"
+    },
+    {
+      "path": "_deps/3JM6RQ2M.js",
+      "hash": "1a902a6c42f71a89836e4152442198269ac2e07424d6203f78f4aacc98bcea2d",
+      "environment": "isolate"
+    },
+    {
+      "path": "_deps/445AYSSK.js",
+      "hash": "ff397cd121612b25c8b855c6533163a48a1b2df61cbeeaa85531f77209b06d2f",
+      "environment": "isolate"
+    },
+    {
+      "path": "_deps/62EH6LI4.js",
+      "hash": "a249425afb33e680832f3eb14792415c4aa24c4abfeab72b48ca5e6e2bd2e8b9",
+      "environment": "isolate"
+    },
+    {
+      "path": "_deps/74E2YLOO.js",
+      "hash": "01c8ab2a58bb564f799a4665a1221a4927f3b62b4161b0a00afd13664409303d",
+      "environment": "isolate"
+    },
+    {
+      "path": "_deps/7QRO55YY.js",
+      "hash": "57eaac7f3066d601d1963a341e18e5702308008f9350bdc87c1db15460fba194",
+      "environment": "isolate"
+    },
+    {
+      "path": "_deps/EDESV7HJ.js",
+      "hash": "5ecaff9647c669c3a6068f9295ade23dc61e72c41406404def65f23bc04e4113",
+      "environment": "isolate"
+    },
+    {
+      "path": "_deps/HRJWE35T.js",
+      "hash": "0d914d966bd54ada0a822442be824b64908768b9c24c00c453a96526b68b3ebb",
+      "environment": "isolate"
+    },
+    {
+      "path": "_deps/ITXQ7S4H.js",
+      "hash": "6a39351e7d5e5913fd8470783b2453de2724c53b1df477c3ffd8f81f1f18b5e7",
+      "environment": "isolate"
+    },
+    {
+      "path": "_deps/JY4UNAWF.js",
+      "hash": "501ce397caf78cf0710d17454ccf058817c51112c39492ebb983e68744913ec8",
+      "environment": "isolate"
+    },
+    {
+      "path": "_deps/KTVA7NZW.js",
+      "hash": "a3067e271edf8a74176f43e091c48cd14b349ee91fece90b5f836bdbcd7a5cbc",
+      "environment": "isolate"
+    },
+    {
+      "path": "_deps/LG5KWSPI.js",
+      "hash": "b9162dfee744c8ca12577f7276f64d646b0911660a25407228f9361a4308fe8a",
+      "environment": "isolate"
+    },
+    {
+      "path": "_deps/LKDHT7E2.js",
+      "hash": "52bbe60c62170129b6550bdc41617c5e54aed9b49ab84801690c9da02e16af68",
+      "environment": "isolate"
+    },
+    {
+      "path": "_deps/OBFFGNWL.js",
+      "hash": "557b080a6dfa1f797b04a0e45b28fe79a834f79a60cfa02680b9c3efc62f2227",
+      "environment": "isolate"
+    },
+    {
+      "path": "_deps/P6Y3OFSY.js",
+      "hash": "dd5f6716f432d8ea4f134a3fd136d6b5f1db8388c44455ae979c7a7fb5c95dcc",
+      "environment": "isolate"
+    },
+    {
+      "path": "_deps/PBOACOPN.js",
+      "hash": "4a98f929a62f3a4cdd332f40029f0e5e1b5ed6cadff51a711b54a2e374f2fdeb",
+      "environment": "isolate"
+    },
+    {
+      "path": "_deps/RLBCPBLR.js",
+      "hash": "e21b485a2972429b2f44c227ba323cf68a988a3737dfdd362070bdc4f921292f",
+      "environment": "isolate"
+    },
+    {
+      "path": "_deps/V7E45PW6.js",
+      "hash": "33b1a2acba6826958e0b0662fb765beac868be21b27052bf6e9564fd84328065",
+      "environment": "isolate"
+    },
+    {
+      "path": "_deps/YEPFNT3T.js",
+      "hash": "02b541790bebab2b9e2411fcf6d026f225ad799174a78af965c61cca6b8dffe8",
+      "environment": "isolate"
+    },
+    {
+      "path": "_deps/YTBPORHT.js",
+      "hash": "98cea3314644fec6dfa6d44b8caa06369c71b2195b39965cf9524995a8d5f447",
+      "environment": "isolate"
+    },
+    {
+      "path": "_deps/YXXG3D67.js",
+      "hash": "e041480f01db57656ad4a0afc98bd882dfe86a012f8647ac0fe6e46367f328b2",
+      "environment": "isolate"
+    },
+    {
+      "path": "access.js",
+      "hash": "f5b8e16e7ef42b95ac7c5904cfeef71c5e2a1c460a03ad1d8ae161b6a332d6c1",
+      "environment": "isolate"
+    },
+    {
+      "path": "activityFailure.js",
+      "hash": "52d75d78addc6f4a8c3fcb26c9b8b01b577bc2f709a11896e379e085b51f2621",
+      "environment": "isolate"
+    },
+    {
+      "path": "admin.js",
+      "hash": "70124749fb035f0945f8bc44e8bdd53cea9d3e0233f345a3971b1b00b29cc1c2",
+      "environment": "isolate"
+    },
+    {
+      "path": "agentAuth.js",
+      "hash": "fb009bd1962fb116281ea38235604e4c89de98780e46ac13988d04e134ccf12f",
+      "environment": "isolate"
+    },
+    {
+      "path": "analysisWorkspace.js",
+      "hash": "b33b53eba2a0321dee18abca70b960fc2f7bca7878df8aa9ebb68f133e554ef5",
+      "environment": "isolate"
+    },
+    {
+      "path": "archive.js",
+      "hash": "38431d6ce081807eb473db3f5a61683612f4fb762c3cf3ebb83a8f1a4133590d",
+      "environment": "isolate"
+    },
+    {
+      "path": "audit.js",
+      "hash": "958d07c586524e5cc2c18c98e6ce3dd22bdeeace2ce9ab1797c7f96ef5bfe707",
+      "environment": "isolate"
+    },
+    {
+      "path": "auth.config.js",
+      "hash": "5fedbad231fec95226b92986cc518d4cee140df7d8ae51cbc8e2e2040a62377c",
+      "environment": "isolate"
+    },
+    {
+      "path": "auth.js",
+      "hash": "85ac050dc8e3d33d6f352ab100d610ead94de57ce043572ffe0177f7a46eda03",
+      "environment": "isolate"
+    },
+    {
+      "path": "catalogAnalysis.js",
+      "hash": "465f6ceb56996267cf61aacd0046ea83f2d718f64bb4a85cf4d1498d849b22cb",
+      "environment": "isolate"
+    },
+    {
+      "path": "catalogObservations.js",
+      "hash": "f4a0a512f3bbd54887b994b2d6e76f3934f63026f054fc3ad51a7c0393e93c7f",
+      "environment": "isolate"
+    },
+    {
+      "path": "cleanup.js",
+      "hash": "c9185788f87822f752874c767207ed48898233f1bdef551d2588698f37b4f2aa",
+      "environment": "isolate"
+    },
+    {
+      "path": "cloud.js",
+      "hash": "08701ab6cefaabaee7a8342015a552f65dd79e0f467c145ea8b2dc21c1e54188",
+      "environment": "isolate"
+    },
+    {
+      "path": "compaction.js",
+      "hash": "210ef878e55c9a57e116dfd021623fc82aac0a66cfd9a19bcc58d3e256791250",
+      "environment": "isolate"
+    },
+    {
+      "path": "convex.config.js",
+      "hash": "d05a49666d023905780378cf050ada3e05ac8b9b0ab60068385e26cab7d0363e",
+      "environment": "isolate"
+    },
+    {
+      "path": "crons.js",
+      "hash": "11e0ac42b170a660dda825f4ddac04790e0d5423e784a296fdef5900341126a9",
+      "environment": "isolate"
+    },
+    {
+      "path": "demoSeedPolicy.js",
+      "hash": "3ad22631f7b0211725a7f8981301c6e36e413ad4a9c58b75d4f28bbb9608c524",
+      "environment": "isolate"
+    },
+    {
+      "path": "drives.js",
+      "hash": "c984120ee4d2c56aefc51f3962a89932c712f668302d0a213dd2ac60841c6637",
+      "environment": "isolate"
+    },
+    {
+      "path": "duplicates.js",
+      "hash": "18c0f3f947dd44ea9b80ea4af1546d45246c663d62cd9fa3a1867416c1679373",
+      "environment": "isolate"
+    },
+    {
+      "path": "emails.js",
+      "hash": "9452464e3d578b0bc3a288c621ade7e091b6e4d032948e8f97923376000bc3ac",
+      "environment": "isolate"
+    },
+    {
+      "path": "files.js",
+      "hash": "88102d58dcae0d37875328ccb9dc6fadb1ac2f9dff3652f203780118cf9f4d06",
+      "environment": "isolate"
+    },
+    {
+      "path": "http.js",
+      "hash": "84780004db827f90e03382112f6ea7a834c1cce2e66beafebdb22d88fb36015b",
+      "environment": "isolate"
+    },
+    {
+      "path": "invitations.js",
+      "hash": "b7386e8cfa0c5ed76b6842d20da4e2084ee28a8337459b8f8d453fe88ae5d037",
+      "environment": "isolate"
+    },
+    {
+      "path": "jobLease.js",
+      "hash": "fb43b4e5864bec778cf8eceb2a7e77f1534e91fcce32e80020a11be0478f32f2",
+      "environment": "isolate"
+    },
+    {
+      "path": "jobUtils.js",
+      "hash": "96df51e163d5a471dae53a27100fd7d417bc590ef53a1330269e0c451ffa1b61",
+      "environment": "isolate"
+    },
+    {
+      "path": "keepCopy.js",
+      "hash": "4426ae03e00fdcde24b647c6087fdfcb98e90fd90000708e9b1d2582b68faf02",
+      "environment": "isolate"
+    },
+    {
+      "path": "projects.js",
+      "hash": "697a6909c1814fd76d502bd8493490baf7790f118b2594e25e3acf6bf0b3a9d5",
+      "environment": "isolate"
+    },
+    {
+      "path": "rateLimits.js",
+      "hash": "b7fde14aff73b00f3a2a649307a1635f849ee4fe4a082f2036803dd5fbc5f20c",
+      "environment": "isolate"
+    },
+    {
+      "path": "recommendations.js",
+      "hash": "7e95bd02acb550f2a50523dcb731b3a3a00476ca6f84fb59db294f05019b4e28",
+      "environment": "isolate"
+    },
+    {
+      "path": "ResendOTP.js",
+      "hash": "300d32b712de0c0fc39b97f0db57a09e5ff44ab6b1fd7693c25091f2958277a1",
+      "environment": "isolate"
+    },
+    {
+      "path": "retention.js",
+      "hash": "a925b2c56a71869ed0b0fc8bfa96db71e25bde6bb6850496957b98942e61a979",
+      "environment": "isolate"
+    },
+    {
+      "path": "scans.js",
+      "hash": "4f2ecbcb9938bbe4d00fd2f50f5780793a4628880efbf469a84d13d18ee1d2af",
+      "environment": "isolate"
+    },
+    {
+      "path": "schema.js",
+      "hash": "040ad162ad60bbcb04da79d371e535200dfe71cfb3d1710bc67781502c705a1c",
+      "environment": "isolate"
+    },
+    {
+      "path": "seed.js",
+      "hash": "ca00ffa08479f827cc2d5836d9f219274ea87f92e297ae7ff11e35fc7b95268c",
+      "environment": "isolate"
+    },
+    {
+      "path": "settings.js",
+      "hash": "6432416f256c7722a5e9c02868414516d8818309523906aa86ff2d4b842a7315",
+      "environment": "isolate"
+    },
+    {
+      "path": "tenants.js",
+      "hash": "642ff6af584b6c01a56ffadc84e9bc98aaca2369a7a2e3b9e945d5a64673205e",
+      "environment": "isolate"
+    }
+  ],
+  "rootModuleCount": 57,
+  "moduleSetSha256": "45e375f427fcd56dca6a3b31a7477d7f23045bb5f0cdf5fbdc11757aef637e9c",
+  "schemaSha256": "a32d8008131a6114a0a43a59b5b157ab9bb988a25142da0aca148811c52f22cb",
+  "runtimeConfigurationUnchanged": true,
+  "childContractAndMountUnchanged": true,
+  "catalogRowsRead": 0,
+  "fullExports": 0,
+  "productionDocumentMutationsByVerification": 0,
+  "requiresFreshVerification": true
+}
