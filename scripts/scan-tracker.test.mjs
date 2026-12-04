@@ -357,7 +357,7 @@ test("empty history explains stale or current analysis without inventing a scan 
 });
 
 test("unknown versions remain unknown and prereleases do not satisfy the stable update", () => {
-  for (const [version, updateRequired] of [[undefined, false], ["unknown", false], ["1.2.3", true], ["v1.2.5", false], ["1.2.5-beta.1", true], ["1.2.5+build", false], ["2.0.0", false]]) {
+  for (const [version, updateRequired] of [[undefined, false], ["unknown", false], ["1.2.3", true], ["v1.2.5", false], ["1.2.5-beta.1", true], ["1.2.5+build", false], ["1.2.6", false], ["2.0.0", false]]) {
     const input = fixture(); input.agents[0].agentVersion = version;
     const row = makeScanTracker(input).current.rows[0];
     assert.equal(row.updateRequired, updateRequired, String(version));

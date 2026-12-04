@@ -184,10 +184,10 @@ test("the upgrade guide is local and every download stays pinned to the reviewed
   const data = inputs({ jobs: [job()], agents: [{ ...inputs().agents[0], agentVersion: "1.2.3" }] });
   const ui = harness({ data, props: { canRequest: true, onRequestScan: () => { scans++; }, onRequestAnalysis: () => { analyses++; } } });
   let tree = ui.render(); assert.equal(scans, 0); assert.equal(analyses, 0);
-  button(tree, "Update to 1.2.5").props.onClick(); tree = ui.render();
+  button(tree, "Update to 1.2.6").props.onClick(); tree = ui.render();
   const guide = section(tree, "Update DriveOS agent"), links = find(guide, "a");
-  assert.equal(links.length, 3); assert.match(text(guide), /Keep your existing profile and tracked folders/);
-  for (const link of links) { assert.match(link.props.href, /github\.com\/DevFrmwrkd\/driveos\/releases\/(?:download|tag)\/desktop-v1\.2\.5(?:\/|$)/); assert.equal(link.props.target, "_blank"); assert.match(link.props.rel, /noopener/); }
+  assert.equal(links.length, 3); assert.match(text(guide), /install version 1\.2\.6/); assert.match(text(guide), /Keep your existing profile and tracked folders/);
+  for (const link of links) { assert.match(link.props.href, /github\.com\/DevFrmwrkd\/driveos\/releases\/(?:download|tag)\/desktop-v1\.2\.6(?:\/|$)/); assert.equal(link.props.target, "_blank"); assert.match(link.props.rel, /noopener/); }
   assert.equal(scans, 0); assert.equal(analyses, 0); ui.unmount();
 });
 
@@ -227,7 +227,7 @@ for (const variant of ["unfinished report", "older agent"]) {
     assert.equal(text(find(tree, "button")[0]), "Re-run analysis", "History warnings must not replace the primary retry");
     const reports = find(tree, "details").find(node => text(find(node, "summary")[0]).startsWith("Latest desktop reports"));
     assert.ok(reports); assert.match(text(reports), /Offline media|Other computer/);
-    const guide = button(tree, variant === "older agent" ? "Update to 1.2.5" : "Check desktop app");
+    const guide = button(tree, variant === "older agent" ? "Update to 1.2.6" : "Check desktop app");
     guide.props.onClick(); await settled(); tree = ui.render();
     assert.ok(section(tree, variant === "older agent" ? "Update DriveOS agent" : "Check desktop scan status"));
     button(tree, "Re-run analysis").props.onClick(); await settled();

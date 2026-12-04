@@ -8,7 +8,7 @@ import ts from "typescript";
 
 // Execute the actual metadata handlers against a small tenant-scoped database.
 // These tests cannot read the file catalog or access a deployment.
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const root = process.env.DRIVEOS_TEST_BACKEND_ROOT || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const nodeRequire = createRequire(import.meta.url), modules = new Map();
 const ref = parts => new Proxy(() => {}, { get: (_target, key) => key === Symbol.toPrimitive ? () => parts.join(".") : ref([...parts, key]) });
 function load(filename) {

@@ -118,12 +118,12 @@ test("actual component shows the target computer, drive and desktop requirement 
   const tree = ui.render();
   assert.match(text(tree), /Computer: Studio Mac · Drive: My Book/);
   assert.match(text(tree), /Open in Finder/);
-  assert.match(text(tree), /updated DriveOS desktop app with folder-opening support/);
+  assert.match(text(tree), /Requires DriveOS 1\.2\.6 or later on this computer/);
   assert.equal(new URL(link(tree).props.href).searchParams.get("path"), valid.path);
   assert.deepEqual(ui.copies, []);
   assert.deepEqual(ui.notices, []);
   link(tree).props.onClick();
-  assert.match(text(ui.render()), /If no app opens, install a release with folder-opening support/);
+  assert.match(text(ui.render()), /If no app opens, install DriveOS 1\.2\.6 or later/);
   assert.deepEqual(ui.copies, []);
 });
 

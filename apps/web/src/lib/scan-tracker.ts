@@ -397,7 +397,7 @@ function attemptForRows(options: {
     detail = env.analysis?.error || "A current successful analysis after these scans has not been verified. Outdated results stay hidden.";
   } else {
     status = "waiting"; title = "Waiting for analysis";
-    detail = rows.some(row => row.updateRequired) ? "The scans finished, but this older agent did not confirm an analysis request. Update to 1.2.5 before the next Scan & Analyze." : "The scans finished, but no current analysis request or successful validation has been reported yet.";
+    detail = rows.some(row => row.updateRequired) ? "The scans finished, but this older agent did not confirm an analysis request. Update to 1.2.6 before the next Scan & Analyze." : "The scans finished, but no current analysis request or successful validation has been reported yet.";
   }
   return { ...options, status, title, detail, totalDrives: options.expectedDrives ?? rows.length,
     completedDrives, verifiedAt: fresh ? env.validatedAt : null, recovered: false,
