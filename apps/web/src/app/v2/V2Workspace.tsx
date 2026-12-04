@@ -219,7 +219,8 @@ export default function V2Workspace({
             jobs,
             audit,
             analysis,
-            now,
+            // Subscription reports can arrive between the lease-aging ticks.
+            now: Date.now(),
           })
         : null,
     [context, drives, agents, scans, jobs, audit, analysis, now],

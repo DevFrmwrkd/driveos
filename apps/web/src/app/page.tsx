@@ -401,7 +401,8 @@ function Workspace() {
   }));
   DB.audit = (convexAudit || []).map((a: any) => ({
     id: a._id, time: new Date(a.createdAt).toLocaleTimeString(), date: new Date(a.createdAt).toLocaleDateString(),
-    who: a.actorId || "System", action: a.message, kind: a.action,
+    who: a.actorId || (convexMachines || []).find((machine: any) => machine._id === a.machineId)?.name || "System", action: a.message, kind: a.action,
+    failureReason: typeof a.failure?.reason === "string" ? a.failure.reason : a.action === "job_failed" ? "The failure reason is not available in this activity record." : undefined,
   }));
   DB.scans = (convexScans || []).map((scan: any) => ({
     ...scan, id: scan._id, files: scan.filesScanned || 0, bytes: scan.bytesScanned || 0,

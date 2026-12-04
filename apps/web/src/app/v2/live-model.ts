@@ -61,6 +61,14 @@ export type RawAudit = ScopedRow & {
   machineId?: string;
   entityId?: string;
   entityType?: string;
+  failure?: {
+    operation?: unknown;
+    reason?: unknown;
+    source?: unknown;
+    driveId?: unknown;
+    machineId?: unknown;
+    jobId?: unknown;
+  };
 };
 export type RawAnalysis = {
   status: "idle" | "queued" | "running" | "completed" | "failed" | "stale";
@@ -100,7 +108,21 @@ export type LiveQueue = Omit<QueueRequest, "status"> & {
   obsoleteDrive: boolean;
 };
 export type LiveActivity = Omit<ActivityEvent, "kind"> & {
-  kind: ActivityEvent["kind"] | "other" | "scan_failed";
+  kind: ActivityEvent["kind"] | "other" | "scan_failed" | "job_failed" | "analysis_failed";
+  failure?: ActivityFailure;
+};
+export type ActivityFailure = {
+  operation: string;
+  operationLabel: string;
+  reason: string;
+  reportedError: string | null;
+  reasonRecorded: boolean;
+  nextStep: string;
+  stage: string | null;
+  source: "snapshot" | "job" | "event" | "unavailable";
+  machineId?: string;
+  driveId?: string;
+  jobId?: string;
 };
 export type LiveAnalysis = Omit<AnalysisSnapshot, "status" | "lastRunAt"> & {
   status: AnalysisSnapshot["status"] | "idle";
@@ -115,6 +137,7 @@ export type HistoryItem = {
   at: string;
   driveId?: string;
   agentId?: string;
+  failure?: ActivityFailure;
 };
 export type DashboardModel = {
   now: string;
@@ -186,8 +209,91 @@ function analysisModel(value: RawAnalysis | undefined): LiveAnalysis {
 function activityKind(action: string): LiveActivity["kind"] {
   if (action === "scan_start") return "scan_started";
   if (action === "scan_complete") return "scan_completed";
-  if (action === "job_failed") return "scan_failed";
+  if (action === "job_failed") return "job_failed";
+  if (action === "analysis_failed") return "analysis_failed";
   return "other";
+}
+
+const operationLabels: Record<string, string> = {
+  scan: "Scan", analysis: "Analysis", quarantine: "Quarantine", restore: "Restore",
+  purge: "Permanent deletion", generate_manifest: "Archive manifest",
+  create_folder_structure: "Folder setup", mark_ignored: "Catalog update",
+};
+function safeFailureText(value: unknown): string | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  return value.slice(0, 16_384)
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ")
+    .replace(/-----BEGIN(?: [A-Z]+)* PRIVATE KEY-----[\s\S]*?(?:-----END(?: [A-Z]+)* PRIVATE KEY-----|$)/g, "[redacted private key]")
+    .replace(/\b(Bearer|Basic|Convex)\s+[^\s"'<>]+/gi, "$1 [redacted]")
+    .replace(/(\b(?:authorization|password|passwd|secret|client[_-]?secret|private[_-]?key|token|session[_-]?token|access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?key|admin[_-]?key|claim[_-]?token|cookie)\b["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, "$1[redacted]")
+    // A bounded read can end inside a token; redact its prefix too.
+    .replace(/\beyJ[A-Za-z0-9_.-]+/g, "[redacted]")
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b/g, "[redacted]")
+    .replace(/\b[a-f0-9]{64}\b/gi, "[redacted]")
+    .replace(/(https?:\/\/)[^\s/@]+@/gi, "$1[redacted]@")
+    .replace(/([?&][^\s=&#"'<>]{1,80}=)[^\s&#"'<>]*/g, "$1[redacted]")
+    .trim().slice(0, 2000) || null;
+}
+function failureInfo(value: {
+  operation: unknown; reason: unknown; source: ActivityFailure["source"];
+  machineId?: string; driveId?: string; jobId?: string;
+}): ActivityFailure {
+  const operation = typeof value.operation === "string" && Object.hasOwn(operationLabels, value.operation) ? value.operation : "unknown";
+  const reportedError = safeFailureText(value.reason);
+  let reason = reportedError || "The failure reason is not available in this activity record.";
+  let nextStep = reportedError
+    ? "Check the reported error on the owning app, or share the technical details with your administrator."
+    : "Check the owning app’s logs or ask your administrator to investigate this event. The available record does not explain the cause.";
+  let stage: string | null = operation === "analysis" ? "Catalog analysis" : null;
+  if (operation === "scan" && /Another scan is running\. Retry when it finishes\./i.test(reportedError || "")) {
+    reason = "Another scan was already running on this computer.";
+    nextStep = "Let the active scan finish, then try Scan & Analyze once. If this keeps happening, check the agent version on that computer.";
+    stage = "Starting scan";
+  } else if (operation !== "analysis" && /\b(EACCES|EPERM)\b|permission denied|access denied/i.test(reportedError || "")) {
+    nextStep = "Check the app’s permissions for the affected folder on the owning computer before retrying.";
+  } else if (operation !== "analysis" && /\bENOENT\b|no such file or directory|root (?:path |folder )?(?:is )?(?:missing|unavailable)|drive (?:is )?(?:missing|disconnected)/i.test(reportedError || "")) {
+    nextStep = "Check that the listed drive or folder is connected and available on the owning computer, then retry.";
+  } else if (operation === "analysis" && /memory|budget|catalog.{0,40}limit|too many files/i.test(reportedError || "")) {
+    nextStep = "Ask an administrator to review the analysis limit and this error before retrying.";
+  } else if (operation === "analysis" && reportedError) {
+    nextStep = "Review the analysis error in Scan & Analyze. You can re-run analysis without scanning the drives again.";
+  }
+  const identifier = (id: unknown) => typeof id === "string" && id.length <= 256 && !/[\u0000-\u001f\u007f]/.test(id) ? id : undefined;
+  const machineId = identifier(value.machineId), driveId = identifier(value.driveId), jobId = identifier(value.jobId);
+  return { operation, operationLabel: operationLabels[operation] || "Operation", reason, reportedError,
+    reasonRecorded: reportedError !== null, nextStep, stage, source: reportedError ? value.source : "unavailable",
+    ...(machineId ? { machineId } : {}), ...(driveId ? { driveId } : {}),
+    ...(jobId ? { jobId } : {}) };
+}
+function auditFailure(audit: RawAudit, job: RawJob | undefined): ActivityFailure | undefined {
+  if (audit.action === "analysis_failed") {
+    const message = safeFailureText(audit.message);
+    const error = message?.match(/^Analysis failed:\s*([\s\S]+)$/i)?.[1] || null;
+    return failureInfo({ operation: "analysis", reason: error, source: error ? "event" : "unavailable", machineId: audit.machineId });
+  }
+  if (audit.action !== "job_failed" || audit.entityType !== "cleanupJob") return undefined;
+  const supplied = audit.failure;
+  const validSnapshot = supplied && typeof supplied === "object" &&
+    ["snapshot", "job", "unavailable"].includes(String(supplied.source)) &&
+    (!supplied.jobId || supplied.jobId === audit.entityId) &&
+    (!supplied.machineId || supplied.machineId === audit.machineId);
+  if (validSnapshot && supplied.source !== "unavailable") return failureInfo({ operation: supplied.operation, reason: supplied.reason,
+    source: supplied.source as ActivityFailure["source"], machineId: audit.machineId,
+    driveId: typeof supplied.driveId === "string" ? supplied.driveId : undefined,
+    jobId: typeof supplied.jobId === "string" ? supplied.jobId : audit.entityId });
+  const matched = audit.entityType === "cleanupJob" && audit.machineId && job && job._id === audit.entityId &&
+    job.machineId === audit.machineId && job.status === "failed" && job.updatedAt === audit.createdAt;
+  return failureInfo({ operation: matched ? job.action : validSnapshot ? supplied.operation : "unknown", reason: matched ? job.result?.error : null,
+    source: matched ? "job" : "unavailable", machineId: audit.machineId,
+    driveId: matched && typeof job.result?.driveId === "string" ? job.result.driveId : undefined, jobId: audit.entityId });
+}
+
+export function activityFailurePresentation(value: NonNullable<RawAudit["failure"]>): ActivityFailure {
+  const source = ["snapshot", "job"].includes(String(value.source)) ? value.source as "snapshot" | "job" : "unavailable";
+  return failureInfo({ operation: value.operation, reason: value.reason, source,
+    machineId: typeof value.machineId === "string" ? value.machineId : undefined,
+    driveId: typeof value.driveId === "string" ? value.driveId : undefined,
+    jobId: typeof value.jobId === "string" ? value.jobId : undefined });
 }
 
 /** All source queries are authenticated and tenant-scoped. Keep a second scope
@@ -235,7 +341,8 @@ export function makeDashboardModel(input: RawInputs): DashboardModel {
   const scans = scoped(input.scans).filter(
     (scan) => positiveTimestamp(scan.startedAt) && scan.startedAt <= now,
   );
-  const jobs = scoped(input.jobs).filter((job) => job.action === "scan");
+  const allJobs = scoped(input.jobs);
+  const jobs = allJobs.filter((job) => job.action === "scan");
   const audits = scoped(input.audit);
   const agentMap = new Map(agents.map((agent) => [agent._id, agent]));
   const driveMap = new Map(drives.map((drive) => [drive._id, drive]));
@@ -419,6 +526,7 @@ export function makeDashboardModel(input: RawInputs): DashboardModel {
           ? scans.find((row) => row._id === audit.entityId)
           : undefined;
       let kind = activityKind(audit.action);
+      const failure = auditFailure(audit, allJobs.find(row => row._id === audit.entityId));
       if (audit.action === "scan_complete" && scan) {
         kind =
           scan.status === "partial"
@@ -434,20 +542,20 @@ export function makeDashboardModel(input: RawInputs): DashboardModel {
           ? "scan_partial"
           : "scan_failed";
       }
-      if (audit.action === "job_failed") {
-        const job = jobs.find((row) => row._id === audit.entityId);
-        if (!job) kind = "other";
-      }
+      if (audit.action === "job_failed" && failure?.operation === "scan") kind = "scan_failed";
+      const failedDrive = failure?.driveId ? driveMap.get(failure.driveId) : undefined;
+      const driveLabel = failedDrive && failedDrive.machineId === failure?.machineId ? failedDrive.label : null;
+      const owner = audit.machineId ? agentMap.get(audit.machineId)?.name || "Owning computer not reported" : "Workspace activity";
       return {
         id: audit._id,
         kind,
-        title: audit.message || audit.action.replaceAll("_", " "),
-        detail: audit.machineId
-          ? agentMap.get(audit.machineId)?.name || "Owning agent"
-          : "Workspace activity",
+        title: failure ? `${failure.operationLabel} failed` : safeFailureText(audit.message) || audit.action.replaceAll("_", " "),
+        detail: failure ? [owner, driveLabel || (failure.driveId ? "Recorded drive is no longer available" : null), failure.reason].filter(Boolean).join(" · ") : owner,
         at: iso(audit.createdAt)!,
         ...(scan?.driveId ? { driveId: scan.driveId } : {}),
         ...(audit.machineId ? { agentId: audit.machineId } : {}),
+        ...(failure ? { failure } : {}),
+        ...(failure?.driveId ? { driveId: failure.driveId } : {}),
       };
     });
   model.history = jobs
@@ -469,7 +577,7 @@ export function makeDashboardModel(input: RawInputs): DashboardModel {
             ? "Scan failed"
             : "Scan completed"),
       detail:
-        job.result?.error ||
+        safeFailureText(job.result?.error) ||
         (job.status === "cancelled"
           ? "Request no longer active. Its original record is preserved."
           : job.status === "completed"
@@ -478,6 +586,8 @@ export function makeDashboardModel(input: RawInputs): DashboardModel {
       at: iso(job.updatedAt) || iso(job.createdAt) || model.now,
       ...(job.result?.driveId ? { driveId: job.result.driveId } : {}),
       ...(job.machineId ? { agentId: job.machineId } : {}),
+      ...(job.status === "failed" ? { failure: failureInfo({ operation: job.action, reason: job.result?.error,
+        source: "job", machineId: job.machineId, driveId: job.result?.driveId, jobId: job._id }) } : {}),
     }));
   model.analysis = analysisModel(input.analysis);
   model.windows = {

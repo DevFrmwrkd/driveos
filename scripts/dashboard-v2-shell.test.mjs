@@ -78,6 +78,7 @@ function harness({ component = "Shell", data = model(), props = {}, previousThem
       if (name === "react/jsx-runtime") return { jsx, jsxs: jsx, Fragment: Symbol.for("Fragment") };
       if (name.endsWith(".css")) return { __esModule: true, default: new Proxy({}, { get: (_, key) => String(key) }) };
       if (name.endsWith("/DraftIcon")) return { __esModule: true, default: props => jsx("svg", { "data-icon": props.name }), DriveOSMark: () => jsx("svg", { "data-icon": "brand" }) };
+      if (name === "./activity-failure-details") return { ActivityFailureLookup: () => null };
       if (name === "../../components/agent-update-notice") return load(path.resolve(path.dirname(filename), `${name}.tsx`));
       throw new Error(`Unexpected runtime dependency: ${name}`);
     };

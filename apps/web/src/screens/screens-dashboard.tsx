@@ -334,6 +334,7 @@ function ActivityRail({ go }: ScreenProps) {
     const m: Record<string, string[]> = {
       scan_complete: ["ok", "checkCircle"], scan_start: ["accent", "refresh"],
       analysis_complete: ["accent", "cpu"], job_create: ["warn", "broom"],
+      analysis_failed: ["risk", "alert"], job_failed: ["risk", "alert"],
       job_approve: ["ok", "check"], quarantine_restore: ["ok", "rotate"],
       project_create: ["cloud", "plus"], drive_remove: ["", "trash"],
       machine_token_issued: ["accent", "shield"],
@@ -351,6 +352,7 @@ function ActivityRail({ go }: ScreenProps) {
             h(Icon, { name: meta[1], size: 15 })),
           h("div", { style: { flex: 1, minWidth: 0 } },
             h("div", { className: "hi", style: { fontWeight: 600, fontSize: 12, lineHeight: 1.35 } }, a.action),
+            a.failureReason && h("div", { style: { marginTop: 5, fontSize: 12, lineHeight: 1.6, overflowWrap: "anywhere", color: "var(--tx)" } }, a.failureReason),
             h("div", { className: "muted", style: { fontSize: 11 } }, a.who)),
           h("span", { className: "mono dim", style: { fontSize: 10.5, flexShrink: 0 } }, a.time));
       }));

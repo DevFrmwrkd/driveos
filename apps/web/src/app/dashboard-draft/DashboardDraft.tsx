@@ -1011,7 +1011,7 @@ export default function DashboardDraft({
                     <span
                       className={
                         s.timelineMark +
-                        (["scan_partial", "scan_failed"].includes(event.kind)
+                        (["scan_partial", "scan_failed", "job_failed", "analysis_failed"].includes(event.kind)
                           ? " " + s.timelineWarning
                           : event.kind === "scan_started"
                             ? " " + s.timelineRunning
@@ -1022,7 +1022,7 @@ export default function DashboardDraft({
                     >
                       <Icon
                         name={
-                          ["scan_partial", "scan_failed"].includes(event.kind)
+                          ["scan_partial", "scan_failed", "job_failed", "analysis_failed"].includes(event.kind)
                             ? "warning"
                             : event.kind === "scan_started"
                               ? "refresh"

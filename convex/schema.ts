@@ -427,6 +427,12 @@ export default defineSchema({
     entityId: v.optional(v.string()),
     message: v.string(),
     metadata: v.optional(v.any()),
+    // Server-owned event-time failure snapshot. Public audit.add does not
+    // accept this field; legacy events are enriched only through fenced reads.
+    failure: v.optional(v.object({
+      operation: v.string(), reason: v.union(v.string(), v.null()),
+      jobId: v.string(), machineId: v.string(), driveId: v.optional(v.string()),
+    })),
     createdAt: v.number(),
   })
     .index("by_createdAt", ["createdAt"])
