@@ -46,7 +46,30 @@ export async function verifyDesktopFolderReveal({ main, executable, fixture, hom
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const backend = `http://127.0.0.1:${server.address().port}`;
   const link = (machine = machineId) => "driveos://reveal?" + new URLSearchParams({ v: "1", machine, tenant: tenantId, backend, path: selected });
-  let installedHook = false;
+  let installedHook = false, lastWindowsObservation = null;
+  function windowsState() {
+    const script = `
+      $root=$env:DRIVEOS_NATIVE_REVEAL_ROOT; $rows=@(); $errors=@(); $total=0;
+      $shell=New-Object -ComObject Shell.Application;
+      foreach($window in $shell.Windows()) {
+        $total++;
+        try {
+          $folder=[string]$window.Document.Folder.Self.Path;
+          if($folder.StartsWith($root,[StringComparison]::OrdinalIgnoreCase)) {
+            $selected=@(); foreach($item in $window.Document.SelectedItems()) {$selected += [string]$item.Path};
+            $rows += [pscustomobject]@{folder=$folder;location=[string]$window.LocationURL;title=[string]$window.LocationName;selected=$selected};
+          }
+        } catch { if($errors.Count -lt 8){$errors += $_.Exception.Message} }
+      }
+      $explorers=@(Get-Process -Name explorer -ErrorAction SilentlyContinue | Select-Object Id,SessionId);
+      [pscustomobject]@{windows=$rows;totalWindows=$total;errors=$errors;explorers=$explorers;probeSession=(Get-Process -Id $PID).SessionId} | ConvertTo-Json -Depth 6 -Compress
+    `;
+    const output = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+      encoding: "utf8", timeout: 10_000, windowsHide: true,
+      env: { ...process.env, DRIVEOS_NATIVE_REVEAL_ROOT: fixture },
+    }).trim();
+    return (lastWindowsObservation = JSON.parse(output));
+  }
   try {
     // The startup was disconnected, so changing this private profile cannot
     // start the background scheduler. Only explicit reveal identity is read.
@@ -112,6 +135,30 @@ export async function verifyDesktopFolderReveal({ main, executable, fixture, hom
     assert.equal(state.reveals.length, 0);
     assert.equal(state.confirmations[0].defaultId, 1); assert.equal(state.confirmations[0].cancelId, 1);
     assert.deepEqual(state.confirmations[0].buttons, ["Show in folder", "Cancel"]);
+    if (process.platform === "win32") {
+      // Hosted Windows can start without an initialized Explorer desktop. Open
+      // only the owned folder (never /select or the file) to establish the real
+      // Shell view, then clear its selection before the application's reveal.
+      execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+        "(New-Object -ComObject Shell.Application).Open($env:DRIVEOS_NATIVE_REVEAL_DIRECTORY)"], {
+        encoding: "utf8", timeout: 20_000, windowsHide: true,
+        env: { ...process.env, DRIVEOS_NATIVE_REVEAL_DIRECTORY: media },
+      });
+      const readyUntil = Date.now() + 30_000;
+      while (Date.now() < readyUntil && windowsState().windows.length === 0) await delay(250);
+      assert.ok(lastWindowsObservation.windows.length > 0, "The hosted Windows GUI session must expose its owned Explorer folder.");
+      execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
+        $root=$env:DRIVEOS_NATIVE_REVEAL_ROOT;
+        foreach($window in (New-Object -ComObject Shell.Application).Windows()) {
+          try { if(([string]$window.Document.Folder.Self.Path).StartsWith($root,[StringComparison]::OrdinalIgnoreCase)) {
+            foreach($item in @($window.Document.SelectedItems())) {$window.Document.SelectItem($item,0)}
+          }} catch {}
+        }`], {
+        encoding: "utf8", timeout: 20_000, windowsHide: true,
+        env: { ...process.env, DRIVEOS_NATIVE_REVEAL_ROOT: fixture },
+      });
+      assert.ok(windowsState().windows.every(window => window.selected.length === 0), "The Explorer precondition must not preselect the synthetic file.");
+    }
     await evaluate("globalThis.__driveosNativeFolderGate.answer = 0");
     await dispatch(link());
     state = await until(value => value.reveals.length === 1, "approved native file-manager reveal");
@@ -129,11 +176,14 @@ export async function verifyDesktopFolderReveal({ main, executable, fixture, hom
           // Finder may still be opening the first window / selecting the item.
         }
       } else {
-        const script = "$expected=$env:DRIVEOS_NATIVE_REVEAL_FILE; $found=$false; $windows=(New-Object -ComObject Shell.Application).Windows(); foreach($window in $windows){try{foreach($item in $window.Document.SelectedItems()){if($item.Path -eq $expected){$found=$true}}}catch{}}; if($found){'selected'}else{'waiting'}";
-        observed = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
-          encoding: "utf8", timeout: 10_000, windowsHide: true,
-          env: { ...process.env, DRIVEOS_NATIVE_REVEAL_FILE: fs.realpathSync(selected) },
-        }).trim() === "selected";
+        const expectedFile = fs.statSync(selected, { bigint: true });
+        observed = windowsState().windows.some(window => window.selected.some(candidate => {
+          try {
+            const canonical = fs.realpathSync(candidate), actualFile = fs.statSync(canonical, { bigint: true });
+            return actualFile.isFile() && (canonical === fs.realpathSync(selected) ||
+              (actualFile.ino > 0n && actualFile.dev === expectedFile.dev && actualFile.ino === expectedFile.ino));
+          } catch { return false; }
+        }));
       }
       if (!observed) await delay(250);
     }
@@ -147,6 +197,14 @@ export async function verifyDesktopFolderReveal({ main, executable, fixture, hom
     fs.writeFileSync(path.join(evidence, "native-folder-reveal.json"), JSON.stringify(proof, null, 2) + "\n");
     console.log("Native packaged folder reveal passed: " + JSON.stringify(proof));
     return proof;
+  } catch (error) {
+    if (process.platform === "win32") {
+      try { windowsState(); } catch (probeError) { lastWindowsObservation = { probeError: String(probeError.message) }; }
+      const diagnostic = { platform, expectedSyntheticFile: selected, observation: lastWindowsObservation };
+      fs.writeFileSync(path.join(evidence, "native-folder-reveal-failure.json"), JSON.stringify(diagnostic, null, 2) + "\n");
+      console.error("Native folder diagnostic: " + JSON.stringify(diagnostic));
+    }
+    throw error;
   } finally {
     if (installedHook) {
       await evaluate("(() => {const s=globalThis.__driveosNativeFolderGate; s.electron.dialog.showMessageBox=s.originalDialog; s.electron.shell.showItemInFolder=s.originalReveal; delete globalThis.__driveosNativeFolderGate;})()").catch(() => {});
