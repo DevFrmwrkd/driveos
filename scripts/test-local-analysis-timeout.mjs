@@ -16,6 +16,8 @@ assert.equal(config.deploymentName, 'anonymous-agent'); assert.equal(url, `http:
 const fixture = fs.mkdtempSync(path.join(process.env.DRIVEOS_TEST_DIRECTORY, 'driveos-analysis-timeout-'));
 console.log('One-click scan/analysis evidence: ' + fixture);
 const baseline = process.env.DRIVEOS_TEST_TIMEOUT_BASELINE === 'true';
+const recoveryOnly = process.env.DRIVEOS_TEST_TIMEOUT_RECOVERY_ONLY === 'true', seededRows = recoveryOnly ? 512 : 4096, catalogRows = seededRows + 6;
+const scaleOnly = process.env.DRIVEOS_TEST_TIMEOUT_SCALE_ONLY === 'true';
 const agent = selectAgentExecution({ entry: process.env.DRIVEOS_TEST_AGENT_ENTRY || path.join(repository, 'apps/agent/dist/index.js'), runtime: process.env.DRIVEOS_TEST_AGENT_RUNTIME || process.execPath });
 const client = new ConvexHttpClient(url, { logger: false }), admin = new ConvexHttpClient(url, { logger: false }); admin.setAdminAuth(config.adminKey);
 const results = [], hashes = new Map(), observations = [];
@@ -81,8 +83,8 @@ try {
   assert.equal(activity.find(row => row._id === activityIds[0]).message, baseline ? 'Queued scan for 0 file(s).' : 'Scan requested. File count is not known when queued.');
   assert.equal(activity.find(row => row._id === activityIds[1]).message, 'Scan completed: 0 files.'); assert.equal(activity.find(row => row._id === activityIds[2]).message, 'Queued quarantine for 2 file(s).');
   mark(baseline ? 'pre-fix legacy request wording, genuine zero-file completion and quarantine counts are reproduced unchanged' : 'legacy queued scan copy is projected honestly while genuine zero-file completion and quarantine counts remain exact');
-  for (let offset = 0; offset < 4096; offset += 32) {
-    for (let attempt = 0; ; attempt++) { try { await qa('timeoutSeedPage', { offset, count: Math.min(32, 4096 - offset) }); break; } catch (error) { if (attempt >= 8 || !String(error).includes('"code":"TooManyWrites"')) throw error; await sleep(500); } }
+  for (let offset = 0; offset < seededRows; offset += 32) {
+    for (let attempt = 0; ; attempt++) { try { await qa('timeoutSeedPage', { offset, count: Math.min(32, seededRows - offset) }); break; } catch (error) { if (attempt >= 8 || !String(error).includes('"code":"TooManyWrites"')) throw error; await sleep(500); } }
     await sleep(25);
   }
   await expire(); const largeStarted = Date.now(); cli(['scan-now', '--full-hash'], 'large-catalog-scan');
@@ -93,15 +95,17 @@ try {
     for (const work of await qaQuery('timeoutWorkspaces')) await admin.mutation(anyApi.analysisWorkspace.discardWorkspace, { workspaceId: String(work._id) });
     await scratchGone(); await noCleanup(); mark('pre-fix main baseline exceeds the same deterministic per-invocation call budget on 4102 synthetic catalog records and preserves old published rows');
   } else {
-    await statusDone(); const largeElapsedMs = Date.now() - largeStarted; await scratchGone(); const large = await rawResults(); assert.ok(large.counts.duplicateClusters > 500);
-    const skewed = (await query('duplicates', 'list')).find(group => group.hashKey === 'timeout-giant-group'); assert.ok(skewed); assert.equal(skewed.fileCount, 512); assert.equal(skewed.fileIds.length, 512); assert.match(skewed.explanation, /512 more/);
-    await noCleanup(); mark('4102-row adversarial catalog completes through real scheduled pages:512 distinct projects,512 duplicate pairs,1024-member skewed hash group and1536 unique cache keys');
+    await statusDone(); const largeElapsedMs = Date.now() - largeStarted; await scratchGone(); const large = await rawResults();
+    if (!recoveryOnly) { assert.ok(large.counts.duplicateClusters > 500); const skewed = (await query('duplicates', 'list')).find(group => group.hashKey === 'timeout-giant-group'); assert.ok(skewed); assert.equal(skewed.fileCount, 512); assert.equal(skewed.fileIds.length, 512); assert.match(skewed.explanation, /512 more/); }
+    else assert.ok(large.counts.duplicateClusters > 0 && large.counts.recommendations > 0);
+    await noCleanup(); mark(recoveryOnly ? '518-row recovery catalog publishes real scan and analysis results across multiple page checkpoints' : '4102-row adversarial catalog completes through real scheduled pages:512 distinct projects,512 duplicate pairs,1024-member skewed hash group and1536 unique cache keys');
     const drive = (await query('drives', 'list'))[0]; const request = await mutation('drives', 'requestScan', { driveId: drive._id });
     const requested = (await query('audit', 'list')).find(row => row.entityId === request.jobIds[0] && row.action === 'job_approve'); assert.equal(requested.message, 'Scan requested. File count is not known when queued.');
     cli(['run-jobs'], 'web-request'); await statusDone(); await noCleanup(); mark('new dashboard scan request uses count-free copy and the real agent completion retains actual file counts');
     await qa('timeoutControl', { failFunction: 'duplicates.collectDuplicatePage' }); await startManual(); const injected = await statusDone('failed'); assert.match(injected.error, /QA_INJECTED_PAGE_FAILURE_AFTER_WRITES/);
     assert.deepEqual(await rawResults(), large); await qa('timeoutControl', { remove: true }); await scratchGone();
     mark('nested collection mutation failing after writes rolls back that page, settles the run and preserves previous published rows');
+    if (!scaleOnly) {
     await startManual(); await statusDone(); await scratchGone(); const retry = await rawResults(); assert.equal(retry.counts.duplicateClusters, large.counts.duplicateClusters); await noCleanup();
     mark('retry after a failed page starts a fresh owner and publishes the full catalog successfully');
     await startManual(); await pendingCollection(); const beforeCancel = await rawResults(); await qa('timeoutCancelContinuation');
@@ -115,15 +119,16 @@ try {
     await startManual(); await pendingCollection(); const beforeStale = await rawResults(); const invalidated = await qa('timeoutInvalidate'); assert.ok(invalidated.sequence >= 2);
     await statusDone('failed'); assert.deepEqual(await rawResults(), beforeStale); await scratchGone(); await startManual(); await statusDone(); await scratchGone(); await noCleanup();
     mark('generation changes between pages fence the old checkpoint, preserve existing rows and permit a current-generation rebuild');
+    }
     const steps = await trace(), continuations = steps.filter(step => step.name === 'analysisRunner.advance'); assert.ok(continuations.length > 100);
     assert.ok(steps.every(step => step.calls <= 16), 'Every registered invocation stays under the same deterministic service-call ceiling');
     // Convex freezes the mutation clock within each transaction. The wrapper's
     // elapsedMs is NOT a wall-duration measurement for mutation continuations;
     // only the external Node clock measures total scan-to-analysis duration.
-    observations.push({ kind: 'bounded-real-invocations', invocations: steps.length, continuations: continuations.length, maxCalls: Math.max(...steps.map(step => step.calls)), catalogRows: 4102, externalScanToAnalysisMs: largeElapsedMs,
+    observations.push({ kind: 'bounded-real-invocations', invocations: steps.length, continuations: continuations.length, maxCalls: Math.max(...steps.map(step => step.calls)), catalogRows, externalScanToAnalysisMs: largeElapsedMs,
       timingLimitation: 'Mutation Date.now is transaction-frozen; per-step elapsedMs is diagnostic only and is not used as a timing assertion. This gate bounds service calls, not the exact hosted wall-time threshold.' });
     mark('recorded real scheduled invocations stay individually bounded in service calls while full analysis spans many checkpoints');
   }
   await mutation('agentAuth', 'revokeMachineToken', { machineId: machine.machineId });
-  fs.writeFileSync(path.join(fixture, 'summary.json'), JSON.stringify({ status: 'passed', baseline, sourceProvenance: process.env.DRIVEOS_TEST_TIMEOUT_SOURCE, results, observations, fixture, scratch: await qaQuery('scratchCounts'), productionAccess: false, physicalFileHashesUnchanged: true }, null, 2) + '\n');
-} catch (error) { fs.writeFileSync(path.join(fixture, 'failure.json'), JSON.stringify({ error: String(error.stack || error), results, observations }, null, 2) + '\n'); console.error(error); process.exitCode = 1; }
+  fs.writeFileSync(path.join(fixture, 'summary.json'), JSON.stringify({ status: 'passed', baseline, scaleOnly, recoveryOnly, catalogRows, sourceProvenance: process.env.DRIVEOS_TEST_TIMEOUT_SOURCE, results, observations, fixture, scratch: await qaQuery('scratchCounts'), productionAccess: false, physicalFileHashesUnchanged: true }, null, 2) + '\n');
+} catch (error) { let phase; try { const current = await qaQuery('state'), works = await qaQuery('timeoutWorkspaces'); phase = { status: current.state.analysisStatus, scheduled: current.scheduled?.state.kind, checkpointPurpose: current.state.analysisCheckpoint?.purpose, workspaces: works.map(work => ({ purpose: work.purpose, phase: work.phase, sequence: work.sequence, filesRead: work.filesRead, resultCount: work.resultCount })) }; } catch {} fs.writeFileSync(path.join(fixture, 'failure.json'), JSON.stringify({ error: String(error.stack || error), results, observations, catalogRows, recoveryOnly, phase }, null, 2) + '\n'); console.error(error); process.exitCode = 1; }

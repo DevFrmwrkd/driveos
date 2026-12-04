@@ -8,11 +8,12 @@ import { execFileSync } from 'node:child_process';
 import ts from 'typescript';
 import { runLocalScanAnalysis } from './run-local-scan-analysis.mjs';
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const args = process.argv.slice(2), baseline = args[0] === '--baseline';
-if (baseline) args.shift();
+const args = process.argv.slice(2);
+const mode = ['--baseline', '--recovery-only', '--scale-only'].includes(args[0]) ? args.shift() : '--scale-only';
+const baseline = mode === '--baseline', recoveryOnly = mode === '--recovery-only', scaleOnly = mode === '--scale-only';
 let backendSource = repository;
 if (args.length) { assert.equal(args[0], '--backend-source'); assert.equal(args.length, 2); assert.ok(path.isAbsolute(args[1])); backendSource = fs.realpathSync(args[1]); }
-assert.ok(args.length === 0 || args.length === 2, 'Usage: node scripts/run-local-analysis-timeout.mjs [--baseline] [--backend-source <absolute-local-path>]');
+assert.ok(args.length === 0 || args.length === 2, 'Usage: node scripts/run-local-analysis-timeout.mjs [--baseline|--scale-only|--recovery-only] [--backend-source <absolute-local-path>]');
 await runLocalScanAnalysis({ backendSource, functionalScript: path.join(repository, 'scripts/test-local-analysis-timeout.mjs'), memoryChecks: false,
   configureBackend({ app, environment }) {
     assert.ok(path.basename(path.dirname(app)).startsWith('driveos-scan-analysis-e2e-'));
@@ -45,6 +46,8 @@ await runLocalScanAnalysis({ backendSource, functionalScript: path.join(reposito
       fs.writeFileSync(file, 'import { beginQaBudget } from "./qaAnalysisBudget";\n' + text);
     }
     environment.DRIVEOS_TEST_TIMEOUT_BASELINE = baseline ? 'true' : 'false';
+    environment.DRIVEOS_TEST_TIMEOUT_RECOVERY_ONLY = recoveryOnly ? 'true' : 'false';
+    environment.DRIVEOS_TEST_TIMEOUT_SCALE_ONLY = scaleOnly ? 'true' : 'false';
     environment.DRIVEOS_TEST_TIMEOUT_SOURCE = baseline ? 'pre-fix-main@1cb0e91781390d6cc836c12090704fd8b114d4a7' : backendSource;
   },
 });

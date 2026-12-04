@@ -14,6 +14,8 @@ The installed Convex SDK is 1.40.0; its mutation context documents nested mutati
 
 New durable runs have a fixed two-hour total deadline, not a deadline renewed by replay. Existing standalone workspaces retain their old bounded behavior. Cleanup is scheduled after the durable deadline, and scratch cleanup never deletes catalog files. File/read/staging budgets, the five-minute cooldown, explicit approval for file operations, generation publication fences and the single stale-generation follow-up remain enforced.
 
+Already executing legacy actions are not silently converted or declared complete. Their existing ownership and deadlines remain fenced; subsequent normal requests use the durable runner. Delayed legacy completions cannot settle a newer checkpointed run. This change needs a backend update after review, but no new desktop installer.
+
 Scan queue events no longer report the number of affected input IDs as if it were a discovered file count. New requests say **“Scan requested. File count is not known when queued.”** The authenticated audit read projection corrects exact historical generated queue entries without rewriting stored history or fetching jobs/files. Actual zero-file completions and quarantine/restore/deletion counts remain unchanged.
 
 ## Verification scope
@@ -24,4 +26,38 @@ The regression stress test uses an explicit function-dispatch quota to expose th
 
 Production uses a composed backend profile rather than ordinary main. The prepare-only artifact for this PR must preserve the current scan-tracker profile and intentionally held ownership/upload/restore differences. Preparation is not deployment authorization; fresh production parity and a reviewed dry run remain prerequisites for any later rollout.
 
-Final test results and the draft PR link will be recorded after validation finishes.
+## Results
+
+| Check | Result |
+| --- | --- |
+| Full local regression | 723 passed, no failures or skips. |
+| Final local-runner guard tests | 16 passed; covers external dependency sources and fail-fast startup errors. |
+| Convex and desktop TypeScript | Passed. |
+| Production web build | Passed with loopback placeholder URLs and webpack. |
+| Prepare-only profile | Eight checks passed, including scope/tamper guards and real Windows LF checkout parity. Nested checks execute eight durability cases and 84 protected production-behavior regressions against the prepared source. |
+| Additional composed Activity/tracker handlers | 48 passed. |
+| Old-code reproduction | Pre-fix main exceeded the same 16-call invocation budget on 4,102 synthetic catalog rows; published rows remained unchanged. Old scratch required explicit local QA cleanup after its cleanup call also exhausted the budget. This is an expected failing baseline, not a successful old analyzer. |
+| Composed recovery gate | Nine checks passed on 518 rows: 298 recorded analysis invocations, 128 continuations, at most three service calls per recorded worker. Real rollback, retry, pending cancellation, normal cooldown, generation fencing/rebuild, unchanged physical files and scratch cleanup passed. |
+| Composed real agent/browser flow | 41 checks passed, including new and historical queue wording through the subscribed Activity component at desktop and 320 px, plus a genuine empty-directory CLI scan reporting zero files. |
+| Composed memory gate | 6,000 rows / 104,880,000 metadata bytes completed in 143.777 seconds; exactly 4,000 unique selected IDs, preserved results on explicit budget failures, zero scratch workspaces. |
+| Standalone composed stress gate | Six checks passed on 4,102 rows: 512 projects, 512 duplicate pairs, a 1,024-member skewed hash group and 1,536 unique cache keys. Publication completed in 140.363 seconds externally measured, spanning 1,063 continuations / 2,150 recorded invocations, with at most three service calls per worker. The large group lists 512 copies and explicitly reports 512 more; limits are unchanged. Post-write rollback preserved published rows, physical hashes stayed unchanged, and scratch returned to zero. |
+
+The initial combined stress/fault experiment completed its 4,102-row publication and post-write rollback assertions, then exceeded the test client's three-minute wait during a subsequent rebuild. Its stopped local checkpoint was still making progress in recommendation insertion at sequence 937, with all 4,102 files read; it had not hit the application's deadline. That aborted combined run is not counted as a passing full gate. Stress and repeated recovery cases now have separate reproducible commands and datasets.
+
+All completed runs stopped their owned processes. The tests do not establish a 246,000-file production throughput result or eliminate every possible provider/network failure. They verify that the public analysis path no longer accumulates the catalog's work inside one action, while preserving the existing resource guards.
+
+## Reproduction
+
+Use the [prepare-only profile guide](ANALYSIS_TIMEOUT_BACKEND_PROFILE_20261204.md) to create a fresh candidate. Run one local backend at a time on 3260/3261:
+
+```powershell
+npm.cmd test
+node --test scripts/local-scan-analysis-runner.test.mjs
+node scripts/run-local-analysis-timeout.mjs --baseline
+node scripts/run-local-analysis-timeout.mjs --scale-only --backend-source 'D:/Open Source/fresh-timeout-candidate'
+node scripts/run-local-analysis-timeout.mjs --recovery-only --backend-source 'D:/Open Source/fresh-timeout-candidate'
+```
+
+The no-flag timeout command selects the standalone scale case. Instrumentation exists only in the disposable source copy, not the prepared backend. Real browser/memory checks can use the runner's programmatic `backendSource` option with `scripts/test-local-scan-tracker.mjs` as its functional script; no hosted URL is accepted by that runner.
+
+[Draft PR 80](https://github.com/DevFrmwrkd/driveos/pull/80) remains unmerged and undeployed. Expensive GitHub Actions jobs are skipped while it is a draft. There is no new installer release or production cleanup.
