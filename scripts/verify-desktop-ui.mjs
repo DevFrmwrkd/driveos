@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
+import { runWindowsArchive } from "./lib/windows-archive.mjs";
 
 function inside(directory, filename) {
   const relative = path.relative(path.resolve(directory), path.resolve(filename));
@@ -124,9 +125,7 @@ export async function verifyDesktopUi({ executable, fixture, home, env, release,
     ] }, null, 2));
     const archive = path.join(release, `DriveOS-Agent-${platform}-ui-smoke.zip`);
     if (process.platform === "darwin") execFileSync("ditto", ["-c", "-k", "--keepParent", evidence, archive]);
-    else execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
-      "Compress-Archive -LiteralPath $env:DRIVEOS_UI_EVIDENCE -DestinationPath $env:DRIVEOS_UI_ARCHIVE -Force"],
-      { env: { ...process.env, DRIVEOS_UI_EVIDENCE: evidence, DRIVEOS_UI_ARCHIVE: archive }, windowsHide: true });
+    else runWindowsArchive("compress", evidence, archive);
     console.log(`Packaged desktop GUI smoke passed; screenshot/report artifact: ${path.basename(archive)}`);
   } finally {
     if (browser) { try { await browser.send("Browser.close"); } catch { /* The browser may close the socket before replying. */ } }

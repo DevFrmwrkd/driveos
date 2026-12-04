@@ -4,31 +4,37 @@ name: Build DriveOS Desktop
 # Trigger manually (Actions tab → Run workflow) or on a version tag.
 on:
   workflow_dispatch:
+    inputs:
+      reuse_mac_run_id:
+        description: "Optional successful Mac build run with identical shipped inputs"
+        required: false
+        type: string
+        default: ""
   push:
     tags:
       - "desktop-v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-latest
-            target: dist:mac
-            artifact: driveos-desktop-mac
-            glob: |
-              apps/desktop/release/*.dmg
-              apps/desktop/release/*.zip
-          - os: windows-latest
-            target: dist:win
-            artifact: driveos-desktop-win
-            glob: |
-              apps/desktop/release/*.exe
-              apps/desktop/release/*.zip
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.reuse_mac_run_id != '' && '["windows-latest"]' || '["macos-latest","windows-latest"]') }}
     runs-on: ${{ matrix.os }}
+    env:
+      RELEASE_PLATFORM: ${{ matrix.os == 'macos-latest' && 'mac' || 'win' }}
+      RELEASE_INSTALLER_EXT: ${{ matrix.os == 'macos-latest' && 'dmg' || 'exe' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
 
       - uses: actions/setup-node@v4
         with:
@@ -66,15 +72,11 @@ jobs:
           # Give electron's downloader more headroom before timing out.
           ELECTRON_GET_TIMEOUT: "120000"
 
-      # Retry the build too: electron-builder downloads NSIS/winCodeSign tools
-      # from a CDN that also occasionally returns 504. A retry clears it.
-      - name: Build desktop installer (with retry)
-        uses: nick-fields/retry@v3
-        with:
-          timeout_minutes: 25
-          max_attempts: 3
-          retry_wait_seconds: 30
-          command: npm run ${{ matrix.target }} --workspace=apps/desktop
+      # Run packaging and its native verification gate once. Retrying the whole
+      # command repeats deterministic test failures and wastes a full build.
+      - name: Build and verify desktop installer
+        timeout-minutes: 25
+        run: npm run dist:${{ env.RELEASE_PLATFORM }} --workspace=apps/desktop
         env:
           # electron-builder: don't try to publish; just build artifacts.
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -87,37 +89,247 @@ jobs:
         shell: bash
         run: ls -la apps/desktop/release/ || echo "release dir not found"
 
-      - name: Upload installer
-        if: always()
+      - name: Upload verified installers and native reports
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
-          path: ${{ matrix.glob }}
-          if-no-files-found: warn
+          name: driveos-desktop-${{ env.RELEASE_PLATFORM }}
+          path: |
+            apps/desktop/release/DriveOS-Agent-${{ env.RELEASE_PLATFORM }}.${{ env.RELEASE_INSTALLER_EXT }}
+            apps/desktop/release/DriveOS-Agent-${{ env.RELEASE_PLATFORM }}.zip
+            apps/desktop/release/DriveOS-Agent-${{ env.RELEASE_PLATFORM }}-ui-smoke.zip
+            apps/desktop/release/verification-${{ env.RELEASE_PLATFORM }}.json
+          if-no-files-found: error
 
-  # Publish the built installers to a public GitHub Release so the web download
-  # page's /releases/latest/download/DriveOS-Agent-mac.dmg (and -win.exe) URLs
-  # resolve. Runs only on a desktop-v* tag, after both platform builds finish.
+  # A single manual run builds and verifies both platforms, then stages the
+  # exact artifacts as a DRAFT. The GITHUB_TOKEN-created tag does not recursively
+  # trigger another tag build. A maintainer publishes only after independent
+  # download/checksum and end-to-end checks; tag-triggered builds stay drafts too.
   release:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/desktop-v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
-      - name: Download build artifacts
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Resolve exact platform artifact provenance
+        id: provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REUSE_MAC_RUN_ID: ${{ github.event_name == 'workflow_dispatch' && inputs.reuse_mac_run_id || '' }}
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import fs from 'node:fs';
+          import { execFileSync } from 'node:child_process';
+          const repo = process.env.GITHUB_REPOSITORY, currentSha = process.env.GITHUB_SHA;
+          assert.match(repo, /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/);
+          assert.match(currentSha, /^[a-f0-9]{40}$/);
+          assert.match(process.env.GITHUB_RUN_ID, /^[1-9][0-9]*$/);
+          const reuseId = process.env.REUSE_MAC_RUN_ID || '';
+          const output = values => fs.appendFileSync(process.env.GITHUB_OUTPUT,
+            Object.entries(values).map(([key, value]) => `${key}=${value}`).join('\n') + '\n');
+          if (!reuseId) {
+            output({ reuse_mac: 'false', mac_run_id: process.env.GITHUB_RUN_ID, mac_sha: currentSha });
+          } else {
+            assert.match(reuseId, /^[1-9][0-9]{0,19}$/);
+            const api = endpoint => JSON.parse(execFileSync('gh', ['api', endpoint],
+              { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 2 * 1024 * 1024 }));
+            const base = `repos/${repo}/actions/runs/${reuseId}`;
+            const run = api(base);
+            assert.equal(String(run.id), reuseId);
+            assert.equal(run.repository?.full_name, repo);
+            assert.equal(run.head_repository?.full_name, repo);
+            assert.equal(run.path, '.github/workflows/build-desktop.yml');
+            assert.equal(run.status, 'completed');
+            assert.match(run.head_sha, /^[a-f0-9]{40}$/);
+            const jobs = api(`${base}/jobs?per_page=100`);
+            assert.ok(jobs.total_count <= 100, 'Reused run has too many jobs to validate');
+            const native = jobs.jobs.filter(job => /^build \(macos-latest(?:[,)]|$)/.test(job.name));
+            assert.equal(native.length, 1, 'Expected one native Mac job');
+            assert.equal(native[0].run_id, run.id);
+            assert.equal(native[0].head_sha, run.head_sha);
+            assert.equal(native[0].status, 'completed');
+            assert.equal(native[0].conclusion, 'success');
+            assert.ok(native[0].steps.some(step => step.name === 'Upload verified installers and native reports'
+              && step.status === 'completed' && step.conclusion === 'success'), 'Native Mac gate must upload its reports');
+            const artifacts = api(`${base}/artifacts?per_page=100`);
+            assert.ok(artifacts.total_count <= 100, 'Reused run has too many artifacts to validate');
+            const mac = artifacts.artifacts.filter(artifact => artifact.name === 'driveos-desktop-mac');
+            assert.equal(mac.length, 1, 'Expected one exact Mac artifact');
+            assert.equal(mac[0].expired, false);
+            assert.ok(Number.isSafeInteger(mac[0].id) && mac[0].id > 0 && mac[0].size_in_bytes > 0);
+            assert.equal(mac[0].workflow_run?.id, run.id);
+            assert.equal(mac[0].workflow_run?.head_sha, run.head_sha);
+            const git = args => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 2 * 1024 * 1024 });
+            try { git(['cat-file', '-e', `${run.head_sha}^{commit}`]); }
+            catch { git(['fetch', '--no-tags', '--depth=1', 'origin', run.head_sha]); }
+            const allowed = new Set(['.github/workflows/build-desktop.yml', 'scripts/verify-desktop-release.mjs',
+              'scripts/verify-desktop-ui.mjs', 'scripts/lib/windows-archive.mjs', 'scripts/windows-archive.test.mjs', 'package.json']);
+            const changed = git(['diff', '--no-renames', '--name-only', run.head_sha, currentSha]).trim().split('\n').filter(Boolean);
+            assert.ok(changed.every(file => allowed.has(file)), `Mac reuse changes shipped or unapproved inputs: ${changed.filter(file => !allowed.has(file)).join(', ')}`);
+            if (changed.includes('package.json')) {
+              const manifest = sha => {
+                const value = JSON.parse(git(['show', `${sha}:package.json`]));
+                if (value.scripts) delete value.scripts.test;
+                return value;
+              };
+              assert.deepEqual(manifest(run.head_sha), manifest(currentSha), 'Mac reuse may change only package.json scripts.test');
+            }
+            output({ reuse_mac: 'true', mac_run_id: reuseId, mac_sha: run.head_sha, mac_artifact_id: mac[0].id });
+            console.log(`Verified native Mac artifact ${mac[0].id} from run ${reuseId}, source ${run.head_sha}; ${changed.length} approved tooling changes, shipped inputs unchanged.`);
+          }
+          NODE
+
+      - name: Download this run's verified Windows artifact
         uses: actions/download-artifact@v4
         with:
+          name: driveos-desktop-win
           path: artifacts
 
-      - name: Publish GitHub Release
+      - name: Download this run's verified Mac artifact
+        if: steps.provenance.outputs.reuse_mac == 'false'
+        uses: actions/download-artifact@v4
+        with:
+          name: driveos-desktop-mac
+          path: artifacts
+
+      - name: Download the exact verified Mac artifact from its original run
+        if: steps.provenance.outputs.reuse_mac == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ steps.provenance.outputs.mac_artifact_id }}
+          run-id: ${{ steps.provenance.outputs.mac_run_id }}
+          repository: ${{ github.repository }}
+          github-token: ${{ github.token }}
+          path: artifacts
+          merge-multiple: true
+
+      - name: Validate native reports and prepare checksums
+        id: prepared
+        env:
+          MAC_BUILD_RUN_ID: ${{ steps.provenance.outputs.mac_run_id }}
+          MAC_BUILD_SHA: ${{ steps.provenance.outputs.mac_sha }}
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import crypto from 'node:crypto';
+          import { assertNativeTestSummary } from './scripts/lib/native-test-summary.mjs';
+          const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+          const desktop = read('apps/desktop/package.json'), version = desktop.version;
+          assert.match(version, /^\d+\.\d+\.\d+$/);
+          assert.match(process.env.GITHUB_SHA, /^[a-f0-9]{40}$/);
+          const tag = `desktop-v${version}`;
+          assert.match(process.env.MAC_BUILD_RUN_ID, /^[1-9][0-9]*$/);
+          assert.match(process.env.MAC_BUILD_SHA, /^[a-f0-9]{40}$/);
+          if (process.env.GITHUB_REF.startsWith('refs/tags/')) assert.equal(process.env.GITHUB_REF_NAME, tag);
+          assert.equal(read('apps/agent/package.json').version, version);
+          const lock = read('package-lock.json');
+          for (const workspace of ['apps/agent', 'apps/desktop']) assert.equal(lock.packages[workspace].version, version);
+          assert.equal(fs.readFileSync('apps/agent/src/index.ts', 'utf8').match(/const AGENT_VERSION = "([^"]+)"/)?.[1], version);
+          const artifacts = path.resolve('artifacts');
+          const digest = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+          const reports = ['mac', 'win'].map(platform => {
+            const report = read(path.join(artifacts, `verification-${platform}.json`));
+            assert.equal(report.version, version);
+            assert.equal(report.platform, platform);
+            assert.match(report.packagedAgentSha256, /^[a-f0-9]{64}$/);
+            assertNativeTestSummary(report.nativeTestSummary, platform);
+            assert.equal(report.installerMatchesZip, true);
+            assert.equal(report.uiSmoke.passed, true);
+            assert.equal(report.uiSmoke.artifact, `DriveOS-Agent-${platform}-ui-smoke.zip`);
+            const expected = [`DriveOS-Agent-${platform}.${platform === 'mac' ? 'dmg' : 'exe'}`, `DriveOS-Agent-${platform}.zip`];
+            assert.equal(report.artifacts.length, expected.length);
+            assert.deepEqual(report.artifacts.map(entry => entry.name).sort(), [...expected].sort());
+            for (const artifact of report.artifacts) assert.equal(digest(path.join(artifacts, artifact.name)), artifact.sha256);
+            assert.ok(fs.statSync(path.join(artifacts, report.uiSmoke.artifact)).size > 0);
+            return report;
+          });
+          assert.equal(reports[0].nativeTestSummary.tests, reports[1].nativeTestSummary.tests, 'Both artifacts must exercise the same complete native test suite');
+          assert.equal(reports[0].packagedAgentSha256, reports[1].packagedAgentSha256, 'Both artifacts must ship the same generated agent bundle');
+          const files = reports.flatMap(report => [
+            ...report.artifacts.map(entry => entry.name), report.uiSmoke.artifact, `verification-${report.platform}.json`,
+          ]).sort();
+          fs.writeFileSync(path.join(artifacts, 'SHA256SUMS'), files.map(file => `${digest(path.join(artifacts, file))}  ${file}`).join('\n') + '\n');
+          const url = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
+          const lines = [
+            `# DriveOS Agent ${version}: native build verification`, '',
+            `Source commit: \`${process.env.GITHUB_SHA}\``, '',
+            `Windows native build: ${url}; source \`${process.env.GITHUB_SHA}\`.`, '',
+            `Mac native build: ${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.MAC_BUILD_RUN_ID}; source \`${process.env.MAC_BUILD_SHA}\`.`, '',
+            ...(process.env.MAC_BUILD_RUN_ID !== process.env.GITHUB_RUN_ID ? ['The Mac artifact was reused only after verifying its successful native gate, unexpired artifact, original source SHA and identical shipped application/dependency inputs. Differences are limited to approved release-gate tooling and the root test script.', ''] : []),
+            '| Platform | Packaged runtime architecture | Passed native tests | Windows-only exclusions | Packaged agent SHA-256 |',
+            '| --- | --- | ---: | ---: | --- |',
+            ...reports.map(report => `| ${report.platform} | ${report.runtimeArchitecture} | ${report.nativeTestSummary.pass} | ${report.nativeTestSummary.skipped} | ${report.packagedAgentSha256} |`), '',
+            'Every applicable native test must pass. Mac excludes exactly five named Windows-only named-pipe/namespace cases; Windows executes those cases. The JSON reports list the exclusions explicitly. Failures, canceled tests, missing tests and any other skips block staging.', '',
+            'Each native gate verifies matching source/package/tag versions; the shipped agent bundle; actual packaged-runtime regressions including scan contention, lease handling, file protection and interrupted operations; and a real packaged Electron renderer/preload, Connect validation and pause/resume IPC smoke. The ZIP matches the Windows NSIS payload or mounted Mac DMG. Mac application and Electron binaries contain both x86_64 and arm64 architectures.', '',
+            'UI screenshots and reports are included in the platform UI smoke ZIPs. SHA256SUMS covers both installers, both application ZIPs, both UI evidence ZIPs and both native JSON reports.', '',
+            'These native gates use private synthetic data and a disconnected profile. Independent downloaded-byte verification and backend end-to-end validation must finish before publication. Those rollout results are recorded in the final release notes.', '',
+            'The existing internal distribution uses unsigned Windows and Mac installers. Preserve the existing agent profile, tracked folders and operation journals when upgrading.', '',
+          ];
+          fs.writeFileSync(path.join(artifacts, 'VERIFICATION.md'), lines.join('\n'));
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `tag=${tag}\nversion=${version}\n`);
+          NODE
+
+      - name: Validate draft ownership and create the exact tested tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.prepared.outputs.tag }}
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { execFileSync } from 'node:child_process';
+          const api = endpoint => {
+            try { return JSON.parse(execFileSync('gh', ['api', endpoint], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })); }
+            catch (error) { if (/HTTP 404/.test(String(error.stderr))) return null; throw error; }
+          };
+          const base = `repos/${process.env.GITHUB_REPOSITORY}`, tag = process.env.RELEASE_TAG;
+          const release = api(`${base}/releases/tags/${tag}`);
+          if (release) assert.equal(release.draft, true, 'Never replace an already published release');
+          const existingRef = api(`${base}/git/ref/tags/${encodeURIComponent(tag)}`);
+          let ref = existingRef?.object;
+          for (let count = 0; ref?.type === 'tag' && count < 4; count++) ref = api(`${base}/git/tags/${ref.sha}`)?.object;
+          if (existingRef) assert.ok(ref?.type === 'commit' && ref.sha === process.env.GITHUB_SHA, 'Release tag must point to this tested commit');
+          else {
+            // A draft release can defer creating its tag. Create it now with
+            // GITHUB_TOKEN so later human publication cannot start a second build.
+            const created = JSON.parse(execFileSync('gh', ['api', `${base}/git/refs`, '--method', 'POST',
+              '-f', `ref=refs/tags/${tag}`, '-f', `sha=${process.env.GITHUB_SHA}`],
+              { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
+            assert.ok(created.object?.type === 'commit' && created.object.sha === process.env.GITHUB_SHA, 'Created tag must match this tested commit');
+          }
+          NODE
+
+      - name: Stage verified GitHub Release as draft
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
-          name: DriveOS Agent ${{ github.ref_name }}
+          tag_name: ${{ steps.prepared.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: DriveOS Agent ${{ steps.prepared.outputs.version }}
+          draft: true
           generate_release_notes: true
-          fail_on_unmatched_files: false
+          fail_on_unmatched_files: true
           files: |
-            artifacts/**/DriveOS-Agent-mac.dmg
-            artifacts/**/DriveOS-Agent-win.exe
-            artifacts/**/*.zip
+            artifacts/DriveOS-Agent-mac.dmg
+            artifacts/DriveOS-Agent-mac.zip
+            artifacts/DriveOS-Agent-mac-ui-smoke.zip
+            artifacts/DriveOS-Agent-win.exe
+            artifacts/DriveOS-Agent-win.zip
+            artifacts/DriveOS-Agent-win-ui-smoke.zip
+            artifacts/verification-mac.json
+            artifacts/verification-win.json
+            artifacts/SHA256SUMS
+            artifacts/VERIFICATION.md

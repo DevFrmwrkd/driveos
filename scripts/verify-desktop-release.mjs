@@ -9,6 +9,8 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { verifyDesktopUi } from "./verify-desktop-ui.mjs";
+import { parseNativeTestSummary } from "./lib/native-test-summary.mjs";
+import { runWindowsArchive } from "./lib/windows-archive.mjs";
 
 const require = createRequire(import.meta.url);
 const { extractFile } = require("@electron/asar");
@@ -88,9 +90,7 @@ function nsisExtractor() {
 try {
   fs.mkdirSync(unpacked);
   if (platform === "mac") run("ditto", ["-x", "-k", zip, unpacked]);
-  else run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
-    "Expand-Archive -LiteralPath $env:DRIVEOS_VERIFY_ZIP -DestinationPath $env:DRIVEOS_VERIFY_DEST -Force"],
-    { env: { ...process.env, DRIVEOS_VERIFY_ZIP: zip, DRIVEOS_VERIFY_DEST: unpacked } });
+  else runWindowsArchive("extract", zip, unpacked);
   const packaged = inspect(application(unpacked));
   const home = path.join(fixture, "agent-home"), media = path.join(fixture, "media");
   fs.mkdirSync(media);
@@ -108,20 +108,19 @@ try {
   if (process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_TEMP) {
     await verifyDesktopUi({ executable: packaged.executable, fixture, home, env, release, platform, version: expected });
   }
-  const tests = ["fileOperations", "operationJournal", "scanLock", "keepCopy", "watchQueue", "manifestFiles", "backendHttp", "scanExit"]
-    .map(name => path.join(repository, `apps/agent/dist/${name}.test.js`));
+  // Exercise every agent regression under the exact packaged Electron/Node
+  // runtime, including busy scans and newer catalog/watcher compatibility.
+  const tests = fs.readdirSync(path.join(repository, "apps/agent/dist"))
+    .filter(name => name.endsWith(".test.js")).sort()
+    .map(name => path.join(repository, "apps/agent/dist", name));
   tests.push(path.join(repository, "scripts/desktop-agent.test.mjs"));
   for (const filename of tests) assert.ok(fs.existsSync(filename), "Compile the agent regression tests before this gate.");
   const testOutput = run(packaged.executable, ["--test", ...tests], {
-    cwd: fixture, env: { ...env, DRIVEOS_TEST_AGENT_ENTRY: packaged.bundle },
+    cwd: fixture, env: { ...env, DRIVEOS_TEST_AGENT_ENTRY: packaged.bundle }, timeout: 240_000,
   });
-  // A zero exit code with no test output is not evidence that Electron ran
-  // the Node test runner. Require an actual completed TAP summary.
-  assert.ok(Number(testOutput.match(/^# tests (\d+)\r?$/m)?.[1]) > 0, "The packaged runtime must execute the native and scan-exit tests.");
-  assert.ok(Number(testOutput.match(/^# pass (\d+)\r?$/m)?.[1]) > 0, "The packaged runtime must report passing tests.");
-  assert.match(testOutput, /^# fail 0\r?$/m);
-  assert.match(testOutput, /^# cancelled 0\r?$/m);
+  // Preserve full TAP diagnostics even if the report contract rejects it.
   process.stdout.write(testOutput);
+  const nativeTestSummary = parseNativeTestSummary(testOutput, platform);
   if (platform === "mac") {
     fs.mkdirSync(mount);
     run("hdiutil", ["attach", "-readonly", "-nobrowse", "-mountpoint", mount, installer]);
@@ -141,8 +140,15 @@ try {
     assert.equal(installed.archiveHash, packaged.archiveHash, "NSIS and ZIP must contain identical desktop application metadata/code.");
     assert.equal(run(installed.executable, [installed.bundle, "--version"], { cwd: fixture, env }).trim(), expected);
   }
-  console.log(JSON.stringify({ version: expected, platform, runtimeArchitecture: process.arch,
-    packagedAgentSha256: expectedBundleHash, artifacts: [zip, installer].map(filename => ({ name: path.basename(filename), sha256: digest(filename) })) }));
+  const proof = { version: expected, platform, runtimeArchitecture: process.arch,
+    packagedAgentSha256: expectedBundleHash,
+    nativeTestSummary,
+    uiSmoke: { passed: process.env.GITHUB_ACTIONS === "true" && Boolean(process.env.RUNNER_TEMP),
+      artifact: `DriveOS-Agent-${platform}-ui-smoke.zip` },
+    installerMatchesZip: true,
+    artifacts: [zip, installer].map(filename => ({ name: path.basename(filename), sha256: digest(filename), size: fs.statSync(filename).size })) };
+  fs.writeFileSync(path.join(release, `verification-${platform}.json`), JSON.stringify(proof, null, 2) + "\n");
+  console.log(JSON.stringify(proof));
 } finally {
   if (mounted) run("hdiutil", ["detach", mount]);
   assert.equal(path.dirname(path.resolve(fixture)), tempRoot);

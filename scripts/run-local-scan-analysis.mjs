@@ -10,6 +10,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { exportJWK, exportPKCS8, generateKeyPair } from "jose";
 import { installIndexOnlyLifecycle } from "./lib/index-only-lifecycle.mjs";
+import { selectAgentExecution } from "./lib/agent-test-runtime.mjs";
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLOUD_PORT = 3260, SITE_PORT = 3261, TIMEOUT_MS = 15 * 60_000;
@@ -25,7 +26,7 @@ const delay = milliseconds => new Promise(resolve => setTimeout(resolve, millise
 export function cleanLocalEnvironment(source) {
   const environment = { ...source };
   for (const key of Object.keys(environment)) {
-    if (/^(?:CONVEX_|NEXT_PUBLIC_|DRIVEOS_|AUTH_|RESEND_|JWT_PRIVATE_KEY$|JWKS$|SITE_URL$|NODE_OPTIONS$)/i.test(key))
+    if (/^(?:CONVEX_|NEXT_PUBLIC_|DRIVEOS_|AUTH_|RESEND_|JWT_PRIVATE_KEY$|JWKS$|SITE_URL$|NODE_OPTIONS$|ELECTRON_RUN_AS_NODE$)/i.test(key))
       delete environment[key];
   }
   return { ...environment, CONVEX_AGENT_MODE: "anonymous", CONVEX_DISABLE_TELEMETRY: "1" };
@@ -80,10 +81,12 @@ async function freePort(port) {
   await new Promise(resolve => server.close(resolve));
 }
 
-export async function runLocalScanAnalysis({ backendSource = repository, memoryOnly = false } = {}) {
+export async function runLocalScanAnalysis({ backendSource = repository, memoryOnly = false,
+  agentEntry = path.join(repository, "apps/agent/dist/index.js"), agentRuntime = process.execPath } = {}) {
   assert.ok(path.isAbsolute(backendSource), "The backend source must be an absolute local path");
   backendSource = fs.realpathSync(backendSource);
   assert.equal(typeof memoryOnly, "boolean");
+  const agent = memoryOnly ? null : selectAgentExecution({ entry: agentEntry, runtime: agentRuntime });
   const area = fs.mkdtempSync(path.join(path.dirname(repository), "driveos-scan-analysis-e2e-"));
   const app = path.join(area, "app"), evidence = path.join(area, "evidence"), data = path.join(area, "data");
   fs.mkdirSync(evidence); fs.mkdirSync(data);
@@ -91,7 +94,7 @@ export async function runLocalScanAnalysis({ backendSource = repository, memoryO
   const cli = path.join(repository, "node_modules/convex/bin/main.js");
   const owned = [], secrets = ["DriveOS-local-QA-2026!"], logs = { backend: "", functional: "", memory: "" };
   let backend, config, watchdog, functionalDirectory;
-  const summary = { status: "failed", app, evidence, backendSource, memoryOnly, backendUrl, siteUrl, timeoutMinutes: 15 };
+  const summary = { status: "failed", app, evidence, backendSource, memoryOnly, agent, backendUrl, siteUrl, timeoutMinutes: 15 };
   function collectSecrets() {
     try { const value = JSON.parse(fs.readFileSync(path.join(app, ".convex/local/default/config.json"), "utf8")); secrets.push(value.adminKey, value.instanceSecret); } catch {}
     if (functionalDirectory && inside(data, functionalDirectory)) {
@@ -187,7 +190,6 @@ export async function runLocalScanAnalysis({ backendSource = repository, memoryO
     watchdog = setTimeout(() => { summary.timedOut = true; process.emit("SIGTERM"); }, TIMEOUT_MS);
     await lifecycle.run(() => freePort(CLOUD_PORT)); await lifecycle.run(() => freePort(SITE_PORT));
     assert.ok(fs.statSync(cli).isFile(), "Install locked dependencies first");
-    if (!memoryOnly) assert.ok(fs.statSync(path.join(repository, "apps/agent/dist/index.js")).isFile(), "Build the agent before running local integration tests");
     summary.sources = prepareWorkingBackend(backendSource, app, { qaFixturePath: path.join(repository, "scripts/fixtures/qaScanAnalysisReview.ts.template") }).copied;
     backend = child([cli, "dev", "--tail-logs", "disable", "--typecheck", "enable", "--local-cloud-port", String(CLOUD_PORT), "--local-site-port", String(SITE_PORT)], "backend", app);
     config = await waitFor(() => {
@@ -219,7 +221,8 @@ export async function runLocalScanAnalysis({ backendSource = repository, memoryO
     if (!memoryOnly) {
       const functional = child([path.join(repository, "scripts/test-local-scan-analysis.mjs")], "functional", repository,
         { ...environment, DRIVEOS_TEST_URL: backendUrl, DRIVEOS_TEST_SITE_URL: siteUrl,
-          DRIVEOS_TEST_ANALYSIS_FIXTURE: app, DRIVEOS_TEST_DIRECTORY: data });
+          DRIVEOS_TEST_ANALYSIS_FIXTURE: app, DRIVEOS_TEST_DIRECTORY: data,
+          DRIVEOS_TEST_AGENT_ENTRY: agent.entry, DRIVEOS_TEST_AGENT_RUNTIME: agent.runtime });
       const outcome = await lifecycle.run(() => new Promise((resolve, reject) => {
         functional.once("error", reject); functional.once("close", (code, signal) => resolve({ code, signal }));
       }));

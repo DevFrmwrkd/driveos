@@ -9,14 +9,17 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ConvexHttpClient } from 'convex/browser';
 import { anyApi } from 'convex/server';
 import ts from 'typescript';
+import { selectAgentExecution, runTestAgent } from './lib/agent-test-runtime.mjs';
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const agentEntry = process.env.DRIVEOS_TEST_AGENT_ENTRY || path.join(repository, 'apps/agent/dist/index.js');
-assert.ok(path.isAbsolute(agentEntry) && fs.statSync(agentEntry).isFile(), 'The selected real CLI or bundled agent entry must exist.');
+const selectedAgent = selectAgentExecution({
+  entry: process.env.DRIVEOS_TEST_AGENT_ENTRY || path.join(repository, 'apps/agent/dist/index.js'),
+  runtime: process.env.DRIVEOS_TEST_AGENT_RUNTIME || process.execPath,
+});
+const agentEntry = selectedAgent.entry, agentRuntime = selectedAgent.runtime;
 const backendUrl = process.env.DRIVEOS_TEST_URL || 'http://127.0.0.1:3210';
 const siteUrl = process.env.DRIVEOS_TEST_SITE_URL || 'http://127.0.0.1:3211';
 for (const url of [backendUrl, siteUrl]) assert.ok(['localhost', '127.0.0.1', '[::1]'].includes(new URL(url).hostname), 'A disposable loopback backend is required.');
@@ -51,7 +54,7 @@ function write(root, relative, fill) {
 }
 function assertUntouched() { for (const [file, expected] of hashes) assert.equal(hash(file), expected, 'Scan/analysis must preserve ' + file); }
 function agent(args, label, home = agentHome) {
-  const result = spawnSync(process.execPath, [agentEntry, ...args], {
+  const result = runTestAgent(selectedAgent, args, {
     cwd: repository, encoding: 'utf8', windowsHide: true, timeout: 120_000, maxBuffer: 8 * 1024 * 1024,
     env: { ...process.env, DRIVEOS_AGENT_HOME: home, DRIVEOS_CONVEX_URL: siteUrl },
   });
@@ -155,6 +158,26 @@ try {
   const newCache = write(roots[0], '06_RENDERS_CACHE/new-dashboard.dat', 81);
   const drive = (await query('drives', 'list')).find(d => d.mountPath === roots[0]);
   const queued = await mutation('drives', 'requestScan', { driveId: drive._id }); assert.equal(queued.queued, 1); assertUntouched();
+  // The native package gate separately holds this mutex in another real CLI.
+  // Here an independent harness owner lets us inspect the actual backend job
+  // while the packaged CLI waits, with no fake HTTP/job implementation.
+  const { createProcessLock } = await import(pathToFileURL(path.join(repository, 'apps/agent/dist/scanLock.js')).href);
+  const lockPath = path.join(agentHome, 'driveos-scan.lock');
+  const heldScan = createProcessLock(lockPath, { honorLegacyOwner: true });
+  assert.equal(await heldScan.acquire(), true, 'The synthetic QA mutex must be initially free.');
+  const heldOwner = fs.readFileSync(lockPath, 'utf8');
+  const beforeBusy = (await query('cleanup', 'listJobs')).find(job => job._id === queued.jobIds[0]);
+  assert.equal(beforeBusy.status, 'approved');
+  try {
+    const waiting = agent(['run-jobs'], 'dashboard-scan-job-busy');
+    assert.match(waiting, /\[Scan Deferred\]/);
+    assert.match(waiting, /remain queued for the next agent poll/);
+    assert.doesNotMatch(waiting, /\[Agent Execution Error\]|Queue is idle/);
+    assert.deepEqual((await query('cleanup', 'listJobs')).find(job => job._id === queued.jobIds[0]), beforeBusy,
+      'A busy packaged agent must not claim, fail, lease or otherwise mutate the actual approved backend job.');
+    assert.equal(fs.readFileSync(lockPath, 'utf8'), heldOwner, 'Waiting cannot replace or release the active mutex.');
+    assertUntouched();
+  } finally { await heldScan.release(); }
   agent(['run-jobs'], 'dashboard-scan-job');
   const delayed = await query('scans', 'analysisStatus'); assert.equal(delayed.status, 'queued'); assert.equal(delayed.catalogCurrent, false);
   assert.equal(delayed.lastRunAt, beforeUnchanged.lastRunAt, 'A changed catalog must wait for the shared rebuild cooldown.');
@@ -165,6 +188,11 @@ try {
   await analysisComplete(); files = await query('files', 'list', { limit: 100 });
   assert.ok((await query('recommendations', 'list')).some(rec => rec.affectedFileIds.includes(files.find(f => f.path === newCache)._id)));
   assert.equal((await query('cleanup', 'listJobs')).find(job => job._id === queued.jobIds[0]).status, 'completed'); await assertNoCleanup();
+  const completedJob = (await query('cleanup', 'listJobs')).find(job => job._id === queued.jobIds[0]);
+  agent(['run-jobs'], 'dashboard-scan-job-no-replay');
+  assert.deepEqual((await query('cleanup', 'listJobs')).find(job => job._id === queued.jobIds[0]), completedJob,
+    'Polling after completion cannot execute or update the scan a second time.');
+  record('a busy packaged scan keeps its approval and lease untouched on the real backend, then executes once after mutex release');
   record('one dashboard scan request runs on its owning agent and automatically analyzes the newly cataloged file');
   record('changed scans inside the cooldown queue delayed work that the real scheduled analyzer publishes automatically');
   const scheduledCache = write(roots[1], '06_RENDERS_CACHE/scheduled.dat', 82);
@@ -253,5 +281,5 @@ try {
   process.exitCode = 1; results.push({ name: 'one-click end-to-end flow', status: 'failed', error: String(error?.stack || error) }); process.stderr.write('FAIL ' + (error?.stack || error) + '\n');
 } finally {
   fs.writeFileSync(path.join(fixture, 'summary.json'), JSON.stringify({ fixture, email, agentHome, roots, quarantineRoot,
-    agentEntry, results, browserFixtureOnly }, null, 2)); process.stdout.write('One-click scan/analysis evidence: ' + fixture + '\n');
+    agentEntry, agentRuntime, results, browserFixtureOnly }, null, 2)); process.stdout.write('One-click scan/analysis evidence: ' + fixture + '\n');
 }
