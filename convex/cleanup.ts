@@ -9,6 +9,7 @@ import { cleanupPathIdentity, KEEP_COPY_PROTOCOL, KEEP_COPY_REVIEW, keepCopyRese
 import { CLEANUP_RESOLUTION, cleanupMayResolve, resolvedByCleanup, unmarkedUserDecision, USER_RESOLUTION } from "./duplicateResolution";
 import { requestRestoreAnalysis } from "./scans";
 import { analysisStateForTenant, publicationInProgress } from "./catalogAnalysis";
+import { makeActivityFailureSnapshot } from "./activityFailure";
 
 const EDITORS = ["admin", "producer", "editor", "assistant_editor"];
 const ACTIVE_QUARANTINE = new Set(["quarantined", "pending_restore", "pending_purge"]);
@@ -787,7 +788,8 @@ export const updateJobStatus = internalMutation({ args: {
       }
     }
   }
+  const failure = args.status === "failed" ? makeActivityFailureSnapshot(job, result) : null;
   await ctx.db.insert("auditLogs", { tenantId, machineId: job.machineId, action: `job_${args.status}`, entityType: "cleanupJob", entityId: job._id,
-    message: `Agent ${job.action} job ${args.status}.`, createdAt: now });
+    message: `Agent ${job.action} job ${args.status}.`, ...(failure ? { failure } : {}), createdAt: now });
   return { claimed: true, claimToken: lease.patch.claimToken ?? job.claimToken, leaseExpiresAt: lease.patch.leaseExpiresAt };
 }});

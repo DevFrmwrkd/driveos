@@ -313,6 +313,11 @@ export default defineSchema({
     recommendationId: v.optional(v.string()),
     machineId: v.optional(v.string()),
     requestedBy: v.string(), // teamMember ID
+    // Server-owned grouping for one dashboard Scan & Analyze request. The
+    // expected size prevents a bounded history window from looking complete
+    // when some drive jobs in the same batch are no longer included.
+    scanBatchId: v.optional(v.string()),
+    scanBatchSize: v.optional(v.number()),
     approvedBy: v.optional(v.string()), // teamMember ID
     action: v.string(), // "quarantine" | "restore" | "generate_manifest" | "create_folder_structure" | "mark_ignored"
     status: v.string(), // "draft" | "pending_approval" | "approved" | "queued" | "running" | "completed" | "failed" | "cancelled"
@@ -422,6 +427,12 @@ export default defineSchema({
     entityId: v.optional(v.string()),
     message: v.string(),
     metadata: v.optional(v.any()),
+    // Server-owned event-time failure snapshot. Public audit.add does not
+    // accept this field; legacy events are enriched only through fenced reads.
+    failure: v.optional(v.object({
+      operation: v.string(), reason: v.union(v.string(), v.null()),
+      jobId: v.string(), machineId: v.string(), driveId: v.optional(v.string()),
+    })),
     createdAt: v.number(),
   })
     .index("by_createdAt", ["createdAt"])

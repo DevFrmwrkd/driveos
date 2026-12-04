@@ -85,6 +85,19 @@
 .eventText strong { display:block;color:#e0e7dc;font-size:14px;font-weight:550;overflow-wrap:anywhere; }
 .eventText p { margin:5px 0 7px;color:var(--muted);font-size:13px;overflow-wrap:anywhere; }
 .eventText time { color:var(--subtle);font:11px/1.6 "JetBrains Mono",monospace; }
+.failureInfo { margin:9px 0 12px; }
+.eventText .failureReason { color:#efd4a7;line-height:1.65; }
+.eventText .failureNext { margin-top:7px;color:var(--muted);line-height:1.7; }
+.failureNext strong { display:inline;font-size:12px;font-weight:600;color:#ced9c9;margin-right:5px; }
+.failureDetails { margin-top:11px; }
+.failureDetails summary { display:list-item;width:fit-content;max-width:100%;color:#bcd5ad;cursor:pointer;font-size:12px;line-height:1.8; }
+.failureDetails summary:focus-visible { outline:2px solid var(--sage);outline-offset:3px; }
+.failureDetails dl { display:grid;gap:9px;margin:12px 0 0;padding:13px 15px;border:1px solid var(--border);border-radius:8px;background:#131914; }
+.failureDetails dl>div { display:grid;grid-template-columns:110px minmax(0,1fr);gap:8px; }
+.failureDetails dt { color:var(--subtle);font-size:11px;line-height:1.7; }
+.failureDetails dd { margin:0;color:var(--muted);font-size:12px;line-height:1.7;overflow-wrap:anywhere;white-space:pre-wrap; }
+.failureDetails code { color:inherit;font-size:11px;overflow-wrap:anywhere; }
+@media(max-width:540px) { .failureDetails dl>div { grid-template-columns:minmax(0,1fr);gap:2px; }.failureDetails dl { padding:11px; }.failureDetails summary { min-height:35px;padding-block:5px; } }
 .nativeNote { margin:0;padding:16px 22px;border-top:1px solid var(--border);color:var(--subtle);font-size:12px;line-height:1.7; }
 .nativeNotice { padding:15px 18px;margin:0 0 22px;border:1px solid #35412f;border-radius:10px;background:#1b231a;color:#adbea4;font-size:13px;line-height:1.7; }
 .nativeEmpty { display:grid;justify-items:center;gap:12px;padding:55px 24px;text-align:center;color:var(--subtle);font-size:14px; }

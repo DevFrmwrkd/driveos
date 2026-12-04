@@ -81,12 +81,22 @@ async function freePort(port) {
   await new Promise(resolve => server.close(resolve));
 }
 
+export function resolveFunctionalScript(filename, scriptsDirectory = path.join(repository, "scripts")) {
+  assert.ok(typeof filename === "string" && path.isAbsolute(filename), "The functional harness must be an absolute script path");
+  const scripts = fs.realpathSync(scriptsDirectory), selected = fs.realpathSync(filename);
+  assert.ok(inside(scripts, selected) && selected !== scripts, "The functional harness must stay inside this checkout's scripts directory");
+  assert.ok(fs.statSync(selected).isFile() && path.extname(selected) === ".mjs", "The functional harness must be an existing .mjs file");
+  return selected;
+}
+
 export async function runLocalScanAnalysis({ backendSource = repository, memoryOnly = false,
-  agentEntry = path.join(repository, "apps/agent/dist/index.js"), agentRuntime = process.execPath } = {}) {
+  agentEntry = path.join(repository, "apps/agent/dist/index.js"), agentRuntime = process.execPath,
+  functionalScript = path.join(repository, "scripts/test-local-scan-analysis.mjs") } = {}) {
   assert.ok(path.isAbsolute(backendSource), "The backend source must be an absolute local path");
   backendSource = fs.realpathSync(backendSource);
   assert.equal(typeof memoryOnly, "boolean");
   const agent = memoryOnly ? null : selectAgentExecution({ entry: agentEntry, runtime: agentRuntime });
+  const functionalEntry = memoryOnly ? null : resolveFunctionalScript(functionalScript);
   const area = fs.mkdtempSync(path.join(path.dirname(repository), "driveos-scan-analysis-e2e-"));
   const app = path.join(area, "app"), evidence = path.join(area, "evidence"), data = path.join(area, "data");
   fs.mkdirSync(evidence); fs.mkdirSync(data);
@@ -94,7 +104,7 @@ export async function runLocalScanAnalysis({ backendSource = repository, memoryO
   const cli = path.join(repository, "node_modules/convex/bin/main.js");
   const owned = [], secrets = ["DriveOS-local-QA-2026!"], logs = { backend: "", functional: "", memory: "" };
   let backend, config, watchdog, functionalDirectory;
-  const summary = { status: "failed", app, evidence, backendSource, memoryOnly, agent, backendUrl, siteUrl, timeoutMinutes: 15 };
+  const summary = { status: "failed", app, evidence, backendSource, memoryOnly, agent, functionalScript: functionalEntry, backendUrl, siteUrl, timeoutMinutes: 15 };
   function collectSecrets() {
     try { const value = JSON.parse(fs.readFileSync(path.join(app, ".convex/local/default/config.json"), "utf8")); secrets.push(value.adminKey, value.instanceSecret); } catch {}
     if (functionalDirectory && inside(data, functionalDirectory)) {
@@ -219,7 +229,7 @@ export async function runLocalScanAnalysis({ backendSource = repository, memoryO
     await waitFor(() => getJson(`${siteUrl}/.well-known/jwks.json`), value => Array.isArray(value.keys) && value.keys.length === 1, "ephemeral local auth keys");
     let functionalSummary = { results: [] };
     if (!memoryOnly) {
-      const functional = child([path.join(repository, "scripts/test-local-scan-analysis.mjs")], "functional", repository,
+      const functional = child([functionalEntry], "functional", repository,
         { ...environment, DRIVEOS_TEST_URL: backendUrl, DRIVEOS_TEST_SITE_URL: siteUrl,
           DRIVEOS_TEST_ANALYSIS_FIXTURE: app, DRIVEOS_TEST_DIRECTORY: data,
           DRIVEOS_TEST_AGENT_ENTRY: agent.entry, DRIVEOS_TEST_AGENT_RUNTIME: agent.runtime });

@@ -78,6 +78,7 @@ function harness({ component = "Shell", data = model(), props = {}, previousThem
       if (name === "react/jsx-runtime") return { jsx, jsxs: jsx, Fragment: Symbol.for("Fragment") };
       if (name.endsWith(".css")) return { __esModule: true, default: new Proxy({}, { get: (_, key) => String(key) }) };
       if (name.endsWith("/DraftIcon")) return { __esModule: true, default: props => jsx("svg", { "data-icon": props.name }), DriveOSMark: () => jsx("svg", { "data-icon": "brand" }) };
+      if (name === "./activity-failure-details") return { ActivityFailureLookup: () => null };
       if (name === "../../components/agent-update-notice") return load(path.resolve(path.dirname(filename), `${name}.tsx`));
       throw new Error(`Unexpected runtime dependency: ${name}`);
     };
@@ -143,15 +144,26 @@ test("all navigation uses supplied routes, detail pages highlight their parent a
   const ui = harness({ props: { route: { screen: "drive", params: { id: "drive-test" } } } });
   const tree = ui.render(), nav = find(tree, "nav").find(node => node.props["aria-label"] === "Main navigation");
   const buttons = find(nav, "button");
-  assert.equal(buttons.length, 13);
+  assert.equal(buttons.length, 14);
   assert.equal(buttons.filter(node => node.props["aria-current"] === "page").length, 1);
   assert.match(text(buttons.find(node => node.props["aria-current"] === "page")), /^Drives/);
   assert.match(text(tree), /Synthetic Studio/); assert.match(text(tree), /Test Member/);
   assert.ok(find(tree, "a").some(node => node.props.href === "/#drive/drive-test"));
   for (const item of buttons) item.props.onClick();
-  assert.deepEqual(ui.calls.map(call => call[0]), ["overview", "drives", "projects", "cloud", "archive", "duplicates", "cleanup", "quarantine", "activity", "agents", "search", "settings", "download"]);
+  assert.deepEqual(ui.calls.map(call => call[0]), ["overview", "drives", "projects", "cloud", "archive", "scans", "duplicates", "cleanup", "quarantine", "activity", "agents", "search", "settings", "download"]);
   assert.equal(button(tree, "Scan & analyze").props["aria-label"], "Scan & analyze", "The icon-only mobile action needs a name independent of hidden text");
   click(tree, "Scan & analyze"); assert.equal(ui.scanCalls.length, 1);
+  ui.unmount();
+});
+
+test("the tracker has a Maintenance route and omits the redundant global scan action", () => {
+  const ui = harness({ props: { route: { screen: "scans", params: {} } } });
+  const tree = ui.render(), nav = find(tree, "nav").find(node => node.props["aria-label"] === "Main navigation");
+  const active = find(nav, "button").find(node => node.props["aria-current"] === "page");
+  assert.equal(text(active), "Scan & Analyze");
+  assert.ok(find(tree, "a").some(node => node.props.href === "/#scans"));
+  assert.equal(find(tree, "button").some(node => node.props["aria-label"] === "Scan & analyze"), false);
+  active.props.onClick(); assert.deepEqual(ui.calls, [["scans", undefined]]);
   ui.unmount();
 });
 

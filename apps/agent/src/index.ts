@@ -1777,13 +1777,40 @@ program
   .command("status")
   .description("Show agent scheduler state (paused/running, last sync)")
   .option("--json", "Emit machine-readable JSON (used by the desktop tray app)")
-  .action((options) => {
+  .option("--verify-identity", "Verify this machine and workspace with the configured backend for a desktop folder link")
+  .action(async (options) => {
     const state = loadState();
     const config = loadConfig();
+    let identity: { machineId: string; tenantId: string } | undefined;
+    if (options.verifyIdentity) {
+      try {
+        if (!config.authToken) throw new Error("not connected");
+        // Unlike registration, this read cannot rename a machine, refresh its
+        // heartbeat, queue a job, or silently bind a stale cached identity.
+        const { response, text } = await postBackendJson(
+          `${resolveConvexHttpUrl(config.convexUrl)}/api/agentIdentity`, {}, config.authToken, { timeoutMs: 10_000, maxResponseBytes: 4096 },
+        );
+        if (!response.ok || text.length > 4096) throw new Error("identity unavailable");
+        const body: unknown = JSON.parse(text);
+        const safeId = (value: unknown): value is string => typeof value === "string" &&
+          value.length > 0 && value.length <= 256 && !/[\s\u0000-\u001f\u007f/#?<>]/.test(value);
+        if (!body || typeof body !== "object" || !("success" in body) || body.success !== true ||
+          !("machineId" in body) || !safeId(body.machineId) || !("tenantId" in body) || !safeId(body.tenantId) ||
+          !("name" in body) || body.name !== config.machineName) throw new Error("identity mismatch");
+        identity = { machineId: body.machineId, tenantId: body.tenantId };
+      } catch {
+        // Never echo credentials or a backend-provided error body to a protocol
+        // caller. Failure emits no usable identity and leaves local state intact.
+        console.error("[Identity] Could not verify this computer and workspace. Check the connection or reconnect DriveOS, then try the folder link again.");
+        process.exitCode = 1;
+        return;
+      }
+    }
     const status = {
       connected: Boolean(config.authToken),
       machineName: config.machineName,
       convexUrl: config.convexUrl,
+      ...identity,
       paused: state.paused,
       pausedAt: state.pausedAt,
       scanRoots: config.scanRoots,

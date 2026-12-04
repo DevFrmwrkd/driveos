@@ -52,6 +52,12 @@ export const list = query({
         locations.push({
           fileId: file._id,
           path: file.path,
+          // Bind a desktop reveal link to the owning workspace and computer.
+          // Names/platform/status come from the dashboard's existing scoped
+          // machine/drive queries; no additional catalogue reads are needed.
+          tenantId: file.tenantId,
+          machineId: file.machineId,
+          source: file.source,
           drive,
           role,
           tag: isKeep ? "Recommended keep" : isProtected ? "Protected " + file.classification : file.classification,

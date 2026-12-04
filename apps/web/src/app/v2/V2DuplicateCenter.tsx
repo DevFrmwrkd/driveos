@@ -6,9 +6,11 @@ import { api } from "@/convexApi";
 import { DB } from "@/data";
 import { Icon } from "@/components/icons";
 import { formatBytes } from "@/lib/download";
+import { FileLocationActions } from "@/components/file-location-actions";
+import type { FileLocationMetadata } from "@/lib/file-location";
 import s from "./V2DuplicateCenter.module.css";
 
-type Location = {
+type Location = FileLocationMetadata & {
   fileId?: string;
   path: string;
   drive?: string;
@@ -45,7 +47,8 @@ type Operation = {
   count: number;
 };
 export type V2DuplicateCenterProps = {
-  go: (screen: string) => void;
+  go: (screen: string, params?: { id?: string }) => void;
+  driveId?: string;
   toast: (message: string, icon?: string, kind?: string) => void;
   requestAnalysis: () => unknown | Promise<unknown>;
   actionBusy?: boolean;
@@ -579,6 +582,7 @@ function DuplicateCard({
                   </span>
                 </div>
                 <code>{location.path || "Path not reported"}</code>
+                <FileLocationActions location={location} toast={toast} />
                 <div className={s.locationFooter}>
                   <span>{formatBytes(amount(location.sizeBytes))}</span>
                   {allowed ? (
@@ -710,6 +714,7 @@ export function V2DuplicateCenter({
   requestAnalysis,
   actionBusy = false,
   canRequest = false,
+  driveId,
 }: V2DuplicateCenterProps) {
   const [query, setQuery] = useState(""),
     [kind, setKind] = useState("all"),
@@ -721,7 +726,12 @@ export function V2DuplicateCenter({
   const pending = useRef(false),
     permission = useRef(canRequest && !actionBusy);
   permission.current = canRequest && !actionBusy;
-  const groups = DB.duplicates as Cluster[];
+  const selectedDrive = driveId && Object.hasOwn(DB.driveById, driveId) ? DB.driveById[driveId] : undefined;
+  // Filter groups, never their locations: the keeper may be on another drive.
+  // An unavailable drive must not silently expand to the whole workspace.
+  const groups = (DB.duplicates as Cluster[]).filter((group) =>
+    !driveId || (selectedDrive && group.locations?.some((location) => location.drive === driveId)),
+  );
   const filtered = filterClusters(groups, query, kind, risk, scope).filter(
     (group) => !operations.some((operation) => operation.groupId === group.id),
   );
@@ -764,6 +774,24 @@ export function V2DuplicateCenter({
           {actionBusy || analysisPending ? "Requesting…" : "Refresh analysis"}
         </button>
       </header>
+      <div className={s.driveScope}>
+        <label className={s.filter}>
+          Drive
+          <select
+            aria-label="Filter duplicates by drive"
+            value={driveId || ""}
+            onChange={(event) => go("duplicates", event.target.value ? { id: event.target.value } : {})}
+          >
+            <option value="">All drives</option>
+            {driveId && !selectedDrive && <option value={driveId}>Drive unavailable</option>}
+            {DB.drives.map((drive) => <option key={drive.id} value={drive.id}>{drive.name}</option>)}
+          </select>
+        </label>
+        {driveId && <button type="button" className={s.secondary} onClick={() => go("duplicates")}>Show all drives</button>}
+        {driveId && <p className={s.description} role="status">{selectedDrive
+          ? `Showing groups with a displayed copy on ${selectedDrive.name}. Matching copies on other drives and the recommended keep copy remain visible.`
+          : "This drive is unavailable in this workspace. Choose another drive or show all drives."}</p>}
+      </div>
       {error && (
         <div className={s.error} role="alert">
           {error}
@@ -775,6 +803,7 @@ export function V2DuplicateCenter({
           This view covers the latest query window of up to{" "}
           <strong>100 open groups</strong>, ranked by duplicate bytes. Counts
           and estimates below are for these groups, not the full catalogue.
+          {driveId && " The drive filter checks the displayed locations (up to 20 per group), so other matching groups or copies may be outside this window."}
         </p>
       </div>
       <div className={s.stats}>
@@ -902,7 +931,7 @@ export function V2DuplicateCenter({
           <h2>
             {groups.length
               ? "No groups match these filters"
-              : "No open duplicate groups in this window"}
+              : driveId && !selectedDrive ? "Drive unavailable" : driveId ? "No displayed groups match this drive" : "No open duplicate groups in this window"}
           </h2>
           <p>
             {groups.length

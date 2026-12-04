@@ -7,6 +7,7 @@ on:
   pull_request:
     branches:
       - main
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches:
       - main
@@ -20,6 +21,7 @@ concurrency:
 
 jobs:
   regression:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     name: Node 22 / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -112,6 +114,10 @@ jobs:
         if: matrix.os == 'windows-latest'
         id: native_catalog
         run: node scripts/run-native-catalog-case-sensitive.mjs
+
+      - name: Native case-sensitive desktop folder containment
+        if: matrix.os == 'windows-latest'
+        run: node scripts/test-native-folder-case-sensitive.mjs
 
       - name: Upload native case-sensitive results
         if: always() && matrix.os == 'windows-latest' && steps.native_catalog.outputs.evidence != ''

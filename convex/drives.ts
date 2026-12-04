@@ -98,29 +98,54 @@ export const list = query({
 });
 
 export const requestScan = mutation({
-  args: { driveId: v.optional(v.string()) },
+  args: { driveId: v.optional(v.string()), driveIds: v.optional(v.array(v.string())) },
   handler: async (ctx, args) => {
     const member = await requireRole(ctx, ["admin", "producer", "editor", "assistant_editor"]);
+    if (args.driveIds !== undefined) {
+      if (args.driveId !== undefined) throw new ConvexError("Choose either one drive or a selected set of drives.");
+      if (!args.driveIds.length || args.driveIds.length > 100) throw new ConvexError("Select between 1 and 100 drives per scan request.");
+      if (new Set(args.driveIds).size !== args.driveIds.length) throw new ConvexError("Select each drive only once.");
+    }
     const all = await ctx.db.query("drives").withIndex("by_tenant", q => q.eq("tenantId", member.tenantId)).collect();
-    const drives = args.driveId ? all.filter(d => String(d._id) === args.driveId) : all;
+    const selectedIds = args.driveIds ? new Set(args.driveIds) : null;
+    const drives = selectedIds ? all.filter(d => selectedIds.has(String(d._id))) : args.driveId ? all.filter(d => String(d._id) === args.driveId) : all;
     if (args.driveId && !drives.length) throw new ConvexError("Unknown drive.");
+    if (selectedIds && drives.length !== selectedIds.size) throw new ConvexError("A selected drive is no longer available in this workspace.");
     const active = await ctx.db.query("cleanupJobs").withIndex("by_tenant", q => q.eq("tenantId", member.tenantId)).order("desc").take(200);
-    const jobIds = [];
+    const pending = [];
     for (const drive of drives) {
-      if (!drive.machineId || drive.tier === "cloud") continue;
+      if (!drive.machineId || drive.tier === "cloud") {
+        if (selectedIds) throw new ConvexError("Every selected drive must be a local drive linked to an agent.");
+        continue;
+      }
       const mid = ctx.db.normalizeId("machines", drive.machineId);
       const machine = mid ? inTenant(await ctx.db.get(mid), member.tenantId) : null;
-      if (!machine) continue;
+      if (!machine) {
+        if (selectedIds) throw new ConvexError("A selected drive has no linked agent in this workspace.");
+        continue;
+      }
       const existing = active.find(j => j.action === "scan" && j.result?.driveId === String(drive._id) && ["approved", "queued", "running"].includes(j.status));
       if (existing) continue;
-      jobIds.push(await insertApprovedJob(ctx, {
-        tenantId: member.tenantId, machineId: String(machine._id), requestedBy: member.email,
-        action: "scan", result: { rootPath: drive.mountPath, driveId: String(drive._id), analyzeAfterScan: true },
-      }));
+      pending.push({ drive, machine });
     }
+    // The all-drive form must obey the same batch bound as an explicit set.
+    // Otherwise one request can exceed the bounded tracker feed permanently.
+    // Validate the complete plan before inserting any jobs or audit records.
+    if (pending.length > 100)
+      throw new ConvexError("Select up to 100 local drives per scan request. Use the drive list to scan a smaller set.");
+    // One invocation is one attempt, even when its jobs span multiple machines
+    // or share a creation timestamp with another request. Existing live jobs
+    // keep their original batch and are never silently counted in this one.
+    const scanBatchId = pending.length ? crypto.randomUUID() : undefined;
+    const jobIds = [];
+    for (const { drive, machine } of pending) jobIds.push(await insertApprovedJob(ctx, {
+      tenantId: member.tenantId, machineId: String(machine._id), requestedBy: member.email,
+      action: "scan", scanBatchId, scanBatchSize: pending.length,
+      result: { rootPath: drive.mountPath, driveId: String(drive._id), analyzeAfterScan: true },
+    }));
     if (!jobIds.length && !active.some(j => j.action === "scan" && ["approved", "queued", "running"].includes(j.status)))
       throw new ConvexError("No connected local drive can receive a scan. Add a drive in the local agent first.");
-    return { queued: jobIds.length, jobIds };
+    return { queued: jobIds.length, jobIds, ...(scanBatchId ? { scanBatchId, scanBatchSize: jobIds.length } : {}) };
   },
 });
 

@@ -68,6 +68,34 @@ test("invalid and missing detail routes fail closed without passing malformed ID
   assert.equal(routeFromHash("#drive/a%2Fb").screen, "drives");
 });
 
+test("drive-filtered duplicates retain a deep link while the Maintenance entry clears the filter", () => {
+  const filtered = route("duplicates", "opaque-drive:123");
+  assert.equal(routeToHash(filtered), "#duplicates/opaque-drive%3A123");
+  assert.deepEqual(routeFromHash(routeToHash(filtered)), filtered);
+  assert.equal(activeNavigation(filtered), "duplicates");
+  assert.deepEqual(routeForScreen("duplicates"), {
+    screen: "duplicates",
+    params: {},
+  });
+  // Unknown IDs stay scoped so the screen can report an unavailable drive.
+  assert.deepEqual(routeFromHash("#duplicates/removed-drive"), route("duplicates", "removed-drive"));
+});
+
+test("malformed duplicate drive filters never fall back to all duplicate groups", () => {
+  for (const hash of [
+    "#duplicates/",
+    "#duplicates/a/b",
+    "#duplicates/a%2Fb",
+    "#duplicates/%00",
+    "#duplicates/%20",
+    "#duplicates/drive ",
+    "#duplicates/%3Cscript%3E",
+    "#duplicates/%XX",
+    "#duplicates/" + "a".repeat(257),
+  ]) assert.deepEqual(routeFromHash(hash), route("overview"), hash);
+  assert.deepEqual(routeForScreen("duplicates", { id: "" }), route("overview"));
+});
+
 test("the actual route subscription handles initial deep links, hash changes, back/forward and disposal", () => {
   const listeners = new Map();
   const source = {
@@ -95,11 +123,109 @@ test("the actual route subscription handles initial deep links, hash changes, ba
   source.location.hash = "#cleanup";
   emit("popstate");
   assert.deepEqual(seen.at(-1), route("cleanup"));
+  source.location.hash = "#duplicates/drive-one";
+  emit("hashchange");
+  assert.deepEqual(seen.at(-1), route("duplicates", "drive-one"));
+  source.location.hash = "#duplicates";
+  emit("popstate");
+  assert.deepEqual(seen.at(-1), route("duplicates"));
+  source.location.hash = "#duplicates/drive-one";
+  emit("popstate");
+  assert.deepEqual(seen.at(-1), route("duplicates", "drive-one"));
   stop();
   const count = seen.length;
   emit("hashchange");
   emit("popstate");
   assert.equal(seen.length, count);
+});
+
+test("actual shared Drives card, table and detail shortcuts preserve the selected drive", () => {
+  const filename = path.join(directory, "../../screens/screens-drives.tsx");
+  const code = ts.transpileModule(fs.readFileSync(filename, "utf8"), {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+      jsx: ts.JsxEmit.ReactJSX,
+      esModuleInterop: true,
+    },
+  }).outputText;
+  const element = (type, props, ...children) => ({
+    type,
+    props: children.length ? { ...props, children } : props || {},
+  });
+  const state = [];
+  let cursor = 0;
+  const react = {
+    createElement: element,
+    useState(initial) {
+      const index = cursor++;
+      if (!(index in state)) state[index] = initial;
+      return [state[index], (value) => { state[index] = value; }];
+    },
+  };
+  const drive = {
+    id: "drive-one", name: "Selected drive", owner: "owner", location: "Studio",
+    status: "online", model: "Preview", projects: [], capTB: 1, usedTB: 0.5,
+    scans: 1, dupTB: 0, cleanTB: 0, risk: "low", tier: "hot",
+  };
+  const db = {
+    drives: [drive], driveById: { [drive.id]: drive }, team: [], teamById: {},
+    duplicates: [], cleanup: [], scans: [], projectById: {},
+  };
+  const components = new Proxy({
+    pct: (part, whole) => Math.round(100 * part / whole),
+    fmtTB: String, fmtGB: String, fmtNum: String, tierKind: () => "ok",
+    PageHead: (props) => element("header", {}, props.actions),
+  }, { get: (target, key) => target[key] || ((props) => element(String(key), props)) });
+  const module = { exports: {} };
+  new Function("require", "module", "exports", code)((name) => {
+    if (name === "react") return react;
+    if (name === "react/jsx-runtime") return { jsx: (type, props) => element(type, props), jsxs: (type, props) => element(type, props) };
+    if (name === "@/data") return { DB: db };
+    if (name === "convex/react") return { useQuery: () => [] };
+    if (name === "@/convexApi") return { api: { files: { list: "files.list" } } };
+    if (name === "@/catalog") return { groupCatalogFiles: () => [] };
+    if (name === "@/lib/download") return { formatBytes: String };
+    if (name === "@/components") return components;
+    throw new Error(`Unexpected Drives dependency: ${name}`);
+  }, module, module.exports);
+  const nodes = [];
+  function visit(value) {
+    if (Array.isArray(value)) return value.forEach(visit);
+    if (!value || typeof value !== "object") return;
+    if (typeof value.type === "function") return visit(value.type(value.props));
+    nodes.push(value);
+    visit(value.props.children);
+  }
+  const destinations = [];
+  const props = {
+    go: (...args) => destinations.push(args), params: { id: drive.id },
+    requestScan() {}, requestAnalysis() {}, toast() {}, tenantId: "tenant",
+  };
+  const render = (screen) => {
+    cursor = 0;
+    nodes.length = 0;
+    visit(element(screen, props));
+  };
+  function clickShortcut() {
+    const shortcut = nodes.find((node) => node.type === "button" &&
+      (node.props["aria-label"] === "View duplicates on Selected drive" ||
+        node.props.children === "View duplicates"));
+    assert.ok(shortcut, "A keyboard-operable duplicate shortcut is rendered");
+    let stopped = false;
+    shortcut.props.onClick({ stopPropagation() { stopped = true; } });
+    assert.deepEqual(destinations.pop(), ["duplicates", { id: drive.id }]);
+    return stopped;
+  }
+  render(module.exports.DrivesScreen);
+  assert.equal(clickShortcut(), true, "Card navigation does not swallow the shortcut");
+  const viewToggle = nodes.find((node) => node.type === "Seg" && node.props.value === "grid");
+  assert.ok(viewToggle);
+  viewToggle.props.onChange("table");
+  render(module.exports.DrivesScreen);
+  assert.equal(clickShortcut(), true, "Row navigation does not swallow the shortcut");
+  render(module.exports.DriveDetail);
+  clickShortcut();
 });
 
 test("overview and lightweight routes never request optional catalogue data", () => {
@@ -111,6 +237,7 @@ test("overview and lightweight routes never request optional catalogue data", ()
     "settings",
     "cleanup",
     "quarantine",
+    "scans",
   ]) {
     assert.ok(
       Object.values(queryNeeds(route(screen))).every(

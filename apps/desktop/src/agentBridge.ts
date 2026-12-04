@@ -13,6 +13,8 @@ const CONNECT_TIMEOUT_MS = 35_000;
 
 export interface AgentStatus {
   connected: boolean;
+  machineId?: string;
+  tenantId?: string;
   machineName?: string;
   convexUrl?: string;
   paused: boolean;
@@ -67,6 +69,19 @@ export async function getStatus(): Promise<AgentStatus> {
   } catch {
     return { connected: false, paused: false, scanRoots: [] };
   }
+}
+
+// Identity is verified only for a web-to-desktop handoff. Ordinary tray/status
+// refreshes remain local and do not create network traffic or registrations.
+export async function getRevealStatus(): Promise<AgentStatus> {
+  const { stdout, code } = await runAgent(["status", "--json", "--verify-identity"], 15000);
+  if (code !== 0) throw new Error("DriveOS could not verify this computer. Check its connection and try again.");
+  try {
+    const status = JSON.parse(stdout.trim().split("\n").filter(Boolean).pop() || "{}");
+    if (!status || status.connected !== true || typeof status.machineId !== "string" || !status.machineId ||
+        typeof status.tenantId !== "string" || !status.tenantId || typeof status.convexUrl !== "string" || !Array.isArray(status.scanRoots)) throw new Error("identity");
+    return status as AgentStatus;
+  } catch { throw new Error("DriveOS could not verify this computer. Check its connection and try again."); }
 }
 
 export async function connect(opts: {

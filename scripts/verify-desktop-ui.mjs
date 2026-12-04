@@ -6,6 +6,7 @@ import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { runWindowsArchive } from "./lib/windows-archive.mjs";
+import { verifyDesktopFolderReveal } from "./verify-desktop-folder-reveal.mjs";
 
 function inside(directory, filename) {
   const relative = path.relative(path.resolve(directory), path.resolve(filename));
@@ -52,12 +53,12 @@ export async function verifyDesktopUi({ executable, fixture, home, env, release,
   fs.mkdirSync(profile); fs.mkdirSync(evidence);
   const guiEnv = { ...env, DRIVEOS_AGENT_HOME: home, DRIVEOS_CONVEX_URL: "http://127.0.0.1:9" };
   delete guiEnv.ELECTRON_RUN_AS_NODE;
-  const child = spawn(executable, ["--user-data-dir=" + profile, "--remote-debugging-address=127.0.0.1",
+  const child = spawn(executable, ["--inspect=0", "--user-data-dir=" + profile, "--remote-debugging-address=127.0.0.1",
     "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check"], {
     cwd: fixture, env: guiEnv, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32",
   });
   assert.ok(Number.isSafeInteger(child.pid) && child.pid > 0);
-  let output = "", childError, exited = false, page, browser;
+  let output = "", childError, exited = false, page, browser, main;
   const exit = new Promise(resolve => child.once("exit", () => { exited = true; resolve(); }));
   child.on("error", error => { childError = error; });
   for (const stream of [child.stdout, child.stderr]) stream.on("data", chunk => { output = (output + chunk.toString()).slice(-64_000); });
@@ -84,6 +85,9 @@ export async function verifyDesktopUi({ executable, fixture, home, env, release,
     assert.ok(target?.webSocketDebuggerUrl, `Packaged renderer did not become available: ${output}`);
     page = await cdp(target.webSocketDebuggerUrl);
     browser = await cdp(versionInfo.webSocketDebuggerUrl);
+    const mainUrl = output.match(/Debugger listening on (ws:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9-]+)/)?.[1];
+    assert.ok(mainUrl, "The owned packaged main process must expose its loopback native-verification debugger.");
+    main = await cdp(mainUrl);
     await page.send("Page.enable");
     await page.send("Network.enable");
     await page.send("Network.setBlockedURLs", { urls: ["http://*", "https://*"] });
@@ -116,18 +120,23 @@ export async function verifyDesktopUi({ executable, fixture, home, env, release,
     assert.equal(JSON.parse(fs.readFileSync(path.join(home, "driveos-agent-state.json"), "utf8")).paused, true);
     assert.equal(await evaluate("window.driveos.resume().then(() => window.driveos.status()).then(s => s.paused)"), false);
     assert.equal(JSON.parse(fs.readFileSync(path.join(home, "driveos-agent-state.json"), "utf8")).paused, false);
+    const folderReveal = await verifyDesktopFolderReveal({ main, executable, fixture, home, profile, evidence, platform });
     const screenshot = await page.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
     const png = path.join(evidence, `DriveOS-Agent-${platform}-ui-smoke.png`);
     fs.writeFileSync(png, Buffer.from(screenshot.data, "base64"));
     fs.writeFileSync(path.join(evidence, "ui-smoke.json"), JSON.stringify({ version, platform, passed: [
       "actual packaged renderer and preload", "private disconnected profile", "empty Connect form validation",
       "pause IPC and persisted agent state", "resume IPC and persisted agent state", "renderer screenshot",
-    ] }, null, 2));
+    ], folderReveal }, null, 2));
     const archive = path.join(release, `DriveOS-Agent-${platform}-ui-smoke.zip`);
     if (process.platform === "darwin") execFileSync("ditto", ["-c", "-k", "--keepParent", evidence, archive]);
     else runWindowsArchive("compress", evidence, archive);
     console.log(`Packaged desktop GUI smoke passed; screenshot/report artifact: ${path.basename(archive)}`);
+    return { folderReveal };
   } finally {
+    // Disconnect the main debugger before closing the app; Node otherwise waits
+    // for its debugger at exit and can leave an owned process lingering.
+    main?.close();
     if (browser) { try { await browser.send("Browser.close"); } catch { /* The browser may close the socket before replying. */ } }
     if (!exited) await Promise.race([exit, delay(3_000)]);
     if (!exited) {

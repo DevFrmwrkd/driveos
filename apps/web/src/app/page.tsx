@@ -5,8 +5,10 @@ import { DB } from "@/data";
 import { Icon } from "@/components/icons";
 import { Avatar, useToast } from "@/components/components";
 import { ScanAnalysisStatus } from "@/components/scan-analysis-status";
+import { ScanTrackerScreen } from "@/components/scan-tracker";
 import { AgentUpdateNotice } from "@/components/agent-update-notice";
 import { scanRequestFeedback } from "@/lib/scan-analysis";
+import { routeForScreen, routeFromHash as sharedRouteFromHash } from "./v2/routes";
 import { useQuery, useMutation, Authenticated, Unauthenticated, AuthLoading } from "convex/react";
 import { useAuthActions } from "@convex-dev/auth/react";
 import { api } from "@/convexApi";
@@ -37,6 +39,7 @@ const NAV = [
     { id: "archive", label: "Archive", icon: "archive" },
   ]},
   { group: "Maintenance", items: [
+    { id: "scans", label: "Scan & Analyze", icon: "refresh" },
     { id: "duplicates", label: "Duplicates", icon: "copy" },
     { id: "cleanup", label: "Cleanup", icon: "broom" },
     { id: "quarantine", label: "Quarantine", icon: "shield" },
@@ -56,6 +59,7 @@ const SCREEN_IDS = new Set([
   "drive",
   "projects",
   "project",
+  "scans",
   "duplicates",
   "cleanup",
   "quarantine",
@@ -69,11 +73,10 @@ const SCREEN_IDS = new Set([
 const DEFAULT_OWNER = "";
 
 function routeFromHash(hash: string) {
-  const raw = hash.replace(/^#/, "").trim();
-  if (!raw) return { screen: "dashboard", params: {} };
-  const [screen, id] = raw.split("/");
+  const parsed = sharedRouteFromHash(hash);
+  const screen = parsed.screen === "overview" ? "dashboard" : parsed.screen;
   if (!SCREEN_IDS.has(screen)) return { screen: "dashboard", params: {} };
-  return { screen, params: id ? { id } : {} };
+  return { screen, params: parsed.params };
 }
 
 function resolveOwnerId(record: any) {
@@ -227,7 +230,7 @@ function TopBar({ go, route, requestScan, busy, memberId }: TopBarProps) {
         <button className="btn ghost icon" title="Notifications" onClick={() => go("settings")}>
           <Icon name="bell" size={17} />
         </button>
-        {!['dashboard', 'drives'].includes(route.screen) && <button className="btn ghost icon" title="Scan & Analyze all tracked drives" disabled={busy || DB.drives.length === 0} onClick={() => void requestScan()}>
+        {!['dashboard', 'drives', 'scans'].includes(route.screen) && <button className="btn ghost icon" title="Scan & Analyze all tracked drives" disabled={busy || DB.drives.length === 0} onClick={() => void requestScan()}>
           <Icon name="refresh" size={16} />
         </button>}
         <div style={{ width: 1, height: 22, background: "var(--line)" }} />
@@ -328,6 +331,7 @@ function Workspace() {
   const convexAudit = useQuery(api.audit.list);
   const convexFiles = useQuery(api.files.list, { limit: 200 });
   const convexScans = useQuery(api.scans.list);
+  const convexAnalysis = useQuery(api.scans.analysisStatus);
   const convexTeam = useQuery(api.admin.listTeamMembers);
   const convexContext = useQuery(api.tenants.currentContext);
   const tenantName = convexContext?.tenant?.name;
@@ -397,7 +401,8 @@ function Workspace() {
   }));
   DB.audit = (convexAudit || []).map((a: any) => ({
     id: a._id, time: new Date(a.createdAt).toLocaleTimeString(), date: new Date(a.createdAt).toLocaleDateString(),
-    who: a.actorId || "System", action: a.message, kind: a.action,
+    who: a.actorId || (convexMachines || []).find((machine: any) => machine._id === a.machineId)?.name || "System", action: a.message, kind: a.action,
+    failureReason: typeof a.failure?.reason === "string" ? a.failure.reason : a.action === "job_failed" ? "The failure reason is not available in this activity record." : undefined,
   }));
   DB.scans = (convexScans || []).map((scan: any) => ({
     ...scan, id: scan._id, files: scan.filesScanned || 0, bytes: scan.bytesScanned || 0,
@@ -414,10 +419,20 @@ function Workspace() {
     capTB: DB.drives.filter((d) => d.tier === tier.key).reduce((sum, d) => sum + d.capTB, 0),
   }));
   const dataLoading = [convexDrives, convexProjects, convexDuplicates, convexRecommendations,
-    convexQuarantine, convexAudit, convexFiles, convexScans, convexTeam, convexMachines, convexCloud, convexJobs].some((value) => value === undefined);
+    convexQuarantine, convexAudit, convexFiles, convexScans, convexAnalysis, convexTeam, convexMachines, convexCloud, convexJobs].some((value) => value === undefined);
   const onlineAgents = DB.machines.filter((m) => m.status === "online").length;
   const latestSync = DB.scans.reduce((latest, scan) => Math.max(latest, scan.completedAt || 0), 0);
   const lastSync = latestSync ? new Date(latestSync).toLocaleString() : "Never";
+
+  const go = useCallback((screen: string, params = {}) => {
+    const normalized = routeForScreen(screen, params);
+    const next = routeFromHash("#" + normalized.screen + (normalized.params.id ? "/" + encodeURIComponent(normalized.params.id) : ""));
+    setRoute(next);
+    if (pageRef.current) pageRef.current.scrollTop = 0;
+    try {
+      window.location.hash = next.screen + (next.params.id ? "/" + encodeURIComponent(next.params.id) : "");
+    } catch (e) {}
+  }, []);
 
   const requestScan = useCallback(async (driveId?: string) => {
     setActionBusy(true);
@@ -425,9 +440,10 @@ function Workspace() {
       const result = await queueScan(driveId ? { driveId } : {});
       const feedback = scanRequestFeedback(result.queued);
       push(feedback.message, "refresh", feedback.kind);
+      go("scans");
     } catch (error: any) { push(error?.data || error?.message || "Could not queue Scan & Analyze", "alert", "risk"); }
     finally { setActionBusy(false); }
-  }, [queueScan, push]);
+  }, [queueScan, push, go]);
   const requestAnalysis = useCallback(async () => {
     setActionBusy(true);
     try {
@@ -436,14 +452,6 @@ function Workspace() {
     } catch (error: any) { push(error?.data || error?.message || "Could not request analysis", "alert", "risk"); }
     finally { setActionBusy(false); }
   }, [queueAnalysis, push]);
-
-  const go = useCallback((screen: string, params = {}) => {
-    setRoute({ screen, params });
-    if (pageRef.current) pageRef.current.scrollTop = 0;
-    try {
-      window.location.hash = screen + (params && (params as any).id ? "/" + (params as any).id : "");
-    } catch (e) {}
-  }, []);
 
   useEffect(() => {
     (window as any).__go = go;
@@ -462,7 +470,11 @@ function Workspace() {
 
     syncRouteFromHash();
     window.addEventListener("hashchange", syncRouteFromHash);
-    return () => window.removeEventListener("hashchange", syncRouteFromHash);
+    window.addEventListener("popstate", syncRouteFromHash);
+    return () => {
+      window.removeEventListener("hashchange", syncRouteFromHash);
+      window.removeEventListener("popstate", syncRouteFromHash);
+    };
   }, []);
 
   // Tweaks: accent + density
@@ -474,6 +486,7 @@ function Workspace() {
     drive: DriveDetail,
     projects: ProjectsScreen,
     project: ProjectDetail,
+    scans: ScanTrackerScreen,
     duplicates: DuplicateCenter,
     cleanup: CleanupScreen,
     quarantine: QuarantineScreen,
@@ -486,7 +499,11 @@ function Workspace() {
   };
 
   const Screen = SCREENS[route.screen];
-  const props = { go, toast: push, route, params: route.params, requestScan, requestAnalysis, actionBusy };
+  const props = { go, toast: push, route, params: route.params, requestScan, requestAnalysis, actionBusy,
+    tenantId: convexContext?.tenant?.id, drives: convexDrives || [], agents: convexMachines || [], jobs: convexJobs || [], scans: convexScans || [], analysis: convexAnalysis,
+    onRequestScan: () => requestScan(), onRequestAnalysis: requestAnalysis, onNavigate: go, busy: actionBusy,
+    canRequest: ["admin", "producer", "editor", "assistant_editor"].includes(convexContext?.member?.role || ""),
+  };
 
   return (
     <div className={"app" + (dense ? " dense" : "")}>
@@ -495,7 +512,7 @@ function Workspace() {
         <TopBar go={go} route={route} requestScan={requestScan} busy={actionBusy} memberId={convexContext?.member?.email} />
         <div className="page" ref={pageRef}>
           <AgentUpdateNotice />
-          {!dataLoading && <ScanAnalysisStatus jobs={convexJobs || []} scans={convexScans || []} />}
+          {!dataLoading && route.screen !== "scans" && <ScanAnalysisStatus jobs={convexJobs || []} scans={convexScans || []} onViewProgress={() => go("scans")} />}
           <div key={route.screen + (route.params.id || "")} className="fade-up">
             {dataLoading ? <div className="page-inner"><div className="card card-pad muted" role="status">Loading workspace…</div></div> : Screen ? <Screen {...props} /> : <Placeholder title={route.screen} />}
           </div>

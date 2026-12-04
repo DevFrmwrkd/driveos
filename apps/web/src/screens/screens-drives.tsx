@@ -103,6 +103,10 @@ type AnyRecord = Record<string, any>;
         miniCell("Projects", d.projects.length, "var(--tx-hi)"),
         miniCell("Duplicates", d.dupTB > 0 ? fmtTB(d.dupTB) : "—", d.dupTB > 0 ? "var(--warn)" : "var(--tx-dim)"),
         miniCell("Cleanup", d.cleanTB > 0 ? fmtTB(d.cleanTB) : "—", d.cleanTB > 0 ? "var(--ok)" : "var(--tx-dim)")),
+      h("div", { style: { padding: "10px 16px", borderTop: "1px solid var(--line)" } },
+        h("button", { className: "btn sm", "aria-label": "View duplicates on " + d.name,
+          onClick: (event: React.MouseEvent<HTMLButtonElement>) => { event.stopPropagation(); go("duplicates", { id: d.id }); } },
+          h(Icon, { name: "copy", size: 14 }), "View duplicates")),
       h("div", { className: "spread", style: { padding: "11px 16px", borderTop: "1px solid var(--line)", background: "var(--bg-surface)", borderRadius: "0 0 var(--r-lg) var(--r-lg)" } },
         h("div", { className: "row", style: { gap: 8 } },
           owner.member && h(Avatar, { id: d.owner, size: 22 }),
@@ -169,8 +173,8 @@ type AnyRecord = Record<string, any>;
     return h("div", { className: "card", style: { overflow: "hidden" } },
       h("table", { className: "tbl" },
         h("thead", null, h("tr", null,
-          ["Drive", "Owner", "Location", "Status", "Capacity", "Used", "Risk", "Dupes", "Cleanup"].map((c, i) =>
-            h("th", { key: i, className: i >= 4 && i !== 6 ? "num" : "" }, c)))),
+          ["Drive", "Owner", "Location", "Status", "Capacity", "Used", "Risk", "Dupes", "Cleanup", "Actions"].map((c, i) =>
+            h("th", { key: i, className: i >= 4 && i !== 6 && i !== 9 ? "num" : "" }, c)))),
         h("tbody", null, list.map((d: any) => {
           const p = pct(d.usedTB, d.capTB);
           const owner = ownerInfo(d.owner);
@@ -187,7 +191,9 @@ type AnyRecord = Record<string, any>;
               h("span", { style: { color: p >= 90 ? "var(--risk)" : "var(--tx)" } }, p + "%"))),
             h("td", null, h(RiskBadge, { risk: d.risk })),
             h("td", { className: "num", style: { color: d.dupTB > 0 ? "var(--warn)" : "var(--tx-dim)" } }, d.dupTB > 0 ? fmtTB(d.dupTB) : "—"),
-            h("td", { className: "num", style: { color: d.cleanTB > 0 ? "var(--ok)" : "var(--tx-dim)" } }, d.cleanTB > 0 ? fmtTB(d.cleanTB) : "—"));
+            h("td", { className: "num", style: { color: d.cleanTB > 0 ? "var(--ok)" : "var(--tx-dim)" } }, d.cleanTB > 0 ? fmtTB(d.cleanTB) : "—"),
+            h("td", null, h("button", { className: "btn sm", "aria-label": "View duplicates on " + d.name,
+              onClick: (event: React.MouseEvent<HTMLButtonElement>) => { event.stopPropagation(); go("duplicates", { id: d.id }); } }, "View duplicates")));
         }))));
   }
 
@@ -263,8 +269,9 @@ type AnyRecord = Record<string, any>;
         <div className="card"><div className="card-head"><div className="card-title">Largest Indexed Folders</div></div><div className="card-pad">
           {folders.length ? folders.map((folder) => <div key={folder.name} className="spread" style={{ gap: 12, padding: "8px 0" }}><span className="mono" style={{ overflowWrap: "anywhere", fontSize: 11 }}>{folder.name}</span><span className="mono" style={{ flexShrink: 0 }}>{formatBytes(folder.bytes)}</span></div>) : <span className="muted">No folder totals available yet.</span>}
         </div></div>
-        <div className="card"><div className="card-head"><div className="card-title">Duplicate Clusters</div><button className="btn sm ghost" onClick={() => go("duplicates")}>Review all</button></div><div className="card-pad">
-          {dupes.length ? dupes.map((du) => <div key={du.id} className="spread" style={{ padding: "8px 0" }}><span>{du.name}</span><span>{du.copies} copies</span></div>) : <span className="muted">No current duplicate clusters on this drive.</span>}
+        <div className="card"><div className="card-head"><div className="card-title">Duplicate Clusters</div><button className="btn sm ghost" onClick={() => go("duplicates", { id: d.id })}>View duplicates</button></div><div className="card-pad">
+          <p className="muted" style={{ fontSize: 12 }}>Groups with displayed copies on this drive; review may include copies on other drives.</p>
+          {dupes.length ? dupes.map((du) => <div key={du.id} className="spread" style={{ padding: "8px 0" }}><span>{du.name}</span><span>{du.copies} copies</span></div>) : <span className="muted">No matching copies in the current result window.</span>}
         </div></div>
         <div className="card"><div className="card-head"><div className="card-title">Cleanup Recommendations</div><button className="btn sm ghost" onClick={() => go("cleanup")}>Review</button></div><div className="card-pad">
           {recommendations.length ? recommendations.map((rec) => <div key={rec.id} style={{ padding: "8px 0" }}><div>{rec.title}</div><div className="muted" style={{ fontSize: 12 }}>{rec.why}</div></div>) : <span className="muted">No recommendations for these indexed files. Scan &amp; Analyze refreshes the catalog and analysis together.</span>}

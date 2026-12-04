@@ -3,9 +3,11 @@ import path from "path";
 import type { ChildProcess } from "child_process";
 import AutoLaunch from "auto-launch";
 import * as agent from "./agentBridge";
+import { createFolderRevealQueue, folderLinksFromArguments } from "./folderReveal";
 
 // Single-instance: tray apps must not launch twice.
-if (!app.requestSingleInstanceLock()) {
+const ownsInstance = app.requestSingleInstanceLock();
+if (!ownsInstance) {
   app.quit();
 }
 
@@ -23,6 +25,32 @@ function pushLog(line: string) {
   while (recentLogs.length > 200) recentLogs.shift();
   if (win) win.webContents.send("agent:log", recentLogs.slice(-50));
 }
+
+const folderReveals = createFolderRevealQueue({
+  getStatus: agent.getRevealStatus,
+  confirm: async (filePath, machineName) => {
+    const result = await dialog.showMessageBox({
+      type: "question", title: "Open file location", message: "Show this file in its folder?",
+      detail: `${machineName || "This computer"}\n${filePath}\n\nDriveOS will reveal the file in your file manager. No file will be opened, moved, or deleted.`,
+      buttons: ["Show in folder", "Cancel"], defaultId: 1, cancelId: 1, noLink: true,
+    });
+    return result.response === 0;
+  },
+  reveal: filePath => shell.showItemInFolder(filePath),
+  notify: async message => {
+    await dialog.showMessageBox({ type: "info", title: "File location unavailable", message, buttons: ["OK"] });
+  },
+});
+
+function acceptFolderLinks(args: string[]) {
+  const links = folderLinksFromArguments(args);
+  for (const link of links) folderReveals.enqueue(link);
+  return links.length > 0;
+}
+
+// macOS may deliver this event before ready; the queue waits for initialization.
+app.on("open-url", (event, url) => { event.preventDefault(); if (ownsInstance) folderReveals.enqueue(url); });
+if (ownsInstance) acceptFolderLinks(process.argv);
 
 // Tray icon: use the bundled brand logo when present, else a generated square.
 function trayIcon() {
@@ -143,6 +171,9 @@ ipcMain.handle("autolaunch:set", async (_e, enabled: boolean) => {
 ipcMain.handle("app:openDashboard", async (_e, url: string) => { if (url) await shell.openExternal(url); });
 
 app.whenReady().then(() => {
+  if (!ownsInstance) return;
+  // Development must not replace the installed app's protocol association.
+  if (app.isPackaged) app.setAsDefaultProtocolClient("driveos");
   if (process.platform === "darwin") app.dock?.hide(); // tray-only on macOS
   tray = new Tray(trayIcon());
   tray.on("click", () => showWindow());
@@ -150,9 +181,10 @@ app.whenReady().then(() => {
   setInterval(refreshTrayMenu, 60_000);
   startDaemonIfConnected();
   showWindow(); // show the window on first launch so users can connect
+  folderReveals.start();
 });
 
-app.on("second-instance", () => showWindow());
+app.on("second-instance", (_event, commandLine) => { if (!acceptFolderLinks(commandLine)) showWindow(); });
 // Keep running in the tray when the window is closed (don't call app.quit()).
 app.on("window-all-closed", () => { /* intentionally no-op: tray app stays resident */ });
 app.on("before-quit", () => { if (syncChild) syncChild.kill(); });
