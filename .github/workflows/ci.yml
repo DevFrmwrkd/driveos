@@ -115,6 +115,10 @@ jobs:
         id: native_catalog
         run: node scripts/run-native-catalog-case-sensitive.mjs
 
+      - name: Native case-sensitive desktop folder containment
+        if: matrix.os == 'windows-latest'
+        run: node scripts/test-native-folder-case-sensitive.mjs
+
       - name: Upload native case-sensitive results
         if: always() && matrix.os == 'windows-latest' && steps.native_catalog.outputs.evidence != ''
         uses: actions/upload-artifact@v4

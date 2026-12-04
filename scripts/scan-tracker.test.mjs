@@ -12,11 +12,61 @@ const code = ts.transpileModule(source, {
 }).outputText;
 const exports = {};
 new Function("exports", code)(exports);
-const { makeScanTracker } = exports;
+const { makeScanTracker, safeTrackerFailureReason } = exports;
 const NOW = Date.parse("2026-12-04T05:00:00Z");
 const TENANT = "workspace-a";
 const idle = { status: "idle", catalogCurrent: false, lastRunAt: null, completedAt: null, error: null };
 const verified = { status: "completed", catalogCurrent: true, lastRunAt: NOW - 50_000, completedAt: NOW - 10_000, validatedAt: NOW - 10_000, error: null };
+
+test("tracker redaction matches Activity for credentials, signed URLs and truncated input", () => {
+  const activity = {};
+  const activityCode = ts.transpileModule(fs.readFileSync(path.join(repository, "convex/activityFailure.ts"), "utf8"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  new Function("exports", activityCode)(activity);
+  const cases = [
+    "Bearer synthetic-bearer claim_token=synthetic-claim https://example.invalid/file?signature=synthetic-signature",
+    'EACCES: authorization="Basic synthetic-basic" api_key=synthetic-api Convex synthetic-convex',
+    "-----BEGIN PRIVATE KEY-----\nsynthetic-key\n-----END PRIVATE KEY-----",
+    "ghp_syntheticgithubtoken github_pat_syntheticfinegrained " + "a".repeat(64),
+    "https://user:synthetic-password@example.invalid/file?custom_secret=synthetic-query",
+    "Error " + "eyJ" + "A".repeat(20_000) + ".payload.signature",
+    "Error eyJheader." + "B".repeat(20_000) + ".signature",
+    "Error " + "x".repeat(30_000),
+  ];
+  for (const value of cases) {
+    const result = safeTrackerFailureReason(value);
+    assert.equal(result, activity.safeFailureReason(value));
+    assert.ok(result.length <= 2000);
+    assert.doesNotMatch(result, /synthetic-(?:bearer|claim|signature|basic|api|convex|key|password|query)|eyJ|AAAA|BBBB/);
+  }
+  assert.equal(safeTrackerFailureReason(null, "No saved reason"), "No saved reason");
+  assert.equal(safeTrackerFailureReason("\u0000", "No saved reason"), "No saved reason");
+});
+
+test("current and historical job reasons are redacted without changing stored error evidence", () => {
+  const raw = "Bearer synthetic-bearer claim_token=synthetic-claim https://example.invalid/file?signature=synthetic-signature";
+  const input = fixture({ jobs: [job({ status: "failed", result: { driveId: "drive-a", analyzeAfterScan: true, error: raw } }),
+    job({ _id: "older-job", scanBatchId: "older-batch", createdAt: NOW - 360_000, status: "failed", result: { driveId: "drive-a", analyzeAfterScan: true, error: raw } })] });
+  const before = structuredClone(input);
+  const model = makeScanTracker(input);
+  assert.match(model.current.rows[0].detail, /\[redacted\]/);
+  assert.match(model.history[0].rows[0].detail, /\[redacted\]/);
+  assert.doesNotMatch(JSON.stringify(model), /synthetic-(?:bearer|claim|signature)/);
+  assert.deepEqual(input, before);
+});
+
+test("analysis reasons are bounded and redacted with and without a current scan", () => {
+  const raw = "Bearer synthetic-bearer claim_token=synthetic-claim https://example.invalid/file?signature=synthetic-signature " + "x".repeat(30_000);
+  for (const input of [completeFixture({ analysis: { ...idle, status: "failed", error: raw } }),
+    fixture({ jobs: [], analysis: { ...idle, status: "failed", error: raw } })]) {
+    const before = structuredClone(input), model = makeScanTracker(input);
+    assert.ok(model.detail.length <= 2000);
+    assert.ok(model.analysis.error.length <= 2000);
+    assert.doesNotMatch(JSON.stringify(model), /synthetic-(?:bearer|claim|signature)/);
+    assert.deepEqual(input, before);
+  }
+});
 
 function job(overrides = {}) {
   return { _id: "job-a", tenantId: TENANT, action: "scan", status: "approved", machineId: "machine-a",

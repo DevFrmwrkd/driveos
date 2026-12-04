@@ -202,6 +202,34 @@ test("selected sets reject duplicates, empty and oversized input, and conflictin
   assert.ok(f.jobs().every(job => job.scanBatchSize === 100 && job.scanBatchId === result.scanBatchId));
 });
 
+test("all-drive requests enforce the 100-drive batch limit before writing anything", async () => {
+  for (const count of [101, 201]) {
+    const f = fixture();
+    for (let i = 0; i < count; i++) f.drive();
+    await assert.rejects(f.queue(), /up to 100 local drives/);
+    assert.deepEqual(f.jobs(), [], `${count} drives must not create a partial batch`);
+    assert.deepEqual(await f.ctx.db.query("auditLogs").collect(), [], "rejection must not insert audit records");
+  }
+  const boundary = fixture();
+  for (let i = 0; i < 100; i++) boundary.drive();
+  boundary.drive({ tier: "cloud" });
+  boundary.drive({ machineId: undefined });
+  const result = await boundary.queue();
+  assert.equal(result.queued, 100);
+  assert.equal(result.scanBatchSize, 100);
+  assert.equal(boundary.jobs().length, 100);
+  assert.ok(boundary.jobs().every(job => job.scanBatchId === result.scanBatchId && job.scanBatchSize === 100));
+});
+
+test("a single-drive request stays scoped in a workspace above the all-drive batch limit", async () => {
+  const f = fixture();
+  const selected = f.drive();
+  for (let i = 0; i < 200; i++) f.drive();
+  const result = await f.queue({ driveId: selected._id });
+  assert.equal(result.queued, 1); assert.equal(result.scanBatchSize, 1);
+  assert.equal(f.jobs()[0].result.driveId, selected._id);
+});
+
 test("selected sets validate every drive and owner before creating any jobs", async () => {
   for (const invalid of ["missing", "foreign-drive", "cloud", "unassigned", "foreign-machine", "missing-machine"]) {
     const f = fixture(), a = f.drive();

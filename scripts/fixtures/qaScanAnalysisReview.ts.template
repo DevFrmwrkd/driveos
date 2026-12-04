@@ -25,6 +25,48 @@ export const state = internalQuery({ args: { tenantId: v.string() }, handler: as
   return { state, scheduled };
 } });
 
+export const expireFailedCooldown = internalMutation({ args: { tenantId: v.string() }, handler: async (ctx, args) => {
+  const state = await scope(ctx, args.tenantId);
+  if (state.scheduled || state.analysisClaimed || state.analysisStatus !== "failed" || state.analysisFunctionId || !(state.lastRunAt > 0))
+    throw new Error("Expected a settled failed QA run inside its manual cooldown");
+  // Time control only: preserve its real failure, generation and results.
+  await ctx.db.patch(state._id, { lastRunAt: 0 });
+  return { expired: true };
+} });
+
+// Metadata-only reports for analysis-retry regressions. The real filesystem is
+// untouched and these rows can exist only in the owned localhost QA tenant.
+export const unrelatedReport = internalMutation({
+  args: { tenantId: v.string(), mode: v.union(v.literal("outdated"), v.literal("unfinished"), v.literal("remove")),
+    machineId: v.optional(v.id("machines")), driveId: v.optional(v.id("drives")), sessionId: v.optional(v.id("scanSessions")) },
+  handler: async (ctx, args) => {
+    await scope(ctx, args.tenantId);
+    if (args.mode === "outdated") {
+      const old = Date.now() - 86400000;
+      const machineId = await ctx.db.insert("machines", { tenantId: args.tenantId, name: "QA unrelated old computer", ownerId: "local-qa",
+        platform: "darwin", agentVersion: "1.2.3", lastSeenAt: old, status: "offline", createdAt: old });
+      const driveId = await ctx.db.insert("drives", { tenantId: args.tenantId, machineId: String(machineId), label: "QA unrelated old drive", volumeId: String(machineId),
+        ownerId: "local-qa", capacityBytes: 0, usedBytes: 0, freeBytes: 0, mountPath: "/synthetic/qa-unrelated", tier: "warm", status: "offline", lastSeenAt: old, firstSeenAt: old });
+      const sessionId = await ctx.db.insert("scanSessions", { tenantId: args.tenantId, machineId: String(machineId), driveId: String(driveId), rootPath: "/synthetic/qa-unrelated",
+        startedAt: old, completedAt: old + 1000, status: "completed", filesScanned: 0, bytesScanned: 0, errorsCount: 0, agentVersion: "1.2.3" });
+      return { machineId, driveId, sessionId };
+    }
+    const machine = args.machineId ? await ctx.db.get(args.machineId) : null;
+    const drive = args.driveId ? await ctx.db.get(args.driveId) : null;
+    const scan = args.sessionId ? await ctx.db.get(args.sessionId) : null;
+    if (machine?.tenantId !== args.tenantId || machine.name !== "QA unrelated old computer" || drive?.tenantId !== args.tenantId ||
+      drive.machineId !== String(machine._id) || drive.mountPath !== "/synthetic/qa-unrelated" || scan?.tenantId !== args.tenantId || scan.machineId !== String(machine._id) || scan.driveId !== String(drive._id))
+      throw new Error("Expected this QA tenant's unrelated metadata-only report");
+    if (args.mode === "unfinished") {
+      await ctx.db.patch(machine._id, { agentVersion: "1.2.5" });
+      await ctx.db.patch(scan._id, { status: "running", completedAt: undefined, agentVersion: "1.2.5" });
+    } else {
+      await ctx.db.delete(scan._id); await ctx.db.delete(drive._id); await ctx.db.delete(machine._id);
+    }
+    return { machineId: machine._id, driveId: drive._id, sessionId: scan._id };
+  },
+});
+
 export const expeditePendingRun = internalMutation({ args: { tenantId: v.string(), analysisRunId: v.number() }, handler: async (ctx, args) => {
   const state = await scope(ctx, args.tenantId);
   const scheduled: any = state.analysisFunctionId ? await ctx.db.system.get(state.analysisFunctionId) : null;

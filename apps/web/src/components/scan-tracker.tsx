@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "convex/react";
 import { api } from "@/convexApi";
 import { Icon } from "./icons";
-import { makeScanTracker, type ScanTrackerInput, type ScanTrackerModel, type TrackerAttempt, type TrackerDriveProgress, type TrackerStatus } from "@/lib/scan-tracker";
+import { makeScanTracker, safeTrackerFailureReason, type ScanTrackerInput, type ScanTrackerModel, type TrackerAttempt, type TrackerDriveProgress, type TrackerStatus } from "@/lib/scan-tracker";
 import s from "./scan-tracker.module.css";
 
 type Callbacks = {
@@ -67,7 +67,12 @@ export function ScanTrackerView({ model, canRequest = false, busy = false, onReq
   const open = [...rows, ...model.otherOpenRequests].some(row => row.status === "waiting" || row.status === "scanning");
   const analysisActive = model.analysis?.status === "queued" || model.analysis?.status === "running";
   const allScanned = Boolean(model.current?.completeWindow && rows.length && rows.every(row => row.scanCompleted && row.evidence === "receipt" && ["completed", "failed"].includes(row.status)));
-  const analysisRetry = allScanned && !open && !unconfirmed && !analysisActive && model.current?.status !== "ready";
+  // Historical reports from another drive still need to be visible, but they
+  // must not force a new disk scan or an unrelated agent update before an
+  // analysis-only retry. An actually open job with unconfirmed execution is
+  // different: keep waiting until its owning app confirms what happened.
+  const openUnconfirmed = model.otherOpenRequests.some(row => row.status === "unconfirmed");
+  const analysisRetry = allScanned && !open && !openUnconfirmed && !analysisActive && model.current?.status !== "ready";
   const locked = busy || actionBusy;
   const currentComplete = model.current?.status === "ready";
 
@@ -75,7 +80,7 @@ export function ScanTrackerView({ model, canRequest = false, busy = false, onReq
 
   async function request(kind: "scan" | "analysis") {
     const callback = kind === "scan" ? onRequestScan : onRequestAnalysis;
-    if (actionLock.current || locked || !canRequest || !callback || open || unconfirmed || analysisActive || model.status === "loading" || model.current?.completeWindow === false) return;
+    if (actionLock.current || locked || !canRequest || !callback || open || (kind === "scan" ? unconfirmed : !analysisRetry) || analysisActive || model.status === "loading" || model.current?.completeWindow === false) return;
     actionLock.current = true; setActionBusy(true); setError(null); setNotice(null);
     try {
       const result = await callback();
@@ -86,19 +91,20 @@ export function ScanTrackerView({ model, canRequest = false, busy = false, onReq
         setNotice(result.message);
     } catch (failure: unknown) {
       const value = failure as { data?: unknown; message?: unknown } | null;
-      setError(typeof value?.data === "string" ? value.data : typeof value?.message === "string" ? value.message : "The request could not be sent. Check the connection and try again.");
+      setError(safeTrackerFailureReason(typeof value?.data === "string" ? value.data : value?.message,
+        "The request could not be sent. Check the connection and try again."));
     } finally { actionLock.current = false; setActionBusy(false); }
   }
 
   let primary: { label: string; disabled: boolean; run: () => void };
   if (model.status === "ready") primary = { label: "Duplicate Center", disabled: !onNavigate, run: () => onNavigate?.("duplicates") };
+  else if (analysisRetry) primary = { label: "Re-run analysis", disabled: !canRequest || !onRequestAnalysis || locked, run: () => { void request("analysis"); } };
   else if (updates.length) primary = { label: showUpdateHelp ? "Hide update guide" : "Update to 1.2.5", disabled: false, run: () => setShowUpdateHelp(value => !value) };
   else if (model.status === "loading") primary = { label: "Loading progress…", disabled: true, run() {} };
   else if (analysisActive) primary = { label: model.analysis?.status === "queued" ? "Analysis queued" : "Analysis in progress", disabled: true, run() {} };
   else if (open) primary = { label: rows.some(row => row.status === "scanning") ? "Scan in progress" : "Scan requests queued", disabled: true, run() {} };
   else if (unconfirmed) primary = { label: showDesktopHelp ? "Hide desktop guide" : "Check desktop app", disabled: false, run: () => setShowDesktopHelp(value => !value) };
   else if (model.current?.completeWindow === false) primary = { label: "History incomplete", disabled: true, run() {} };
-  else if (analysisRetry) primary = { label: "Re-run analysis", disabled: !canRequest || !onRequestAnalysis || locked, run: () => { void request("analysis"); } };
   else primary = { label: locked ? "Sending request…" : "Scan & Analyze", disabled: !canRequest || !onRequestScan || locked, run: () => { void request("scan"); } };
 
   const verified = model.current?.verifiedAt ?? model.verifiedAt;
@@ -118,7 +124,19 @@ export function ScanTrackerView({ model, canRequest = false, busy = false, onReq
       {model.current?.grouping === "legacy" && <p className={s.sectionNote}>This older attempt is grouped by its request time. New requests are tracked as a separate batch.</p>}
       {model.current && newerDesktopReport && <p className={s.sectionNote}>A newer desktop scan report is shown below. It is tracked separately from this web request.</p>}
       <ol className={s.stages} aria-label="Scan and analysis stages">{model.stages.map(stage => <li key={stage.id} className={s.stage} data-stage={stage.status}><strong><Glyph name={stageIcon(stage.status)} />{stage.label}</strong><span>{stage.detail}</span></li>)}</ol>
-      <div className={s.summary}><div role="status" aria-live="polite" aria-atomic="true" className={s.summaryCopy}><h3>{model.title}</h3><p>{model.detail}</p>{currentAnalysisVerified && dateValid(verified) ? <p className={s.freshness} data-current="true">Analysis verified current · <Stamp value={verified} /></p> : model.analysis && <p className={s.freshness}>{model.current ? "This attempt’s analysis is not verified yet" : "Results are not verified current"}{dateValid(lastValidation) && <> · Last analysis report <Stamp value={lastValidation} /></>}</p>}{notice && <p>{notice}</p>}</div><div className={s.actions}><button type="button" className={s.primary} disabled={primary.disabled} onClick={primary.run}>{primary.label}</button>{model.status === "ready" && onNavigate && <button type="button" className={s.secondary} onClick={() => onNavigate("cleanup")}>Cleanup</button>}</div></div>
+      <div className={s.summary}>
+        <div role="status" aria-live="polite" aria-atomic="true" className={s.summaryCopy}>
+          <h3>{model.title}</h3><p>{model.detail}</p>
+          {currentAnalysisVerified && dateValid(verified) ? <p className={s.freshness} data-current="true">Analysis verified current · <Stamp value={verified} /></p> : model.analysis && <p className={s.freshness}>{model.current ? "This attempt’s analysis is not verified yet" : "Results are not verified current"}{dateValid(lastValidation) && <> · Last analysis report <Stamp value={lastValidation} /></>}</p>}
+          {notice && <p>{notice}</p>}
+        </div>
+        <div className={s.actions}>
+          <button type="button" className={s.primary} disabled={primary.disabled} onClick={primary.run}>{primary.label}</button>
+          {analysisRetry && updates.length > 0 && <button type="button" className={s.secondary} onClick={() => setShowUpdateHelp(value => !value)}>{showUpdateHelp ? "Hide update guide" : "Update to 1.2.5"}</button>}
+          {analysisRetry && unconfirmed && <button type="button" className={s.secondary} onClick={() => setShowDesktopHelp(value => !value)}>{showDesktopHelp ? "Hide desktop guide" : "Check desktop app"}</button>}
+          {model.status === "ready" && onNavigate && <button type="button" className={s.secondary} onClick={() => onNavigate("cleanup")}>Cleanup</button>}
+        </div>
+      </div>
       {error && <p className={s.error} role="alert">{error}</p>}
       {!canRequest && <p className={s.sectionNote}>Your workspace role can review progress. An editor or administrator can request scans and analysis.</p>}
       {unconfirmed && model.status !== "ready" && <p className={s.sectionNote}>Check the owning desktop app before starting another scan. Execution cannot be confirmed from the available reports.</p>}

@@ -147,7 +147,23 @@ const finite = (value: unknown): value is number => typeof value === "number" &&
 const count = (value: unknown): value is number => finite(value) && Number.isInteger(value) && value >= 0;
 const timestamp = (value: unknown, now: number): number | null =>
   finite(value) && value > 0 && value <= MAX_DATE && value <= now ? value : null;
-const message = (value: unknown, fallback: string): string => typeof value === "string" && value.trim() ? value.trim().slice(0, 2000) : fallback;
+/** Apply the same bounded, display-only redaction used by Activity. Never
+ * expose a raw transport/agent error through a tracker row or request error. */
+export function safeTrackerFailureReason(value: unknown, fallback = "The request could not finish. Check Activity and try again."): string {
+  if (typeof value !== "string" || !value.trim()) return fallback;
+  return value.slice(0, 16_384)
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ")
+    .replace(/-----BEGIN(?: [A-Z]+)* PRIVATE KEY-----[\s\S]*?(?:-----END(?: [A-Z]+)* PRIVATE KEY-----|$)/g, "[redacted private key]")
+    .replace(/\b(Bearer|Basic|Convex)\s+[^\s"'<>]+/gi, "$1 [redacted]")
+    .replace(/(\b(?:authorization|password|passwd|secret|client[_-]?secret|private[_-]?key|token|session[_-]?token|access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?key|admin[_-]?key|claim[_-]?token|cookie)\b["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, "$1[redacted]")
+    .replace(/\beyJ[A-Za-z0-9_.-]+/g, "[redacted]")
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b/g, "[redacted]")
+    .replace(/\b[a-f0-9]{64}\b/gi, "[redacted]")
+    .replace(/(https?:\/\/)[^\s/@]+@/gi, "$1[redacted]@")
+    .replace(/([?&][^\s=&#"'<>]{1,80}=)[^\s&#"'<>]*/g, "$1[redacted]")
+    .trim().slice(0, 2000) || fallback;
+}
+const message = safeTrackerFailureReason;
 const identity = (machineId: string | null | undefined, driveId: string | null | undefined) =>
   machineId && driveId ? JSON.stringify([machineId, driveId]) : null;
 
@@ -400,10 +416,12 @@ export function makeScanTracker(input: ScanTrackerInput): ScanTrackerModel {
   const tenantId = input.tenantId;
   const scope = <T extends { tenantId?: string }>(rows: readonly T[]) => rows.filter(row => row.tenantId === tenantId);
   const scans = scope(input.scans);
+  const analysis = input.analysis ? { ...input.analysis,
+    error: input.analysis.error ? safeTrackerFailureReason(input.analysis.error) : null } : undefined;
   const env: Environment = { now, drives: new Map(scope(input.drives).map(row => [row._id, row])),
     agents: new Map(scope(input.agents).map(row => [row._id, row])), scans: new Map(scans.map(row => [row._id, row])),
-    scanRows: scans, analysis: input.analysis, validatedAt: analysisValidation(input.analysis, now), jobsLimited: windows.jobsLimited };
-  base.analysis = input.analysis;
+    scanRows: scans, analysis, validatedAt: analysisValidation(analysis, now), jobsLimited: windows.jobsLimited };
+  base.analysis = analysis;
   base.analysisCurrent = env.validatedAt !== null;
   base.verifiedAt = env.validatedAt;
   const jobs = scope(input.jobs).filter(job => job.action === "scan" && job.result?.analyzeAfterScan === true);

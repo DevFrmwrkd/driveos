@@ -210,6 +210,72 @@ test("an analysis failure after clean scans offers analysis-only retry and displ
   assert.match(text(tree), /Try again in five minutes/); ui.unmount();
 });
 
+for (const variant of ["unfinished report", "older agent"]) {
+  test(`an unrelated ${variant} cannot block the current attempt's analysis-only retry`, async () => {
+    let scans = 0, analyses = 0;
+    const data = completeInputs({ analysis: { ...idle, status: "failed", error: "Synthetic current analysis failed" } });
+    data.drives.push({ _id: "drive-unrelated", tenantId: TENANT, machineId: "agent-unrelated", label: "Offline media" });
+    data.agents.push({ _id: "agent-unrelated", tenantId: TENANT, name: "Other computer", platform: "darwin",
+      agentVersion: variant === "older agent" ? "1.2.3" : "1.2.5", status: "offline", lastSeenAt: NOW - 86400_000 });
+    data.scans.push(scan({ _id: "old-unrelated-report", machineId: "agent-unrelated", driveId: "drive-unrelated",
+      startedAt: NOW - 86400_000, completedAt: variant === "unfinished report" ? undefined : NOW - 86300_000,
+      status: variant === "unfinished report" ? "running" : "completed" }));
+    const ui = harness({ data, props: { canRequest: true, onRequestScan: () => { scans++; }, onRequestAnalysis: () => { analyses++; } } });
+    let tree = ui.render();
+    const retry = button(tree, "Re-run analysis");
+    assert.equal(retry.props.disabled, false);
+    assert.equal(text(find(tree, "button")[0]), "Re-run analysis", "History warnings must not replace the primary retry");
+    const reports = find(tree, "details").find(node => text(find(node, "summary")[0]).startsWith("Latest desktop reports"));
+    assert.ok(reports); assert.match(text(reports), /Offline media|Other computer/);
+    const guide = button(tree, variant === "older agent" ? "Update to 1.2.5" : "Check desktop app");
+    guide.props.onClick(); await settled(); tree = ui.render();
+    assert.ok(section(tree, variant === "older agent" ? "Update DriveOS agent" : "Check desktop scan status"));
+    button(tree, "Re-run analysis").props.onClick(); await settled();
+    assert.equal(analyses, 1); assert.equal(scans, 0);
+    assert.notEqual(find(ui.render(), "header")[0].props.children[1].props["data-status"], "ready");
+    ui.unmount();
+  });
+}
+
+test("open requests with queued, leased or unconfirmed execution still block analysis retry", async () => {
+  for (const status of ["approved", "running", "expired"]) {
+    let scans = 0, analyses = 0;
+    const data = completeInputs({ analysis: { ...idle, status: "failed", error: "Synthetic analysis failed" } });
+    data.jobs.push(job({ _id: "other-open-request", scanBatchId: "older-open-batch", createdAt: NOW - 300_000,
+      updatedAt: status === "running" ? NOW - 1000 : NOW - 240_000,
+      status: status === "approved" ? "approved" : "running", leaseRequired: true, attempts: 1,
+      leaseExpiresAt: status === "running" ? NOW + 60_000 : NOW - 1000,
+      result: { driveId: "drive-b", analyzeAfterScan: true } }));
+    const ui = harness({ data, props: { canRequest: true, onRequestScan: () => { scans++; }, onRequestAnalysis: () => { analyses++; } } });
+    const tree = ui.render();
+    assert.equal(find(tree, "button").some(node => text(node) === "Re-run analysis"), false);
+    assert.match(text(section(tree, "Other open scan requests")), /Media B/);
+    find(tree, "button")[0].props.onClick(); await settled();
+    assert.equal(scans, 0); assert.equal(analyses, 0); ui.unmount();
+  }
+});
+
+test("an unconfirmed current scan cannot use analysis-only retry", () => {
+  const data = completeInputs({ scans: [], analysis: { ...idle, status: "failed", error: "Synthetic analysis failed" } });
+  const ui = harness({ data, props: { canRequest: true, onRequestAnalysis: async () => {} } });
+  const tree = ui.render();
+  assert.equal(find(tree, "button").some(node => text(node) === "Re-run analysis"), false);
+  assert.ok(button(tree, "Check desktop app"));
+  assert.match(text(tree), /Completion not confirmed/); ui.unmount();
+});
+
+test("request failures redact credentials before the inline error is displayed", async () => {
+  for (const error of [new Error("Bearer synthetic-private-bearer claim_token=synthetic-private-claim"),
+    { data: "https://service.invalid/file?signature=synthetic-private-signature" }]) {
+    const ui = harness({ props: { canRequest: true, onRequestScan: async () => { throw error; } } });
+    button(ui.render(), "Scan & Analyze").props.onClick(); await settled();
+    const alert = [...nodes(ui.render())].find(node => node.props.role === "alert");
+    assert.ok(alert); assert.match(text(alert), /redacted/);
+    assert.doesNotMatch(text(alert), /synthetic-private-bearer|synthetic-private-claim|synthetic-private-signature/);
+    ui.unmount();
+  }
+});
+
 test("an older current catalog validation cannot paint a newer scan attempt green", () => {
   const data = completeInputs({ analysis: { ...verified, validatedAt: NOW - 90_000, completedAt: NOW - 90_000 } });
   const ui = harness({ data, props: { canRequest: true, onRequestAnalysis: async () => {} } }), tree = ui.render();

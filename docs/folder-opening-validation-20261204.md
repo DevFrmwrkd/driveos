@@ -24,13 +24,17 @@ The joined test follows this boundary sequence:
 
 Reproduce the focused boundary tests with `npm run test:folder-reveal`. This builds the agent, then runs desktop protocol, web component/link, and joined CLI/HTTP/filesystem tests. They are also included in `npm test`.
 
-Results: **679 full regression tests passed**, zero failures/skips (20 shared, 168 agent, 459 backend/web/script, 32 folder-opening tests). The 32 folder-opening tests comprise 20 desktop, 11 web helper/component, and one joined real CLI/HTTP/filesystem test; additional HTTP authority, metadata, agent identity/transport, and V1/V2 integration cases run in the existing suites.
+Results after review fixes: **694 full regression tests passed**, zero failures/skips (20 shared, 169 agent, 470 backend/web/script, 35 folder-opening tests). The 35 folder-opening tests comprise 23 desktop, 11 web helper/component, and one joined real CLI/HTTP/filesystem test; additional HTTP authority, metadata, agent identity/transport, and V1/V2 integration cases run in the existing suites. The separate real backend/agent/browser suite also passed all 39 functional checks after the fixes.
 
 The served offline preview passed **four new browser behavior checks and three viewport checks (1280/390/320px)**: exact protocol metadata, real clipboard write/read, intercepted native link with explicit preview notice, and missing-ownership copy-only state. The previous 13 navigation checks plus three viewports also passed again. There were no runtime/CSP errors, external requests, or API calls. Preview links are deliberately intercepted so they cannot launch the user's installed 1.2.5 app; its backend origin is only encoded in the sample URL. The preview server remains on `127.0.0.1:3290` for review.
 
 Additional coverage includes wrong tenant/backend, missing identity, revoked tokens, older/offline backends, redirects, oversized streaming responses, unsafe Windows/POSIX paths, actual Windows temporary filesystem/junction containment, cloud/unknown copy-only states, clipboard failure, and scope changes while the native confirmation is open. A 4 KiB identity-response limit cancels oversized responses rather than consuming a full stream. The identity route uses the existing authenticated HTTP wrapper and rate limiter; it does not register a machine, refresh its heartbeat, scan, analyze, queue jobs, or mutate catalogue records.
 
 Desktop TypeScript, Convex TypeScript, the desktop main/preload bundle, and the dashboard production Webpack build pass. The local Webpack choice is the existing dependency-junction workaround; bundler configuration is unchanged. Platform path/lifecycle tests do not substitute for native macOS installer validation.
+
+The review fix compares actual ancestor directory identities with bigint inode/device values rather than trusting Windows' case-folded path comparison. Tests distinguish case-sensitive sibling directories, preserve normal case aliases, reject identity precision/collision/failure cases, and use the real Windows filesystem for junction/root-alias checks. `scripts/test-native-folder-case-sensitive.mjs` is also wired into Windows CI; its local attempt failed to create the case-sensitive fixture with **“The request is not supported.”** It is a pending native check, not a passing regression or silent skip.
+
+The identity suite now honors the release verifier's packaged-entry override, including `ELECTRON_RUN_AS_NODE=1`. Invalid/older overrides cannot silently use checkout code. All 12 identity cases pass against a fresh bundled agent under Node. No native Electron runtime was available locally, so this does not claim a newly validated installer payload under Electron.
 
 ## Release requirements
 

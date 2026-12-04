@@ -18,7 +18,7 @@ The real tracker React component and its subscriptions are bundled into a tempor
 
 ## Verified scenarios
 
-The functional suite includes the existing 17 scan/analysis regressions and additional tracker and Activity checks, for **36 passing checks**:
+The functional suite includes the existing 17 scan/analysis regressions and additional tracker and Activity checks, for **39 passing checks**:
 
 - A real browser click creates one batch for two drives, with the expected batch size retained on each job.
 - A busy real agent leaves the batch approved and waiting, without claiming/failing jobs or changing files.
@@ -41,14 +41,14 @@ The retained baseline also verifies automatic classification, explicit analysis 
 
 ## Test harness safeguards
 
-`scripts/local-scan-analysis-runner.test.mjs` includes 14 passing assertions/subtests covering environment isolation, anonymous configuration, source copying, explicit agent runtime selection, functional-script path confinement, and interruption-helper guards. The interruption helper refuses hosted URLs, non-QA tenants, a different run, a claimed or running worker, an inactive state, and an unrelated scheduler function. Canceling a pending owner does not forge analysis-state fields.
+`scripts/local-scan-analysis-runner.test.mjs` includes 15 passing assertions/subtests covering environment isolation, anonymous configuration, source copying, explicit agent runtime selection, functional-script path confinement, interruption-helper guards, and failed-run cooldown time control. The interruption helper refuses hosted URLs, non-QA tenants, a different run, a claimed or running worker, an inactive state, and an unrelated scheduler function. Canceling a pending owner does not forge analysis-state fields. After the browser verifies the existing five-minute cooldown message, isolated QA time control changes only a settled failed run's timestamp; hosted, foreign, active, and successful states are rejected without writes.
 
 The existing bounded-memory analysis check passed after the functional suite: 6,000 synthetic unique hashes with 104,880,000 bytes of full metadata, a bounded 4,000-file recommendation, budget-failure preservation, and eventual scratch cleanup. The final December 4 run reported zero remaining workspaces and entries, and all owned process trees stopped.
 
 ## Regression and build results
 
-- `npm test`: 679 passed, zero failures or skips (20 shared, 168 agent, 459 backend/web/script, and 32 folder-opening assertions and subtests).
-- New tracker coverage includes 31 model, 14 backend, and 20 UI interaction tests, with the runner/fixture guards above also in the normal regression command.
+- `npm test`: 694 passed, zero failures or skips (20 shared, 169 agent, 470 backend/web/script, and 35 folder-opening assertions and subtests).
+- Tracker coverage includes 34 model, 16 backend, and 25 UI interaction tests, with the runner/fixture guards above also in the normal regression command.
 - Activity failure coverage adds 10 backend and 18 UI/model regressions: immutable saved reasons, strict historical job matching, tenant boundaries, bounded legacy lookups, on-demand details, safe unknown messages, operation-specific guidance, and credential redaction including truncated token inputs.
 - `npx tsc -p convex/tsconfig.json --noEmit`: passed.
 - `npm run build --workspace=apps/web -- --webpack`: passed, including the dashboard TypeScript check and both application routes. The default local Turbopack build rejected the dependency junction pointing to a sibling checkout, so the production build used Webpack. This PR does not change bundler configuration; CI installs normal dependencies.
@@ -64,7 +64,19 @@ Filtering selects whole groups with a displayed location on that drive. It prese
 - Automated component tests execute both layouts' filtering, cross-drive keeper context, scoped statistics, unavailable/inherited-key drive IDs, clearing/changing scope, and qualified empty states. Route tests execute card/table/detail shortcuts, stop-propagation behavior, deep-link validation, and history restoration.
 - The focused navigation/duplicate suites pass all 37 tests, including 13 added for the drive shortcut/filter and two actual V1/V2 file-location integrations. The full regression command and production Webpack dashboard build also pass after these additions.
 - The offline browser preview uses the actual Drives, Drive Detail, and Duplicate Center source components with synthetic data. **13 behavior checks and 3 viewport checks (1280/390/320px) passed**, including card/table/detail shortcuts, cross-drive keep comparison, clearing, back/forward, direct-link reload, unavailable/no-match states, and existing tracker/Activity navigation. There were no browser/CSP errors, external requests, or API calls. Its query transport is stubbed and every mutation throws; this browser pass does not claim a new live backend cleanup run.
-- The previously completed 36 real-backend/agent end-to-end checks and memory gate above cover the tracker, analysis, Activity, and approved synthetic file operations. The navigation and folder-opening additions leave scan/analysis/file-operation behavior unchanged and do not repeat production reads. New folder-opening boundaries have separate joined CLI/HTTP/filesystem and browser coverage in the linked validation report.
+- The rerun passed 39 real-backend/agent end-to-end checks covering the tracker, analysis, Activity, and approved synthetic file operations. New cases seed an unrelated outdated computer/report, preserve analysis retry beside it, replace it with an unclosed report, verify cooldown feedback, and recover by clicking analysis-only retry with the same scan batch and no added jobs. A real authenticated failed-job report retains its original error while the subscribed tracker redacts credentials and signed URL values. Folder-opening boundaries have separate joined CLI/HTTP/filesystem and browser coverage in the linked validation report. No production records were read or changed.
+
+## PR review fixes
+
+All five review findings are addressed:
+
+- **Analysis-only retry:** a complete, clean current attempt can retry failed analysis despite another drive's historical unfinished receipt or older agent. The reports and update/help controls stay visible. Actual queued/running/unconfirmed jobs and an incomplete current attempt remain blockers; the UI never rescans merely to retry analysis.
+- **Tracker error redaction:** current/historical job errors, analysis errors with or without a current attempt, and request failures use bounded credential/signature redaction. A corpus parity test compares tracker output against the Activity backend sanitizer. Stored error evidence is unchanged.
+- **Windows folder containment:** after lexical/root/path checks, the desktop matches actual ancestor directory identities using bigint `(dev, ino)` values. Case-distinct siblings and junction escapes are refused, while normal Windows casing/drive-letter aliases and explicitly tracked root aliases remain supported.
+- **Packaged identity checks:** identity tests honor `DRIVEOS_TEST_AGENT_ENTRY`, validate the selected entry, set Electron's Node mode, and never fall back to checkout code. Missing/relative/directory/self-test entries and an older failing bundle are covered. Twelve identity tests pass against the freshly built agent bundle under Node; an Electron runtime was unavailable locally.
+- **Batch bounds:** all-drive requests reject more than 100 pending local drives before inserting any job/audit records. Tests cover 101/201 rejection, the 100-job boundary, and a single-drive request in a 201-drive workspace. Explicit selections retain their existing bounds.
+
+An independent review found no remaining blocker in these changes. The guarded, metadata-only QA helper additionally rejects foreign/missing report ownership and hosted environments before writing. Native Windows/Mac installer registration and actual file-manager launch remain pre-release checks. The new native NTFS containment test is wired into Windows CI; the local attempt failed at fixture setup because this PC returned **“The request is not supported”** when enabling case sensitivity. That attempt is not counted as a pass or silently skipped. Draft CI was not triggered.
 
 ## Future rollout order
 

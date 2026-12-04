@@ -152,3 +152,35 @@ test("preparation copies current working sources and only disposable QA fixtures
   assert.throws(() => prepareWorkingBackend(source, output), /fresh app directory/);
   assert.throws(() => prepareWorkingBackend(source, path.join(source, "inside-app")), /outside the checkout/);
 });
+
+test("QA cooldown time control refuses active, foreign or hosted states and preserves failure evidence", async () => {
+  const source = fs.readFileSync(new URL("./fixtures/qaScanAnalysisReview.ts.template", import.meta.url), "utf8");
+  const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  async function run(overrides = {}) {
+    const exports = {}, writes = [];
+    const state = { _id: "qa-state", scheduled: false, analysisClaimed: false, analysisStatus: "failed", lastRunAt: 100,
+      analysisError: "Actual stopped worker", catalogGeneration: 7, analyzedGeneration: 6, ...overrides.state };
+    const before = structuredClone(state);
+    vm.runInNewContext(code, { exports, URL, process: { env: { CONVEX_CLOUD_URL: "http://127.0.0.1:3260", CONVEX_SITE_URL: "http://127.0.0.1:3261", ...overrides.environment } },
+      require(name) {
+        if (name === "convex/values") return { v: new Proxy({}, { get: () => () => ({}) }) };
+        if (name === "./_generated/server") return { internalMutation: value => value, internalQuery: value => value };
+        if (name === "./_generated/api") return { internal: {} };
+        throw new Error("Unexpected QA dependency " + name);
+      } });
+    const ctx = { db: { normalizeId: () => "qa-tenant", get: async () => ({ name: overrides.tenantName ?? "DriveOS Scan Analysis QA" }),
+      query: () => ({ withIndex: () => ({ first: async () => state }) }),
+      patch: async (id, patch) => { writes.push({ id, patch: JSON.parse(JSON.stringify(patch)) }); } } };
+    const action = exports.expireFailedCooldown.handler(ctx, { tenantId: "qa-tenant" });
+    if (Object.keys(overrides).length) { await assert.rejects(action); assert.deepEqual(writes, []); }
+    else { assert.equal((await action).expired, true); assert.deepEqual(writes, [{ id: "qa-state", patch: { lastRunAt: 0 } }]); }
+    assert.deepEqual(state, before);
+  }
+  await run();
+  for (const overrides of [
+    { environment: { CONVEX_CLOUD_URL: "https://synthetic.convex.cloud" } },
+    { environment: { CONVEX_SITE_URL: "https://synthetic.convex.site" } },
+    { tenantName: "Other workspace" }, { state: { scheduled: true } }, { state: { analysisClaimed: true } },
+    { state: { analysisStatus: "completed" } }, { state: { analysisFunctionId: "active-owner" } }, { state: { lastRunAt: 0 } },
+  ]) await run(overrides);
+});

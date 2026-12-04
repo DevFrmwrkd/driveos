@@ -29,6 +29,7 @@ function fakeFiles(root, file, { actual = file, realRoot = root, symlink = false
   return {
     realpathSync(value) { if (value === root) return realRoot; if (value === file && !missing) return actual; throw new Error("missing"); },
     lstatSync(value) { if (value !== file || missing) throw new Error("missing"); return { isFile: () => !directory, isSymbolicLink: () => symlink }; },
+    statSync(value) { return { dev: 1n, ino: value === root || value === realRoot ? 1n : 2n, isDirectory: () => true }; },
   };
 }
 function fixture(platform = "win32", options = {}) {
@@ -101,6 +102,49 @@ test("Mac refuses relative, double-root, Windows-style and traversal paths", () 
     assert.throws(() => reveal.resolveRevealPath({ ...f.request, filePath }, f.status, f.environment), /supported local file/);
 });
 
+test("case-sensitive Windows siblings require the tracked ancestor's physical identity", () => {
+  const root = "C:\\Media", file = "C:\\media\\private.mov";
+  const ids = new Map([[root, 11n], ["C:\\media", 12n], ["C:\\", 13n]]);
+  const files = {
+    realpathSync: value => value,
+    lstatSync: () => ({ isFile: () => true, isSymbolicLink: () => false }),
+    statSync(value, options) {
+      assert.equal(options.bigint, true);
+      assert.ok(ids.has(value), `Unexpected directory ${value}`);
+      return { dev: 1n, ino: ids.get(value), isDirectory: () => true };
+    },
+  };
+  assert.equal(path.win32.relative(root, file), "private.mov", "lexical Windows containment alone folds case");
+  assert.throws(() => reveal.resolveRevealPath(reveal.parseRevealLink(link(file)), status([root]), { platform: "win32", files }), /unavailable/);
+  assert.equal(reveal.resolveRevealPath(reveal.parseRevealLink(link(root + "\\private.mov")), status([root]), { platform: "win32", files }), root + "\\private.mov");
+});
+
+test("ordinary case-insensitive Windows spelling and drive-letter aliases still resolve", () => {
+  const root = "e:\\tracked media", file = "E:\\TRACKED MEDIA\\Project\\clip.mov", actual = "E:\\Tracked Media\\Project\\clip.mov";
+  const files = {
+    realpathSync: () => actual,
+    lstatSync: () => ({ isFile: () => true, isSymbolicLink: () => false }),
+    statSync(value) { return { dev: 1n, ino: value.toLowerCase() === root.toLowerCase() ? 11n : 12n, isDirectory: () => true }; },
+  };
+  assert.equal(reveal.resolveRevealPath(reveal.parseRevealLink(link(file)), status([root]), { platform: "win32", files }), actual);
+});
+
+test("directory ownership uses full bigint indexes and fails closed when identity cannot be established", () => {
+  const f = fixture(), rootIndex = 9007199254740992n, siblingIndex = rootIndex + 1n;
+  assert.equal(Number(rootIndex), Number(siblingIndex), "a numeric stat identity could collide");
+  for (const mode of ["rounded-index", "different-device", "zero-index", "missing-root"]) {
+    const files = { ...f.environment.files,
+      realpathSync: value => value === f.file ? f.file.toUpperCase() : value,
+      statSync(value) {
+      if (mode === "missing-root" && value === f.root) throw new Error("drive disconnected");
+      return { dev: mode === "different-device" && value !== f.root ? 2n : 1n,
+        ino: mode === "zero-index" ? 0n : mode === "different-device" ? 1n : value === f.root ? rootIndex : siblingIndex,
+        isDirectory: () => true };
+    } };
+    assert.throws(() => reveal.resolveRevealPath(f.request, f.status, { platform: "win32", files }), /unavailable/, mode);
+  }
+});
+
 test("actual native filesystem checks reject link escapes and retain the original file", t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "driveos-reveal-qa-")), tracked = path.join(root, "tracked"), outside = path.join(root, "outside");
   fs.mkdirSync(tracked); fs.mkdirSync(outside);
@@ -112,9 +156,18 @@ test("actual native filesystem checks reject link escapes and retain the origina
   const request = reveal.parseRevealLink(link(file));
   assert.equal(reveal.resolveRevealPath(request, status([tracked])), fs.realpathSync(file));
   assert.equal(fs.readFileSync(file, "utf8"), "synthetic media");
+  if (process.platform === "win32") {
+    const driveAlias = tracked.replace(/^[a-z]:/i, match => match.toLowerCase());
+    assert.equal(reveal.resolveRevealPath(request, status([driveAlias])), fs.realpathSync(file));
+    const spellingAlias = tracked.toUpperCase();
+    assert.equal(fs.statSync(spellingAlias, { bigint: true }).ino, fs.statSync(tracked, { bigint: true }).ino);
+    assert.equal(reveal.resolveRevealPath(request, status([spellingAlias])), fs.realpathSync(file));
+  }
   const alias = path.join(tracked, "link");
   fs.symlinkSync(outside, alias, process.platform === "win32" ? "junction" : "dir");
   assert.throws(() => reveal.resolveRevealPath({ ...request, filePath: path.join(alias, "clip.mov") }, status([tracked])), /unavailable/);
+  // A root explicitly tracked through an alias still owns its real descendants.
+  assert.equal(reveal.resolveRevealPath({ ...request, filePath: path.join(alias, "clip.mov") }, status([alias])), fs.realpathSync(outsideFile));
 });
 
 function queueFixture(overrides = {}) {

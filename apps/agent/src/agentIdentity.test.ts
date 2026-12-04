@@ -9,6 +9,15 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 type Reply = { status?: number; text?: string; body?: unknown; location?: string } | "disconnect";
+function selectedAgentEntry() {
+  const supplied = process.env.DRIVEOS_TEST_AGENT_ENTRY;
+  const entry = supplied === undefined ? fileURLToPath(new URL("./index.js", import.meta.url)) : supplied;
+  assert.ok(path.isAbsolute(entry), "The selected CLI or packaged agent entry must be absolute.");
+  assert.ok(fs.statSync(entry).isFile(), "The selected CLI or packaged agent entry must be a file.");
+  const resolved = fs.realpathSync(entry);
+  assert.notEqual(resolved, fs.realpathSync(fileURLToPath(import.meta.url)), "The agent entry must not recursively execute its regression test.");
+  return resolved;
+}
 async function fixture(t: test.TestContext, reply: Reply) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "driveos-identity-test-"));
   const home = path.join(directory, "agent-home"), root = path.join(directory, "Media");
@@ -46,8 +55,8 @@ async function fixture(t: test.TestContext, reply: Reply) {
     fs.rmSync(target, { recursive: true, force: true });
   });
   async function run(verify = true) {
-    const child = spawn(process.execPath, [fileURLToPath(new URL("./index.js", import.meta.url)), "status", "--json", ...(verify ? ["--verify-identity"] : [])], {
-      cwd: directory, windowsHide: true, env: { ...process.env, DRIVEOS_AGENT_HOME: home }, stdio: ["ignore", "pipe", "pipe"],
+    const child = spawn(process.execPath, [selectedAgentEntry(), "status", "--json", ...(verify ? ["--verify-identity"] : [])], {
+      cwd: directory, windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", DRIVEOS_AGENT_HOME: home }, stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "", stderr = "";
     child.stdout.on("data", chunk => { stdout += chunk; }); child.stderr.on("data", chunk => { stderr += chunk; });
@@ -59,6 +68,31 @@ async function fixture(t: test.TestContext, reply: Reply) {
   }
   return { run, requests, configPath, convexUrl, root };
 }
+
+test("identity regressions honor explicit packaged entries and reject invalid overrides without fallback", async t => {
+  const f = await fixture(t, { body: { success: true, machineId: "machine-live", tenantId: "tenant-live", name: "Identity-QA" } });
+  const previous = process.env.DRIVEOS_TEST_AGENT_ENTRY;
+  try {
+    for (const invalid of ["", "relative-agent.cjs", path.join(f.root, "missing-agent.cjs"), f.root, fileURLToPath(import.meta.url)]) {
+      process.env.DRIVEOS_TEST_AGENT_ENTRY = invalid;
+      await assert.rejects(f.run(), /absolute|ENOENT|must be a file|recursively/);
+    }
+    // Simulate an older packaged bundle that does not implement the new flag.
+    // This must fail as that bundle, rather than silently running checkout code.
+    const oldEntry = path.join(f.root, "older-packaged-agent.cjs");
+    fs.writeFileSync(oldEntry, `if (process.env.ELECTRON_RUN_AS_NODE !== "1") process.exitCode = 9;
+else { process.stderr.write("Older packaged agent: unknown option --verify-identity\\n"); process.exitCode = 23; }\n`);
+    process.env.DRIVEOS_TEST_AGENT_ENTRY = oldEntry;
+    const result = await f.run();
+    assert.equal(result.code, 23, result.stdout + result.stderr);
+    assert.match(result.stderr, /Older packaged agent: unknown option --verify-identity/);
+    assert.equal(result.stdout, "");
+    assert.deepEqual(f.requests, [], "neither invalid nor older overrides may run the checkout CLI");
+  } finally {
+    if (previous === undefined) delete process.env.DRIVEOS_TEST_AGENT_ENTRY;
+    else process.env.DRIVEOS_TEST_AGENT_ENTRY = previous;
+  }
+});
 
 test("ordinary status stays local and does not expose cached identity fields", async t => {
   const f = await fixture(t, "disconnect"), result = await f.run(false);

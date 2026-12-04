@@ -56,14 +56,14 @@ function Fixture() {
   const activityModel = useMemo(() => makeDashboardModel({ context, drives: drives || [], agents: agents || [], jobs: jobs || [], scans: scans || [], audit: audit || [], analysis, now: observedNow }), [context, drives, agents, jobs, scans, audit, analysis, observedNow, now]);
   useEffect(() => { windowState.__scanTrackerModel = model; windowState.__scanTrackerReady = ![context, jobs, scans, drives, agents, analysis, audit].some(value => value === undefined); }, [model, context, jobs, scans, drives, agents, analysis, audit]);
   useEffect(() => { windowState.__setScanTrackerNow = setClock; return () => { delete windowState.__setScanTrackerNow; }; }, []);
-  async function invoke(action: () => Promise<unknown>) { setBusy(true); try { await action(); } catch (error) { windowState.__scanTrackerErrors.push(String(error)); } finally { setBusy(false); } }
+  async function invoke(action: () => Promise<unknown>) { setBusy(true); try { return await action(); } catch (error) { windowState.__scanTrackerErrors.push(String(error)); throw error; } finally { setBusy(false); } }
   return <main style={{ maxWidth: 1100, margin: "0 auto", padding: 20 }}>
     <nav aria-label="Local verification views" style={{ display: "flex", gap: 10, marginBottom: 20 }}>
       <button type="button" className="btn" onClick={() => setScreen("scans")}>Scan tracker</button>
       <button type="button" className="btn" onClick={() => setScreen("activity")}>Activity &amp; job history</button>
     </nav>
     {screen === "activity" ? <V2Activity model={activityModel} /> : screen === "cleanup" ? <CleanupScreen go={next => setScreen(next)} toast={() => {}} /> : <ScanTrackerScreen {...input} now={clock ?? undefined} onRequestScan={() => invoke(() => requestScan({}))}
-      onRequestAnalysis={() => invoke(() => requestAnalysis({}))}
+      onRequestAnalysis={() => invoke(async () => (await requestAnalysis({})).message)}
       onNavigate={next => { windowState.__scanTrackerNavigation = next; setScreen(next); }} canRequest busy={busy} />}
   </main>;
 }

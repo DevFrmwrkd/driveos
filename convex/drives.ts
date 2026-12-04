@@ -128,6 +128,11 @@ export const requestScan = mutation({
       if (existing) continue;
       pending.push({ drive, machine });
     }
+    // The all-drive form must obey the same batch bound as an explicit set.
+    // Otherwise one request can exceed the bounded tracker feed permanently.
+    // Validate the complete plan before inserting any jobs or audit records.
+    if (pending.length > 100)
+      throw new ConvexError("Select up to 100 local drives per scan request. Use the drive list to scan a smaller set.");
     // One invocation is one attempt, even when its jobs span multiple machines
     // or share a creation timestamp with another request. Existing live jobs
     // keep their original batch and are never silently counted in this one.

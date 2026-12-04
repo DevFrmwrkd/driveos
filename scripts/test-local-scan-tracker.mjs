@@ -118,6 +118,22 @@ async function runFunctional() {
     await assert.rejects(admin.mutation(anyApi.qaScanAnalysisReview.cancelPendingRun,{tenantId,analysisRunId:pendingRun.state.analysisRunId+1}));
     const canceled=await admin.mutation(anyApi.qaScanAnalysisReview.cancelPendingRun,{tenantId,analysisRunId:pendingRun.state.analysisRunId});assert.equal(canceled.canceled,true);
     const stopped=await uiStatus('needs-attention');assert.equal(stopped.analysis.status,'failed');assert.match(stopped.analysis.error,/stopped/i);await screenshot('tracker-analysis-stopped');await noCleanup();
+    const unrelatedMetadata=await admin.mutation(anyApi.qaScanAnalysisReview.unrelatedReport,{tenantId,mode:'outdated'});
+    await waitFor(uiModel,model=>model?.agentReports.some(row=>row.machineId===unrelatedMetadata.machineId&&row.updateRequired),'unrelated older desktop report');
+    await waitFor(()=>evaluate("[...document.querySelectorAll('button')].some(button=>button.textContent.trim()==='Re-run analysis'&&!button.disabled)"),Boolean,'analysis retry beside unrelated older agent');
+    record('an unrelated outdated computer report stays visible without suppressing analysis retry');
+    await admin.mutation(anyApi.qaScanAnalysisReview.unrelatedReport,{tenantId,mode:'unfinished',...unrelatedMetadata});
+    await waitFor(uiModel,model=>model?.agentReports.some(row=>row.machineId===unrelatedMetadata.machineId&&row.status==='unconfirmed'),'unrelated unclosed desktop report');
+    const beforeAnalysisRetry=await query('cleanup','listJobs');await click('Re-run analysis');
+    await waitFor(()=>evaluate('document.body.textContent'),text=>text.includes('Analysis was run recently. Try again in five minutes.'),'existing manual analysis cooldown feedback');
+    await admin.mutation(anyApi.qaScanAnalysisReview.expireFailedCooldown,{tenantId});
+    await click('Re-run analysis');
+    await waitFor(()=>query('scans','analysisStatus'),state=>['queued','running','completed'].includes(state.status),'browser analysis retry acknowledged');
+    await analysisComplete();
+    const retriedAnalysis=await uiStatus('ready');assert.equal(retriedAnalysis.current.batchId,interruptedBatch.scanBatchId);
+    assert.deepEqual(await query('cleanup','listJobs'),beforeAnalysisRetry);await screenshot('tracker-analysis-only-retry');await noCleanup();
+    await admin.mutation(anyApi.qaScanAnalysisReview.unrelatedReport,{tenantId,mode:'remove',...unrelatedMetadata});
+    record('analysis-only retry succeeds through the authenticated browser despite an unrelated unclosed receipt, creating no scan or cleanup job');
     const retryBatch=await mutation('drives','requestScan',{driveId:primaryDrive._id});agent(['run-jobs'],'tracker-analysis-worker-recovery');await analysisComplete();const resumed=await uiStatus('ready');assert.equal(resumed.current.batchId,retryBatch.scanBatchId);await noCleanup();
     record('a real pending analysis worker is canceled safely, the browser shows its stopped-worker error, and a clean retry recovers verified results');
     const remote=await mutation('agentAuth','issueMachineToken',{machineName:'Tracker-Other-QA-'+Date.now()});secrets.push(remote.token);const remoteRoot=path.join(fixture,'other-owner-media'),remoteHome=path.join(fixture,'other-agent-home');write(remoteRoot,'06_RENDERS_CACHE/other.dat',83);
@@ -181,6 +197,16 @@ async function runFunctional() {
     const missingReasonEvents=await waitFor(()=>query('audit','list'),events=>events.some(event=>event.action==='job_failed'&&event.entityId===missingReasonBatch.jobIds[0]),'failure without a recorded reason');const missingReasonEvent=missingReasonEvents.find(event=>event.action==='job_failed'&&event.entityId===missingReasonBatch.jobIds[0]);assert.equal(missingReasonEvent.failure.reason,null);await click('Activity & job history');await waitFor(()=>evaluate('document.querySelector('+JSON.stringify('[data-activity-id="'+missingReasonEvent._id+'"]')+')?.textContent'),text=>text?.includes('The failure reason is not available in this activity record.'),'honest missing-reason Activity detail');await screenshot('activity-reason-not-available');await noCleanup();
     const beforeMissingDetails=await query('cleanup','listJobs'),missingReasonSelector='[data-activity-id="'+missingReasonEvent._id+'"]';await evaluate('document.querySelector('+JSON.stringify(missingReasonSelector+' details summary')+').click()');await waitFor(()=>evaluate('document.querySelector('+JSON.stringify(missingReasonSelector)+')?.textContent'),text=>text?.includes('No saved failure reason is available for this event.'),'honest on-demand failure lookup');assert.deepEqual(await query('cleanup','listJobs'),beforeMissingDetails);assert.equal(await query('audit','failureDetails',{eventId:missingReasonEvent._id},foreign),null);await noCleanup();
     record('a failed job without an error remains reason-unavailable after a read-only details lookup; another tenant cannot retrieve it');
+    const redactionBatch=await mutation('drives','requestScan',{driveIds:[emptyDrive._id]}),redactionClaim=crypto.randomUUID();secrets.push(redactionClaim);
+    const rawFailure='Synthetic failure: Bearer qa-private-bearer claim_token=qa-private-claim https://example.invalid/file?signature=qa-private-signature';
+    assert.equal((await api('updateJobStatus',{jobId:redactionBatch.jobIds[0],status:'running',claimToken:redactionClaim,keepCopyProtocol:1})).body.claimed,true);
+    assert.equal((await api('updateJobStatus',{jobId:redactionBatch.jobIds[0],status:'failed',claimToken:redactionClaim,result:{error:rawFailure}})).body.claimed,true);
+    await click('Scan tracker');await waitFor(uiModel,model=>model?.current?.rows.some(row=>row.jobId===redactionBatch.jobIds[0]&&row.status==='failed'),'redacted HTTP-reported failure');
+    const renderedFailure=await evaluate('document.body.textContent');assert.match(renderedFailure,/Synthetic failure/);assert.match(renderedFailure,/\[redacted\]/);
+    for(const secret of ['qa-private-bearer','qa-private-claim','qa-private-signature'])assert.ok(!renderedFailure.includes(secret),'Tracker must redact '+secret);
+    assert.equal((await query('cleanup','listJobs')).find(job=>job._id===redactionBatch.jobIds[0]).result.error,rawFailure);
+    await screenshot('tracker-redacted-failure');await noCleanup();
+    record('a real authenticated failed-job report retains its recorded evidence while the subscribed tracker redacts credentials and signed URL values');
     assert.deepEqual(browserErrors,[]);assert.deepEqual(pageErrors,[]);assert.deepEqual(await evaluate('window.__scanTrackerErrors'),[]);
   } catch(error) {process.exitCode=1;results.push({name:'scan tracker end-to-end verification',status:'failed',error:redact(String(error?.stack||error))});console.error('FAIL '+redact(String(error?.stack||error)));}
   finally {

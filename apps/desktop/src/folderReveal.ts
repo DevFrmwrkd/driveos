@@ -41,11 +41,40 @@ export function parseRevealLink(value: string): RevealRequest {
   return { machineId, tenantId, backend, filePath };
 }
 
-type RevealFileSystem = Pick<typeof fs, "realpathSync" | "lstatSync">;
+type RevealFileSystem = Pick<typeof fs, "realpathSync" | "lstatSync"> & {
+  statSync: (filename: string, options: { bigint: true }) => Pick<fs.BigIntStats, "dev" | "ino" | "isDirectory">;
+};
 type Environment = { platform?: NodeJS.Platform; files?: RevealFileSystem };
 function within(api: typeof path, root: string, target: string): boolean {
   const relative = api.relative(root, target);
   return relative !== "" && relative !== ".." && !relative.startsWith(".." + api.sep) && !api.isAbsolute(relative);
+}
+
+function directoryIdentity(files: RevealFileSystem, directory: string): string {
+  // Bigints preserve NTFS's complete file index. Numeric stat fields can round
+  // distinct large indexes to the same value and are unsuitable for ownership.
+  const entry = files.statSync(directory, { bigint: true });
+  if (!entry.isDirectory() || typeof entry.dev !== "bigint" || typeof entry.ino !== "bigint" || entry.ino <= 0n)
+    throw new Error("directory identity unavailable");
+  return `${entry.dev}:${entry.ino}`;
+}
+
+function hasTrackedAncestor(files: RevealFileSystem, api: typeof path, target: string, roots: string[]): boolean {
+  const identities = new Set<string>();
+  for (const root of roots) {
+    try { identities.add(directoryIdentity(files, root)); } catch { /* An unavailable root cannot authorize the reveal. */ }
+  }
+  if (!identities.size) return false;
+  let current = api.dirname(target);
+  // The input is limited to 4096 characters, so this also bounds every possible
+  // ancestor walk without assuming that Windows directories ignore letter case.
+  for (let depth = 0; depth < 4096; depth++) {
+    if (identities.has(directoryIdentity(files, current))) return true;
+    const parent = api.dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
+  return false;
 }
 
 function localPath(value: string, platform: NodeJS.Platform, api: typeof path): boolean {
@@ -75,11 +104,12 @@ export function resolveRevealPath(request: RevealRequest, status: RevealStatus, 
     const entry = files.lstatSync(request.filePath);
     if (!entry.isFile() || entry.isSymbolicLink()) throw new Error("not-file");
     const actual = String(files.realpathSync(request.filePath));
-    const allowed = roots.some(root => {
-      if (!within(api, root, request.filePath)) return false;
-      try { return within(api, String(files.realpathSync(root)), actual); } catch { return false; }
-    });
-    if (!localPath(actual, platform, api) || !allowed) throw new Error("outside-root");
+    // A lexical Windows comparison is intentionally case-insensitive so normal
+    // spelling aliases work. It is insufficient for final authorization: NTFS
+    // also supports distinct directories named Media and media. Match actual
+    // ancestor directory identities after realpath resolves junctions instead.
+    const matchingRoots = roots.filter(root => within(api, root, request.filePath));
+    if (!localPath(actual, platform, api) || !hasTrackedAncestor(files, api, actual, matchingRoots)) throw new Error("outside-root");
     return actual;
   } catch {
     throw new Error("The file is unavailable or is no longer in its tracked folder. Connect its drive, or scan again to update its location.");
