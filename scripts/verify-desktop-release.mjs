@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { verifyDesktopUi } from "./verify-desktop-ui.mjs";
 import { parseNativeTestSummary } from "./lib/native-test-summary.mjs";
+import { runWindowsArchive } from "./lib/windows-archive.mjs";
 
 const require = createRequire(import.meta.url);
 const { extractFile } = require("@electron/asar");
@@ -89,9 +90,7 @@ function nsisExtractor() {
 try {
   fs.mkdirSync(unpacked);
   if (platform === "mac") run("ditto", ["-x", "-k", zip, unpacked]);
-  else run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
-    "Expand-Archive -LiteralPath $env:DRIVEOS_VERIFY_ZIP -DestinationPath $env:DRIVEOS_VERIFY_DEST -Force"],
-    { env: { ...process.env, DRIVEOS_VERIFY_ZIP: zip, DRIVEOS_VERIFY_DEST: unpacked } });
+  else runWindowsArchive("extract", zip, unpacked);
   const packaged = inspect(application(unpacked));
   const home = path.join(fixture, "agent-home"), media = path.join(fixture, "media");
   fs.mkdirSync(media);
