@@ -327,6 +327,23 @@ test("fresh cached analysis is readable and cluster details exclude tombstoned f
   assert.equal((await recommendations.get.handler(f.ctx, { recommendationId: f.rec._id }))._id, f.rec._id);
 });
 
+test("duplicate locations expose scoped reveal metadata without extra catalogue reads or foreign files", async () => {
+  const f = fixture(1, 1);
+  f.live.machineId = "machines:owner";
+  f.live.driveId = "drives:owner";
+  const foreign = { ...f.live, _id: "files:foreign", tenantId: "tenant-b", path: "/private/foreign.mov" };
+  f.documents.set(foreign._id, foreign);
+  f.cluster.fileIds.push(foreign._id);
+  const before = structuredClone([...f.documents.values()]);
+  const result = await duplicates.list.handler(f.ctx, {});
+  assert.deepEqual(result[0].locations.map(({ fileId, tenantId, machineId, source, path: filePath }) => ({ fileId, tenantId, machineId, source, path: filePath })), [
+    { fileId: f.live._id, tenantId: f.ctx.tenantId, machineId: "machines:owner", source: "local", path: "/review/live.mov" },
+  ]);
+  assert.deepEqual(f.reads, ["analysisState", "duplicateClusters"]);
+  assert.deepEqual([...f.documents.values()], before);
+  assert.doesNotMatch(JSON.stringify(result), /foreign.mov|authToken|tokenHash/);
+});
+
 test("manual analysis publishes only the generation captured before its asynchronous work", async () => {
   for (const changeDuringAnalysis of [false, true]) {
     const f = fixture();

@@ -27,7 +27,7 @@ export async function postBackendJson(
   url: string,
   payload: unknown,
   authToken?: string,
-  options: { timeoutMs?: number; discardBody?: boolean; catalogRootProtocol?: 1 } = {},
+  options: { timeoutMs?: number; discardBody?: boolean; catalogRootProtocol?: 1; maxResponseBytes?: number } = {},
 ): Promise<{ response: Response; text: string }> {
   const timeoutMs = options.timeoutMs ?? 60_000;
   const controller = new AbortController();
@@ -57,6 +57,27 @@ export async function postBackendJson(
       // rather than leaving a streaming response attached to the process.
       await discardResponseBody(response, controller);
       return { response, text: "" };
+    }
+    if (options.maxResponseBytes !== undefined) {
+      const maximum = options.maxResponseBytes;
+      if (!Number.isSafeInteger(maximum) || maximum < 1) throw new Error("Invalid response size limit");
+      const reader = response.body?.getReader();
+      if (!reader) return { response, text: "" };
+      const decoder = new TextDecoder();
+      let bytes = 0, text = "";
+      while (true) {
+        const part = await reader.read();
+        if (part.done) break;
+        bytes += part.value.byteLength;
+        if (bytes > maximum) {
+          // Abort before consuming the rest of an oversized/streaming body.
+          controller.abort();
+          try { await reader.cancel(); } catch { /* connection is already aborted */ }
+          throw new Error("Backend response exceeds the allowed size");
+        }
+        text += decoder.decode(part.value, { stream: true });
+      }
+      return { response, text: text + decoder.decode() };
     }
     // Consume every other response, including non-2xx responses. The deadline
     // covers the body as well as waiting for response headers.

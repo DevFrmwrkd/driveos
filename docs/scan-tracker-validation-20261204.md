@@ -1,6 +1,6 @@
 # Scan tracker and Activity failure verification
 
-The tracker is in the web dashboard under **Maintenance → Scan & Analyze** in both dashboard versions. The desktop agent continues reporting its existing scan receipts and leased jobs; this change does not require a new agent protocol or installer release. Agents older than 1.2.5 are identified separately because they lack the current one-click and busy-scan fixes.
+The tracker is in the web dashboard under **Maintenance → Scan & Analyze** in both dashboard versions. It uses the desktop agent's existing scan receipts and leased jobs. Agents older than 1.2.5 are identified separately because they lack the current one-click and busy-scan fixes. The additional [file-location tools](folder-opening-validation-20261204.md) require a future desktop installer with protocol support; the tracker itself remains compatible with existing agents.
 
 ## Local end-to-end command
 
@@ -47,7 +47,7 @@ The existing bounded-memory analysis check passed after the functional suite: 6,
 
 ## Regression and build results
 
-- `npm test`: 629 passed, zero failures or skips (20 shared, 155 agent, 454 backend/web/script assertions and subtests).
+- `npm test`: 679 passed, zero failures or skips (20 shared, 168 agent, 459 backend/web/script, and 32 folder-opening assertions and subtests).
 - New tracker coverage includes 31 model, 14 backend, and 20 UI interaction tests, with the runner/fixture guards above also in the normal regression command.
 - Activity failure coverage adds 10 backend and 18 UI/model regressions: immutable saved reasons, strict historical job matching, tenant boundaries, bounded legacy lookups, on-demand details, safe unknown messages, operation-specific guidance, and credential redaction including truncated token inputs.
 - `npx tsc -p convex/tsconfig.json --noEmit`: passed.
@@ -62,13 +62,13 @@ Both layouts now expose **View duplicates** from drive cards, table rows, and se
 Filtering selects whole groups with a displayed location on that drive. It preserves every returned comparison location, the original recommended keeper, protection rules, and explicit quarantine confirmation. Statistics describe the selected groups. This remains the existing bounded global window of up to 100 open groups and 20 displayed locations per group: it is not a complete per-drive search. The page discloses that limit, and an empty view never claims the drive is free of duplicates. No new query, index, analysis run, or automatic file action is introduced.
 
 - Automated component tests execute both layouts' filtering, cross-drive keeper context, scoped statistics, unavailable/inherited-key drive IDs, clearing/changing scope, and qualified empty states. Route tests execute card/table/detail shortcuts, stop-propagation behavior, deep-link validation, and history restoration.
-- The focused navigation/duplicate suites pass all 35 tests, including 13 added for the drive shortcut/filter. The full regression command and production Webpack dashboard build also pass after this addition.
+- The focused navigation/duplicate suites pass all 37 tests, including 13 added for the drive shortcut/filter and two actual V1/V2 file-location integrations. The full regression command and production Webpack dashboard build also pass after these additions.
 - The offline browser preview uses the actual Drives, Drive Detail, and Duplicate Center source components with synthetic data. **13 behavior checks and 3 viewport checks (1280/390/320px) passed**, including card/table/detail shortcuts, cross-drive keep comparison, clearing, back/forward, direct-link reload, unavailable/no-match states, and existing tracker/Activity navigation. There were no browser/CSP errors, external requests, or API calls. Its query transport is stubbed and every mutation throws; this browser pass does not claim a new live backend cleanup run.
-- The previously completed 36 real-backend/agent end-to-end checks and memory gate above remain applicable to unchanged backend and file-operation code. This navigation addition does not change that code or repeat production reads.
+- The previously completed 36 real-backend/agent end-to-end checks and memory gate above cover the tracker, analysis, Activity, and approved synthetic file operations. The navigation and folder-opening additions leave scan/analysis/file-operation behavior unchanged and do not repeat production reads. New folder-opening boundaries have separate joined CLI/HTTP/filesystem and browser coverage in the linked validation report.
 
 ## Future rollout order
 
-Deploy the backend before the dashboard: the UI uses the new selected-drive argument, bounded `scans.receiptsForJobs` query, and `audit.failureDetails` read. Optional schema additions cover scan-job grouping and server-owned failure snapshots; existing records and agents remain compatible. No new index, catalog migration, or installer release is needed. This work does not perform either deployment.
+Deploy the backend before the dashboard: the UI uses the new selected-drive argument, bounded `scans.receiptsForJobs` query, `audit.failureDetails`, and enriched duplicate location metadata. Optional schema additions cover scan-job grouping and server-owned failure snapshots; existing records and agents remain compatible. The folder-opening feature also requires authenticated `agentIdentity` and a new Windows/Mac desktop installer with registered protocol support. Validate native installation/reveal, assign a new version, and coordinate installer rollout before advertising folder opening; do not replace published 1.2.5 assets. No new index or catalog migration is needed. This work does not deploy, install, or publish anything.
 
 ## Evidence and limitations
 

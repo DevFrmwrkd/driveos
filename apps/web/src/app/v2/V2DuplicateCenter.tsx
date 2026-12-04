@@ -6,9 +6,11 @@ import { api } from "@/convexApi";
 import { DB } from "@/data";
 import { Icon } from "@/components/icons";
 import { formatBytes } from "@/lib/download";
+import { FileLocationActions } from "@/components/file-location-actions";
+import type { FileLocationMetadata } from "@/lib/file-location";
 import s from "./V2DuplicateCenter.module.css";
 
-type Location = {
+type Location = FileLocationMetadata & {
   fileId?: string;
   path: string;
   drive?: string;
@@ -580,6 +582,7 @@ function DuplicateCard({
                   </span>
                 </div>
                 <code>{location.path || "Path not reported"}</code>
+                <FileLocationActions location={location} toast={toast} />
                 <div className={s.locationFooter}>
                   <span>{formatBytes(amount(location.sizeBytes))}</span>
                   {allowed ? (

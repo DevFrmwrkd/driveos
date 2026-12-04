@@ -83,6 +83,12 @@ function post(path: string, handler: (ctx: any, body: any, machine: any, request
 // tenantId, so a token for one workspace can never touch another's data.
 const scoped = (body: any, machine: any) => ({ ...body, tenantId: machine.tenantId });
 
+// Read-only identity for a local desktop handoff. Ignore caller-supplied IDs:
+// the bearer token is the only authority for this machine and workspace.
+post("agentIdentity", async (_ctx, _body, machine) => ({
+  success: true, machineId: machine.machineId, tenantId: machine.tenantId, name: machine.name,
+}));
+
 post("registerMachine", async (ctx, body, machine) => {
   const machineId = await ctx.runMutation(internal.drives.registerMachine, { ...scoped(body, machine), machineId: machine.machineId });
   return { success: true, machineId };

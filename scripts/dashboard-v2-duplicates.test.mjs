@@ -22,6 +22,8 @@ return ts.transpileModule(fs.readFileSync(filename, "utf8"), {
 }
 const code = compiled("app/v2/V2DuplicateCenter.tsx");
 const legacyCode = compiled("screens/screens-duplicates.tsx");
+const locationCode = compiled("components/file-location-actions.tsx");
+const locationHelperCode = compiled("lib/file-location.ts");
 const element = (type, props, key) => ({ type, props: props || {}, key });
 const Fragment = Symbol("Fragment");
 
@@ -67,6 +69,7 @@ function harness(groups = [], overrides = {}, legacy = false) {
       cloud: { name: "Cloud", status: "cloud" },
     },
     projectById: {},
+    machines: [],
   };
   db.drives = Object.entries(db.driveById).map(([id, drive]) => ({ id, ...drive }));
   let transport = async (name, args) =>
@@ -84,6 +87,11 @@ function harness(groups = [], overrides = {}, legacy = false) {
         default: new Proxy({}, { get: (_, key) => String(key) }),
       };
     if (name === "@/data") return { DB: db };
+    if (name === "@/components/file-location-actions" || name === "@/lib/file-location") {
+      const dependency = { exports: {} };
+      new Function("require", "module", "exports", name === "@/lib/file-location" ? locationHelperCode : locationCode)(require, dependency, dependency.exports);
+      return dependency.exports;
+    }
     if (name === "@/components/icons")
       return { Icon: (props) => element("svg", { "data-icon": props.name }) };
     if (name === "@/components") return {
@@ -337,6 +345,35 @@ for (const legacy of [false, true]) {
       assert.doesNotMatch(text(ui.render()), /Synthetic clip.mov|displayed copy on undefined/);
       assert.deepEqual(ui.calls, []);
     }
+  });
+  test(`${layout} cross-drive locations expose their own computer labels and folder links without approving moves`, () => {
+    const cluster = group();
+    cluster.locations = cluster.locations.map((location, index) => ({ ...location, tenantId: "tenant-one", source: "local", machineId: index ? "machine-b" : "machine-a" }));
+    const ui = harness([cluster], { ...scopedProps("volumeB"), canRequest: false }, legacy);
+    ui.db.machines = [
+      { _id: "machine-a", tenantId: "tenant-one", name: "Studio Mac", platform: "darwin" },
+      { _id: "machine-b", tenantId: "tenant-one", name: "Edit Mac", platform: "darwin" },
+    ];
+    Object.assign(ui.db.driveById.volumeA, { tenantId: "tenant-one", machineId: "machine-a" });
+    Object.assign(ui.db.driveById.volumeB, { tenantId: "tenant-one", machineId: "machine-b" });
+    const previous = process.env.NEXT_PUBLIC_CONVEX_URL;
+    let tree;
+    try {
+      process.env.NEXT_PUBLIC_CONVEX_URL = "https://sample.convex.cloud";
+      tree = legacy ? ui.render() : expandCard(ui);
+    } finally {
+      if (previous === undefined) delete process.env.NEXT_PUBLIC_CONVEX_URL;
+      else process.env.NEXT_PUBLIC_CONVEX_URL = previous;
+    }
+    const links = [...nodes(tree)].filter(node => node.type === "a" && node.props.href?.startsWith("driveos://"));
+    assert.equal(links.length, 3);
+    assert.match(text(tree), /Computer: Studio Mac · Drive: Volume A/);
+    assert.match(text(tree), /Computer: Edit Mac · Drive: Volume B/);
+    assert.equal(new URL(links[0].props.href).searchParams.get("machine"), "machine-a");
+    assert.equal(new URL(links[1].props.href).searchParams.get("machine"), "machine-b");
+    assert.equal(new URL(links[0].props.href).searchParams.get("path"), cluster.locations[0].path);
+    assert.equal([...nodes(tree)].filter(node => node.type === "button" && text(node) === "Copy path").length, 3);
+    assert.deepEqual(ui.calls, []);
   });
 }
 

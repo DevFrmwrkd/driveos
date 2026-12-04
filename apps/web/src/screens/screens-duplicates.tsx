@@ -5,6 +5,7 @@ import { DB } from "@/data";
 import { Icon, Badge, PageHead, Seg } from "@/components";
 import { formatBytes } from "@/lib/download";
 import { DuplicateQuarantineConfirmation } from "@/components/duplicate-quarantine-confirmation";
+import { FileLocationActions } from "@/components/file-location-actions";
 
 type ScreenProps = Record<string, any>;
 const KIND_LABEL: Record<string, string> = { exact: "Exact match", likely: "Likely duplicate", same_name: "Same name", stock_reuse: "Stock reuse" };
@@ -55,7 +56,7 @@ function ClusterCard({ cluster, go, toast }: ScreenProps) {
       const eligible = canSelect(location);
       const checked = eligible && (selection[location.fileId] ?? location.role === "quarantine");
       return <div className="spread" key={location.fileId || location.path} style={{ padding: "12px 18px", gap: 15, borderTop: "1px solid var(--line)", background: checked ? "var(--warn-soft)" : undefined }}>
-        <div style={{ minWidth: 0 }}><div className="mono" style={{ overflowWrap: "anywhere", fontSize: 12 }}>{location.path}</div><div className="muted" style={{ fontSize: 11, marginTop: 4 }}>{DB.driveById[location.drive]?.name || location.drive} · {location.tag}</div></div>
+        <div style={{ minWidth: 0 }}><div className="mono" style={{ overflowWrap: "anywhere", fontSize: 12 }}>{location.path}</div><div className="muted" style={{ fontSize: 11, marginTop: 4 }}>{DB.driveById[location.drive]?.name || location.drive} · {location.tag}</div><FileLocationActions location={location} toast={toast} /></div>
         {eligible ? <label className="row" style={{ gap: 7, whiteSpace: "nowrap", fontSize: 12 }}><input type="checkbox" checked={checked} onChange={event => setSelection(current => ({ ...current, [location.fileId]: event.target.checked }))} />Quarantine</label> : <Badge kind={keep ? "ok" : "warn"}>{keep ? "Recommended keep" : "Review only"}</Badge>}
       </div>;
     }) : <div className="card-pad muted">No active file locations remain in this analysis result. Run analysis again.</div>}

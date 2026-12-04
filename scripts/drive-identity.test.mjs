@@ -395,6 +395,42 @@ test("read-only drive resolution is token-scoped and preserves ambiguous catalog
   assert.ok(f.rows("drives").some(drive => drive._id === b.driveId)); assert.equal(f.scheduled.length, 0);
 });
 
+test("agent identity ignores supplied IDs and reads only the authenticated machine without catalog writes", async () => {
+  const f = fixture();
+  const snapshots = () => Object.fromEntries(["machines", "drives", "files", "auditLogs", "cleanupJobs"].map(table => [table, structuredClone(f.rows(table))]));
+  const before = snapshots(), calls = [];
+  f.ctx.runQuery = async (reference, args) => {
+    calls.push([String(reference), args]);
+    assert.equal(String(reference), "agentAuth.verifyMachineToken");
+    return args.tokenHash === "synthetic-hash:A" ? { tenantId: f.tenantId, machineId: f.machineA, name: "Verified machine" } : null;
+  };
+  f.ctx.runMutation = async (reference) => {
+    assert.equal(String(reference), "rateLimits.checkAgentRateLimit", "Only the existing transport rate limiter may mutate");
+    return { ok: true };
+  };
+  const response = await f.request("agentIdentity", { tenantId: "foreign", machineId: f.machineB, name: "Spoofed" });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { success: true, tenantId: f.tenantId, machineId: f.machineA, name: "Verified machine" });
+  assert.equal((await f.request("agentIdentity", {}, "invalid")).status, 401);
+  assert.deepEqual(snapshots(), before);
+  assert.equal(f.scheduled.length, 0);
+  assert.equal(calls.length, 2);
+});
+
+test("agent identity rejects an unlinked workspace and respects the shared rate limit", async () => {
+  const f = fixture();
+  f.ctx.runQuery = async () => ({ machineId: f.machineA, tenantId: "", name: "Unlinked" });
+  assert.equal((await f.request("agentIdentity", {})).status, 401);
+  f.ctx.runMutation = async reference => {
+    assert.equal(String(reference), "rateLimits.checkAgentRateLimit");
+    return { ok: false, retryAfter: 2500 };
+  };
+  const response = await f.request("agentIdentity", {});
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get("Retry-After"), "3");
+  assert.equal(f.scheduled.length, 0);
+});
+
 test("published agents retain exact-root compatibility but cannot reuse a differently spelled catalog prefix", async () => {
   const f = fixture(), original = await f.register(f.machineA);
   await f.upload(f.machineA, original.driveId);

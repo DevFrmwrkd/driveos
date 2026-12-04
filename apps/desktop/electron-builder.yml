@@ -1,5 +1,9 @@
 appId: media.frmwrkd.driveos.agent
 productName: DriveOS Agent
+protocols:
+  - name: DriveOS file locations
+    schemes:
+      - driveos
 copyright: DriveOS
 # We only want local artifacts (uploaded as CI artifacts), never a GitHub release.
 publish: null

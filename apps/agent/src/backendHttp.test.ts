@@ -78,6 +78,31 @@ test("JSON requests retain authentication, consume error bodies, and reuse ordin
   assert.ok(new Set(received.map(item => item.socket)).size < received.length, "Normal calls retain connection pooling");
 });
 
+test("bounded identity reads cancel an oversized unfinished response instead of downloading it", async t => {
+  const service = await backend(t, (request, response) => {
+    request.resume();
+    response.writeHead(200, { "Content-Type": "application/json", "Content-Length": "100000000" });
+    response.write(Buffer.alloc(8192, 65));
+  });
+  await assert.rejects(postBackendJson(`${service.url}/api/agentIdentity`, {}, "synthetic-test-token",
+    { timeoutMs: 2_000, maxResponseBytes: 4096 }), /exceeds the allowed size/);
+  await noRequestedConnections(service.requestedSockets);
+});
+
+test("bounded identity reads count bytes and preserve valid UTF-8 across chunks", async t => {
+  const encoded = Buffer.from(JSON.stringify({ name: "編集者" }));
+  const service = await backend(t, (request, response) => {
+    request.resume();
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.write(encoded.subarray(0, 11)); response.end(encoded.subarray(11));
+  });
+  const result = await postBackendJson(`${service.url}/api/agentIdentity`, {}, "synthetic-test-token",
+    { maxResponseBytes: encoded.byteLength });
+  assert.deepEqual(JSON.parse(result.text), { name: "編集者" });
+  await assert.rejects(postBackendJson(`${service.url}/api/agentIdentity`, {}, "synthetic-test-token",
+    { maxResponseBytes: encoded.byteLength - 1 }), /exceeds the allowed size/);
+});
+
 test("catalog root capability stays in a header so older strict registration bodies remain compatible", async t => {
   const received: { route?: string; protocol?: string | string[]; payload: unknown }[] = [];
   const registration = { volumeId: "win32:D:\\Studio", mountPath: "D:\\Studio", label: "Studio", machineId: "synthetic-machine" };
