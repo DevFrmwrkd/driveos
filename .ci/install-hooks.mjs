@@ -20,13 +20,13 @@ export function installHooks(cwd = process.cwd()) {
   const targetDirectory = join(repo, '.githooks');
   const hook = join(targetDirectory, 'pre-push');
   if (configured !== null && /(?:^|[/\\])\.husky(?:[/\\]|$)/.test(configured)) {
-    return { installed: false, message: 'Existing Husky configuration preserved. Add the workflow guard to its pre-push hook.' };
+    return { installed: false, message: 'Existing Husky configuration preserved. Add local CI to its pre-push hook.' };
   }
   if (configured !== null && resolve(repo, configured) !== targetDirectory) {
-    throw new Error('Existing core.hooksPath preserved. Integrate the workflow guard in that hook manager.');
+    throw new Error('Existing core.hooksPath preserved. Integrate local CI in that hook manager.');
   }
   if (configured === null && existsSync(join(repo, '.husky'))) {
-    return { installed: false, message: 'Existing Husky directory preserved. Add the workflow guard to its pre-push hook.' };
+    return { installed: false, message: 'Existing Husky directory preserved. Add local CI to its pre-push hook.' };
   }
   if (!existsSync(hook) || !lstatSync(hook).isFile()) {
     throw new Error('Missing regular .githooks/pre-push file; no hook configuration changed.');
@@ -37,11 +37,11 @@ export function installHooks(cwd = process.cwd()) {
   const nativePath = git(repo, ['rev-parse', '--git-path', 'hooks']).trim();
   const nativeDirectory = isAbsolute(nativePath) ? nativePath : resolve(repo, nativePath);
   if (existsSync(nativeDirectory) && readdirSync(nativeDirectory).some(name => !name.endsWith('.sample'))) {
-    throw new Error('Existing Git hooks preserved. Integrate the workflow guard without replacing them.');
+    throw new Error('Existing Git hooks preserved. Integrate local CI without replacing them.');
   }
   chmodSync(hook, lstatSync(hook).mode | 0o111);
   git(repo, ['config', '--local', 'core.hooksPath', '.githooks']);
-  return { installed: true, message: 'Installed the repository-local workflow guard hook in .githooks.' };
+  return { installed: true, message: 'Installed the repository-local CI hook in .githooks.' };
 }
 
 export function main() {

@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "setup": [
+    "Node22+, Git with full history, exact root npm lock installed; no backend credentials or Electron runtime required."
+  ],
+  "steps": [
+    {
+      "name": "Regression tests",
+      "command": "node",
+      "args": [
+        ".ci/driveos-tests.mjs"
+      ]
+    },
+    {
+      "name": "Convex types (offline)",
+      "command": "node",
+      "args": [
+        "node_modules/typescript/bin/tsc",
+        "-p",
+        "convex/tsconfig.json",
+        "--noEmit"
+      ]
+    },
+    {
+      "name": "Desktop types",
+      "command": "npm",
+      "args": [
+        "run",
+        "typecheck",
+        "--workspace=apps/desktop"
+      ]
+    },
+    {
+      "name": "Web dashboard build",
+      "command": "node",
+      "args": [
+        ".ci/build-driveos-web.mjs"
+      ],
+      "env": {
+        "NEXT_PUBLIC_CONVEX_URL": "http://127.0.0.1:3210",
+        "NEXT_PUBLIC_CONVEX_SITE_URL": "http://127.0.0.1:3211",
+        "NEXT_TELEMETRY_DISABLED": "1"
+      }
+    },
+    {
+      "name": "Desktop bundle (no installer)",
+      "command": "npm",
+      "args": [
+        "run",
+        "build",
+        "--workspace=apps/desktop"
+      ]
+    }
+  ]
+}

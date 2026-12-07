@@ -9,6 +9,39 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createProcessLock } from "./scanLock.js";
 
+type PortRange = readonly [number, number];
+
+function linuxEphemeralRange(value: string): PortRange {
+  const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(value);
+  if (!match) throw new Error("Invalid Linux ephemeral-port range for the scan fixture.");
+  const low = Number(match[1]), high = Number(match[2]);
+  if (low < 1 || high > 65535 || low > high) throw new Error("Invalid Linux ephemeral-port range for the scan fixture.");
+  return [low, high];
+}
+
+function fixturePortEligible(port: number, ephemeral: PortRange | undefined, httpPort: number, selected: ReadonlySet<number>): boolean {
+  return Number.isInteger(port) && port >= 1 && port <= 65535 && port !== httpPort && !selected.has(port)
+    && (!ephemeral || port < ephemeral[0] || port > ephemeral[1]);
+}
+
+test("scan fixture port eligibility excludes the whole configured ephemeral range and existing fixture ports", () => {
+  const range = linuxEphemeralRange("32768\t60999\n");
+  const selected = new Set([62001]);
+  for (const port of [32768, 56670, 60999, 62000, 62001, 0, 65536, NaN, 1.5]) {
+    assert.equal(fixturePortEligible(port, range, 62000, selected), false, `Port ${port} must be excluded`);
+  }
+  for (const port of [32767, 61000, 65535]) assert.equal(fixturePortEligible(port, range, 62000, selected), true);
+  assert.equal(fixturePortEligible(56670, undefined, 62000, selected), true, "Other Unix hosts have no assumed Linux range.");
+});
+
+test("scan fixture parses configured Linux ranges and rejects malformed or unusable range records", () => {
+  assert.deepEqual(linuxEphemeralRange(" 10000 65000 "), [10000, 65000]);
+  assert.equal(fixturePortEligible(62000, linuxEphemeralRange("10000 65000"), 65001, new Set()), false);
+  for (const value of ["", "32768", "32768 60999 extra", "0 65535", "49152 70000", "65535 49152", "1.5 20000"]) {
+    assert.throws(() => linuxEphemeralRange(value), /Invalid Linux ephemeral-port range/);
+  }
+});
+
 test("real one-shot CLI commands exit naturally and reject unfinished redirect responses", { timeout: 120_000 }, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "driveos-scan-exit-"));
   const media = path.join(root, "media", "06_RENDERS_CACHE");
@@ -161,7 +194,36 @@ test("real one-shot CLI commands exit naturally and reject unfinished redirect r
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address !== "string");
-  const baseUrl = `http://127.0.0.1:${address.port}`;
+  const httpPort = address.port;
+  const baseUrl = `http://127.0.0.1:${httpPort}`;
+  const ephemeral = process.platform === "linux"
+    ? linuxEphemeralRange(fs.readFileSync("/proc/sys/net/ipv4/ip_local_port_range", "utf8")) : undefined;
+  const selectedLockPorts = new Set<number>();
+  async function fixtureHome(name: string): Promise<string> {
+    // Windows keeps its existing named-pipe fixture path. Unix TCP mutexes must
+    // not compete with this fixture's HTTP sockets or earlier home namespaces.
+    if (process.platform === "win32") return path.join(root, `home-${name}`);
+    const attempts = 128;
+    let unavailable = "No eligible TCP mutex port was found.";
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      const home = path.join(root, `home-${name}-${attempt}`);
+      const lockPath = path.join(home, "driveos-scan.lock");
+      const probe = createProcessLock(lockPath, { honorLegacyOwner: true });
+      if (!(await probe.acquire())) { unavailable = probe.lastFailure ?? unavailable; continue; }
+      try {
+        // Read the actual transport selected by ProcessLock while it is held;
+        // never copy its private path-to-port hash into this test fixture.
+        const record = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+        assert.equal(record.version, 2, "Unix scan fixture requires the real TCP mutex record.");
+        assert.equal(record.host, "127.0.0.1");
+        assert.ok(Number.isInteger(record.port) && record.port >= 1 && record.port <= 65535);
+        if (!fixturePortEligible(record.port, ephemeral, httpPort, selectedLockPorts)) continue;
+        selectedLockPorts.add(record.port);
+        return home;
+      } finally { await probe.release(); }
+    }
+    throw new Error(`Could not prepare an isolated scan fixture home after ${attempts} setup candidates. ${unavailable}`);
+  }
   async function agent(home: string, args: string[]) {
     const child = spawn(process.execPath, [entry, ...args], { cwd: root, windowsHide: true,
       env: { ...process.env, DRIVEOS_AGENT_HOME: home, DRIVEOS_CONVEX_URL: baseUrl }, stdio: ["ignore", "pipe", "pipe"] });
@@ -179,7 +241,7 @@ test("real one-shot CLI commands exit naturally and reject unfinished redirect r
     } finally { clearTimeout(timer); children.delete(child); }
   }
   async function initialize(name: string) {
-    const home = path.join(root, `home-${name}`);
+    const home = await fixtureHome(name);
     const result = await agent(home, ["init", "--machine", name, "--owner", "scan-exit@driveos.test", "--convex", baseUrl,
       "--auth-token", token, "--roots", path.dirname(media), "--central-quarantine", "--quarantine", path.join(root, `quarantine-${name}`)]);
     assert.equal(result.code, 0, result.output);
