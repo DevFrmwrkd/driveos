@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+task_root=$(git rev-parse --show-toplevel)
+cd "$task_root"
+exec node .ci/check-workflows.mjs --pre-push
