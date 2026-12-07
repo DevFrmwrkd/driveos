@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "workflows": {
+    ".github/workflows/build-desktop.yml": "e28fe79256f8449ea97fe351396cd8450b210f73",
+    ".github/workflows/ci.yml": "79a91c258601bc327f9916ce0eaaee5a1b2882fa",
+    ".github/workflows/deploy-web.yml": "a7ec52b33a78797da333457a7f30d53afa5e9dee"
+  }
+}
