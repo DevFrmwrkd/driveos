@@ -32,10 +32,9 @@
     },
     {
       "name": "Web dashboard build",
-      "command": "npm",
+      "command": "node",
       "args": [
-        "run",
-        "build:web"
+        ".ci/build-driveos-web.mjs"
       ],
       "env": {
         "NEXT_PUBLIC_CONVEX_URL": "http://127.0.0.1:3210",
