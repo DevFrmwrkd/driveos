@@ -20,13 +20,15 @@ Install the root locked workspaces with `npm ci --ignore-scripts` (Node 22+). Bu
 
 The profile executes these checks in order:
 
-- `npm test`.
+- `node .ci/driveos-tests.mjs` (the same declared npm regression gates, with Node test files serialized and Jest run in band).
 - `node node_modules/typescript/bin/tsc -p convex/tsconfig.json --noEmit`.
 - `npm run typecheck --workspace=apps/desktop`.
 - `npm run build:web` with `NEXT_PUBLIC_CONVEX_URL=http://127.0.0.1:3210`, `NEXT_PUBLIC_CONVEX_SITE_URL=http://127.0.0.1:3211`, `NEXT_TELEMETRY_DISABLED=1`.
 - `npm run build --workspace=apps/desktop`.
 
 Keep all normal hosted OS regression legs and exact main web-deployment/desktop-v* release triggers. Manual Unix interruption checks and privileged Windows case-sensitive NTFS checks remain hosted. Never call convex:dev, convex:deploy, installer or publishing commands from local CI.
+
+The local regression wrapper reads the current root/agent/folder test lists and fails if their supported command shape changes, so new gates cannot silently disappear. It preserves all listed checks and existing timeouts while avoiding CPU/disk contention between test files on this host. Hosted npm scripts and workflows are unchanged. Check the wrapper with `node --test .ci/driveos-test-plan-cases.mjs` after editing it.
 
 Record exact commands, failures, skips, tested commit and actual host/platform coverage in the PR. Local checks run on the contributor's host; they cannot replace cross-platform, package, signing or release evidence.
 

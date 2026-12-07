@@ -6,9 +6,9 @@
   "steps": [
     {
       "name": "Regression tests",
-      "command": "npm",
+      "command": "node",
       "args": [
-        "test"
+        ".ci/driveos-tests.mjs"
       ]
     },
     {
