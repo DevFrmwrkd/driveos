@@ -1,46 +1,51 @@
-# Local checks and GitHub Actions cost policy
+# Automatic local verification and Actions costs
 
-Before every push, agents must run the local checks relevant to their changes and report the exact commands, failures and skips in the pull request. This includes the application checks below. Do not claim a check passed unless it actually ran.
+Install this repository's pre-push hook once in each clone/checkout:
 
-Keep work-in-progress pull requests as drafts. Mark them ready only after local checks pass and the change is ready for review. Where automatic PR checks already exist, ready pull requests still run them. Superseded running CI may have already consumed minutes; cancellation prevents additional work, not past charges.
+```sh
+node .ci/install-hooks.mjs
+```
 
-## Approved workflow baseline
+The installed hook runs `node .ci/verify-local.mjs --pre-push`. It checks the approved workflow inventory and then executes the real repository checks in `.ci/local-ci.json` before a branch push. Commit the intended changes first: verification requires a clean checkout at the exact commit being pushed and checks that it stays unchanged after every command. A failure, missing prerequisite or push of another checked-out commit stops the push. It never installs dependencies, starts Actions, refreshes policy, deploys or publishes. Tag-only pushes and branch deletions retain their existing release/cleanup path.
 
-Keep existing draft-aware regression CI cancellation plus exact main deploy-web and desktop-v* release triggers; tag/manual release has cancel-in-progress:false.
+To verify a clean committed candidate manually, run:
 
-`workflows.json` pins the reviewed Git blob IDs of every tracked Actions workflow. The local guard rejects additions, deletions and content changes unless the reviewed baseline is deliberately updated. Preserve release/deployment triggers, publishing steps, environments and secrets. Do not add automatic pushes, pull requests, schedules, matrices or paid runners without an explicit owner request and review of their cost.
+```sh
+node .ci/verify-local.mjs
+```
 
-The guard checks committed branch tips using the policy committed in that same tip. It does not parse YAML or execute workflows. Tag pushes and branch deletions are exempt so the local policy does not obstruct release publication. Existing release validation remains required.
+## Prerequisites and coverage
 
-## Install and verify locally
+Install the root locked workspaces with `npm ci --ignore-scripts` (Node 22+). Bundling needs no Electron runtime. Use Git history containing the offline regression baselines. Do not reuse dependency workspace links that resolve to a different checkout.
 
-The guard needs Git and Node.js 20 or later, uses only Node built-ins, and needs no npm installation. Install the optional checkout-local hook with `node .ci/install-hooks.mjs`. The installer preserves existing Husky/custom hook configuration and refuses to replace custom Git hooks. If it reports an existing hook manager, integrate `node .ci/check-workflows.mjs --pre-push` there without replacing existing checks. Do not bypass an existing hook.
+The profile executes these checks in order:
 
-After committing the intended changes, run:
+- `npm test`.
+- `node node_modules/typescript/bin/tsc -p convex/tsconfig.json --noEmit`.
+- `npm run typecheck --workspace=apps/desktop`.
+- `npm run build:web` with `NEXT_PUBLIC_CONVEX_URL=http://127.0.0.1:3210`, `NEXT_PUBLIC_CONVEX_SITE_URL=http://127.0.0.1:3211`, `NEXT_TELEMETRY_DISABLED=1`.
+- `npm run build --workspace=apps/desktop`.
+
+Keep all normal hosted OS regression legs and exact main web-deployment/desktop-v* release triggers. Manual Unix interruption checks and privileged Windows case-sensitive NTFS checks remain hosted. Never call convex:dev, convex:deploy, installer or publishing commands from local CI.
+
+Record exact commands, failures, skips, tested commit and actual host/platform coverage in the PR. Local checks run on the contributor's host; they cannot replace cross-platform, package, signing or release evidence.
+
+## Existing hooks and enforcement limits
+
+The installer preserves existing custom hooks and hook managers. If it finds one, integrate `node .ci/verify-local.mjs --pre-push` into its pre-push hook, preserving Git's ref-update stdin and all existing checks; do not replace or bypass them. Git hooks are local, require installation and can be bypassed; this is not a GitHub server-side branch rule. No global Git configuration is changed.
+
+## Preserve the approved workflows
+
+- No deployment/release workflow, environment, credential, signing or publishing behavior changes.
+- Keep PRs draft during iteration; mark ready only after local checks pass. Existing hosted ready/main/tag checks continue.
+- Review `.ci/workflows.json` changes deliberately only when an explicit owner request authorizes workflow edits. Never refresh it to silence the guard.
+
+`workflows.json` pins each tracked workflow's reviewed Git blob ID. The guard checks the policy committed in the same candidate and rejects added, removed, renamed or changed workflows. For an authorized workflow change, review the complete release/cost impact, stage the final YAML, inspect the staged diff, and deliberately update only its approved staged blob ID in the same commit. Existing release/deployment validation remains required.
+
+Helper checks (no hosted Actions):
 
 ```sh
 node .ci/check-workflows.mjs
 node --test .ci/check-workflows.test.mjs
+node --test .ci/local-ci-cases.mjs
 ```
-
-`--ref <commit>` checks another committed candidate. Uncommitted files are not checked. The optional pre-push hook validates the commits being pushed, not the checkout HEAD. This hook enforces workflow policy only: it does not run the application checks below, and it is checkout-local rather than a GitHub branch rule. Agents must still run the relevant application checks before every push. If a required check cannot run, report the blocker and obtain a review decision before merging.
-
-## Application checks
-
-Use the existing project setup and locked dependencies first. These are the existing commands/checks to choose from according to the changed area; no application command wrappers were added. Report platform coverage and any environment-dependent skips.
-
-- `npm test`
-- `npx tsc -p convex/tsconfig.json --noEmit`
-- `npm run typecheck --workspace=apps/desktop`
-- `npm run build:web`
-- `npm run build --workspace=apps/desktop`
-
-## Keep verification separate from operations
-
-- Native Windows/macOS regressions need their native platform; local tests on one OS do not replace matrix evidence.
-- Do not run convex:dev/convex:deploy or publish desktop releases in a pre-push check.
-- Optional local-index/native-interruption scripts need disposable localhost backend and OS setup.
-
-## Changing an approved workflow
-
-An explicit owner request is required. Review the complete workflow diff and its release/deployment impact first. Stage only the reviewed workflow, inspect its staged diff, and read its exact Git blob ID with `git rev-parse :.github/workflows/<file>.yml`. Update only the corresponding reviewed entry in `.ci/workflows.json` and commit both files together. Review additions and removals explicitly, including a newly empty inventory. Never refresh the approval list automatically to silence a failure. Repeat the guard and its tests on the committed candidate.

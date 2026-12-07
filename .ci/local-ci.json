@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "setup": [
+    "Node22+, Git with full history, exact root npm lock installed; no backend credentials or Electron runtime required."
+  ],
+  "steps": [
+    {
+      "name": "Regression tests",
+      "command": "npm",
+      "args": [
+        "test"
+      ]
+    },
+    {
+      "name": "Convex types (offline)",
+      "command": "node",
+      "args": [
+        "node_modules/typescript/bin/tsc",
+        "-p",
+        "convex/tsconfig.json",
+        "--noEmit"
+      ]
+    },
+    {
+      "name": "Desktop types",
+      "command": "npm",
+      "args": [
+        "run",
+        "typecheck",
+        "--workspace=apps/desktop"
+      ]
+    },
+    {
+      "name": "Web dashboard build",
+      "command": "npm",
+      "args": [
+        "run",
+        "build:web"
+      ],
+      "env": {
+        "NEXT_PUBLIC_CONVEX_URL": "http://127.0.0.1:3210",
+        "NEXT_PUBLIC_CONVEX_SITE_URL": "http://127.0.0.1:3211",
+        "NEXT_TELEMETRY_DISABLED": "1"
+      }
+    },
+    {
+      "name": "Desktop bundle (no installer)",
+      "command": "npm",
+      "args": [
+        "run",
+        "build",
+        "--workspace=apps/desktop"
+      ]
+    }
+  ]
+}
