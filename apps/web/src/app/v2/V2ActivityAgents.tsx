@@ -61,7 +61,7 @@ export function V2Activity({ model, resolveFailures = true }: Props) {
   })) : tab === "history" ? model.history.map(item => ({
     id: item.id, title: item.title, detail: item.detail, at: item.at,
     warning: item.status === "failed", icon: (item.status === "failed" ? "warning" : item.status === "completed" ? "check" : "archive") as IconName,
-    status: item.status,
+    status: item.failure?.incomplete ? "partial" : item.status,
     failure: item.failure,
   })) : model.queue.map(job => ({
     id: job.id, title: driveById.get(job.driveId)?.name || "Removed or unknown drive",

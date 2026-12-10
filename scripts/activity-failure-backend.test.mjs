@@ -28,7 +28,7 @@ function load(filename) {
 const audit = load(path.join(root, "convex/audit.ts"));
 const cleanup = load(path.join(root, "convex/cleanup.ts"));
 const { insertApprovedJob } = load(path.join(root, "convex/jobUtils.ts"));
-const { safeFailureReason, makeActivityFailureSnapshot } = load(path.join(root, "convex/activityFailure.ts"));
+const { safeFailureReason, makeActivityFailureSnapshot, partialScanReason } = load(path.join(root, "convex/activityFailure.ts"));
 
 function fixture({ signedIn = true, role = "viewer" } = {}) {
   let serial = 0;
@@ -239,4 +239,107 @@ test("reason redaction removes JWT-like values even when the input cap cuts thei
     assert.equal(reason.includes("AAAA"), false);
     assert.equal(reason.includes("BBBB"), false);
   }
+});
+
+// Agents up to 1.2.6 report a partial scan job as failed with counts and no
+// error text. Every test name below contains "partial scan" so the prepared
+// scan-tracker candidate can run exactly this group.
+const TAIL = "Analysis was skipped. Files that did not sync are retried on the next sync.";
+const partialResult = (patch = {}) => ({ partial: true, fileCount: 1234, uploadedCount: 1200, errorsCount: 3, byteCount: 10, sessionId: "scanSessions:1", ...patch });
+
+test("partial scan snapshots built from counts use the exact wording and keep the snapshot keys", async () => {
+  const f = fixture(), claimToken = "synthetic_claim_for_partial_scan";
+  const j = f.job({ status: "approved", leaseRequired: true, affectedFileIds: [], affectedBytes: 0, result: { driveId: f.driveId, rootPath: "/synthetic/root" } });
+  const update = (status, result) => cleanup.updateJobStatus.handler(f.ctx, { tenantId: f.tenantId, machineId: f.machineId, jobId: j._id, claimToken, status, result });
+  assert.equal((await update("running")).claimed, true);
+  assert.equal((await update("failed", partialResult())).claimed, true);
+  const reads = f.pointReads.length, failed = (await f.list()).find(row => row.action === "job_failed");
+  const expected = `Partial scan: the agent reported 3 errors while reading or uploading files. 1,234 files read, 1,200 uploaded. ${TAIL}`;
+  assert.deepEqual(failed.failure, { operation: "scan", reason: expected, source: "snapshot", jobId: j._id, machineId: f.machineId, driveId: f.driveId });
+  assert.deepEqual(Object.keys(f.docs.get(failed._id).failure).sort(), ["driveId", "jobId", "machineId", "operation", "reason"]);
+  assert.equal(f.pointReads.slice(reads).some(id => id.startsWith("cleanupJobs:")), false, "A reasoned snapshot needs no job read.");
+});
+
+test("partial scan without errors says catalog uploads stopped, with singular and grouped counts", () => {
+  const snapshot = job => makeActivityFailureSnapshot({ _id: "cleanupJobs:1", machineId: "machines:own", action: "scan", result: {} }, job).reason;
+  assert.equal(snapshot(partialResult({ errorsCount: 0, fileCount: 1, uploadedCount: 0 })),
+    `Partial scan: catalog uploads stopped before the scan finished. No file errors were reported. 1 file read, 0 uploaded. ${TAIL}`);
+  assert.equal(snapshot(partialResult({ errorsCount: 1, fileCount: 1_000_000_000, uploadedCount: 999_999 })),
+    `Partial scan: the agent reported 1 error while reading or uploading files. 1,000,000,000 files read, 999,999 uploaded. ${TAIL}`);
+});
+
+test("partial scan error text sent by the agent takes priority and is still redacted", () => {
+  const error = "Partial scan: 2 files could not be read. 9 files read, 7 uploaded. " + TAIL + " First error: EACCES: permission denied, open '/synthetic/a.mov?token=secret-value' Bearer agent-secret";
+  const reason = makeActivityFailureSnapshot({ _id: "cleanupJobs:1", machineId: "machines:own", action: "scan", result: {} }, partialResult({ error })).reason;
+  assert.match(reason, /^Partial scan: 2 files could not be read\./); assert.match(reason, /First error: EACCES/);
+  assert.doesNotMatch(reason, /secret-value|agent-secret/); assert.match(reason, /\[redacted\]/);
+});
+
+test("partial scan counts are validated; malformed counts and non-boolean partial flags are not trusted", () => {
+  const unknownCause = `Partial scan: the agent did not report why the scan was incomplete.`;
+  for (const errorsCount of [undefined, null, -1, 1.5, Number.NaN, Infinity, "3", 1_000_000_001, Number.MAX_SAFE_INTEGER + 2])
+    assert.equal(partialScanReason("scan", partialResult({ errorsCount })), `${unknownCause} 1,234 files read, 1,200 uploaded. ${TAIL}`, String(errorsCount));
+  for (const patch of [{ fileCount: -5 }, { uploadedCount: "7" }, { fileCount: undefined }, { uploadedCount: 2.5 }])
+    assert.equal(partialScanReason("scan", partialResult({ errorsCount: 0, ...patch })),
+      `Partial scan: catalog uploads stopped before the scan finished. No file errors were reported. ${TAIL}`, JSON.stringify(patch));
+  for (const partial of ["true", 1, "yes", null, undefined, false, {}]) assert.equal(partialScanReason("scan", partialResult({ partial })), null, String(partial));
+  for (const result of [null, undefined, [], "partial", 7]) assert.equal(partialScanReason("scan", result), null);
+  assert.doesNotMatch(JSON.stringify([partialScanReason("scan", partialResult({ fileCount: Number.NaN, errorsCount: {} }))]), /NaN|undefined|object/);
+});
+
+test("partial scan wording never explains non-scan or non-partial failures", () => {
+  for (const action of ["quarantine", "restore", "purge", "generate_manifest", "SCAN", undefined]) {
+    assert.equal(partialScanReason(action, partialResult()), null);
+    assert.equal(makeActivityFailureSnapshot({ _id: "cleanupJobs:1", machineId: "machines:own", action, result: {} }, partialResult()).reason, null);
+  }
+  assert.equal(makeActivityFailureSnapshot({ _id: "cleanupJobs:1", machineId: "machines:own", action: "scan", result: {} }, { fileCount: 3, errorsCount: 2 }).reason, null);
+});
+
+// Production (scan-tracker) already saved these with reason null.
+const legacyPartialSnapshot = (f, j) => ({ operation: "scan", reason: null, jobId: j._id, machineId: f.machineId, driveId: f.driveId });
+
+test("legacy null-reason partial scan snapshots are explained from the exact job through list and details within the read cap", async () => {
+  const f = fixture(), pairs = [];
+  for (let i = 0; i < 12; i++) {
+    const j = f.job({ result: { driveId: f.driveId, rootPath: "/synthetic/root", ...partialResult({ errorsCount: 0, fileCount: i, uploadedCount: 0 }) } });
+    pairs.push({ j, event: f.event(j, { failure: legacyPartialSnapshot(f, j) }) });
+  }
+  const events = await f.list(), explained = events.filter(row => row.failure.source === "job");
+  assert.equal(f.pointReads.filter(id => id.startsWith("cleanupJobs:")).length, 8);
+  assert.equal(explained.length, 8);
+  for (const row of explained) {
+    assert.match(row.failure.reason, /^Partial scan: catalog uploads stopped before the scan finished\./);
+    assert.equal(row.failure.driveId, f.driveId); assert.equal(row.failure.operation, "scan");
+  }
+  const omitted = events.filter(row => row.failure.source !== "job");
+  assert.equal(omitted.length, 4);
+  for (const row of omitted) assert.deepEqual(row.failure, { operation: "scan", reason: null, source: "unavailable", jobId: row.entityId, machineId: f.machineId, driveId: f.driveId });
+  const detail = await f.details(omitted[0]._id);
+  assert.equal(detail.source, "job"); assert.match(detail.reason, /^Partial scan: catalog uploads stopped/);
+  assert.equal(f.docs.get(omitted[0]._id).failure.reason, null, "Reading never rewrites the stored snapshot.");
+});
+
+test("partial scan snapshot fallback requires the exact tenant, machine, failed status, event time and scan action", async () => {
+  for (const change of [
+    j => { j.tenantId = "tenants:foreign"; }, j => { j.machineId = "machines:other"; }, j => { j.status = "completed"; },
+    j => { j.updatedAt++; }, j => { j.updatedAt--; }, j => { j.action = "quarantine"; },
+  ]) {
+    const f = fixture(), j = f.job({ result: { driveId: f.driveId, ...partialResult() } }), event = f.event(j, { failure: legacyPartialSnapshot(f, j) });
+    change(f.docs.get(j._id));
+    const expected = { operation: "scan", reason: null, source: "unavailable", jobId: j._id, machineId: f.machineId, driveId: f.driveId };
+    assert.deepEqual((await f.list())[0].failure, expected, change.toString());
+    assert.deepEqual(await f.details(event._id), expected, change.toString());
+  }
+});
+
+test("partial scan fallback is scan-only: null-reason snapshots for other operations read no jobs", async () => {
+  const f = fixture();
+  for (const action of ["quarantine", "restore", "purge"]) {
+    const j = f.job({ action, result: { driveId: f.driveId, ...partialResult() } });
+    f.event(j, { failure: { ...legacyPartialSnapshot(f, j), operation: action } });
+  }
+  const events = await f.list();
+  for (const row of events) { assert.equal(row.failure.source, "snapshot"); assert.equal(row.failure.reason, null); }
+  for (const row of events) assert.equal((await f.details(row._id)).source, "snapshot");
+  assert.equal(f.pointReads.some(id => id.startsWith("cleanupJobs:")), false);
 });
