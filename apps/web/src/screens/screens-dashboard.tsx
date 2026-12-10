@@ -338,6 +338,7 @@ function ActivityRail({ go }: ScreenProps) {
       job_approve: ["ok", "check"], quarantine_restore: ["ok", "rotate"],
       project_create: ["cloud", "plus"], drive_remove: ["", "trash"],
       machine_token_issued: ["accent", "shield"],
+      machine_removed: ["", "trash"],
     };
     return m[kind] || ["", "activity"];
   };
