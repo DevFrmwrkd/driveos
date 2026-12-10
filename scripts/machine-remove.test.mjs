@@ -187,10 +187,32 @@ test("terminal jobs, settled quarantine items and other machines' or tenants' re
   const otherLegacy = f.add("drives", { tenantId: OWN, volumeId: "vol-legacy", label: "Legacy", mountPath: "/Volumes/Legacy" });
   f.add("files", { tenantId: OWN, driveId: otherLegacy._id, machineId: other.machineId, path: "/Volumes/Legacy/a.mov" });
   f.add("drives", { tenantId: FOREIGN, machineId: m, volumeId: "vol-3", identityVersion: 1, label: "Foreign", mountPath: "/Volumes/Foreign" });
-  // A legacy item whose file is gone resolves to no machine.
+  // Legacy items whose file, or whose file's machine, is gone resolve to no machine.
   f.quarantineItem(undefined, "quarantined", { fileId: "files:gone" });
+  const orphan = f.add("files", { tenantId: OWN, machineId: "machines:gone", path: "/Volumes/Media/c.mov" });
+  f.quarantineItem(undefined, "quarantined", { fileId: orphan._id });
   const result = await f.remove(m);
   assert.equal(result.removed, true, JSON.stringify(result));
+});
+
+test("an unexpected error while resolving a quarantine item aborts the removal without writes", async t => {
+  const f = fixture(), { target, hash } = await twoMachines(f), m = target.machineId;
+  const scan = f.job(m, "scan", "approved");
+  const file = f.add("files", { tenantId: OWN, machineId: m, path: "/Volumes/Media/d.mov" });
+  f.quarantineItem(undefined, "quarantined", { fileId: file._id });
+  f.writes.length = 0;
+  const audits = f.rows("auditLogs").length, before = new Map([...f.docs].map(([id, row]) => [id, structuredClone(row)]));
+  // A platform failure (not quarantineMachine's ConvexError) while the
+  // legacy item is resolved through its file.
+  const failure = new Error("Too many reads in a single function execution");
+  const get = f.ctx.db.get;
+  t.mock.method(f.ctx.db, "get", async id => { if (id === file._id) throw failure; return get(id); });
+  await assert.rejects(f.remove(m), err => err === failure);
+  assert.ok(f.ctx.db.get.mock.calls.some(call => call.arguments[0] === file._id), "the quarantine lookup ran");
+  assert.deepEqual(f.writes, []);
+  assertIntact(f, m, hash, audits);
+  assert.equal(f.docs.get(scan._id).status, "approved");
+  assert.deepEqual(new Map(f.docs), before);
 });
 
 test("removal cancels only scan, manifest and folder-setup jobs, keeping their result keys", async () => {

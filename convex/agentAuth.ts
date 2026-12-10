@@ -184,13 +184,19 @@ export const removeMachine = mutation({
 
     // The same tenant-wide read as cleanup.listQuarantine. Legacy items
     // without a machineId resolve through their file; an item that resolves
-    // to no machine cannot belong to this one.
+    // to no machine (quarantineMachine's ConvexError) cannot belong to this
+    // one. Any other error aborts the removal instead of being read as "not
+    // this machine".
     const items = await ctx.db.query("quarantineItems").withIndex("by_tenant", (q) => q.eq("tenantId", tenantId)).collect();
     let quarantined = 0;
     for (const item of items) {
       if (!ACTIVE_QUARANTINE.has(item.status)) continue;
       let owner: string | null = null;
-      try { owner = String(await quarantineMachine(ctx, item, tenantId)); } catch { owner = null; }
+      try {
+        owner = String(await quarantineMachine(ctx, item, tenantId));
+      } catch (error) {
+        if (!(error instanceof ConvexError)) throw error;
+      }
       if (owner === machineId) quarantined++;
     }
 
