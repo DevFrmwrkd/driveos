@@ -1,0 +1,18 @@
+{
+  "formatVersion": 1,
+  "name": "activity-partial-scan",
+  "baseProfile": "scan-tracker",
+  "baseProfilePatchSha256": "31ce270305b4b157c256cc85f828dd5d8d1dcba5a7fb0b391bd108aa2a5c8b92",
+  "taskBaseCommit": "b0d7a43c1072de40750b47bd5f4fec03b202254c",
+  "deploymentReady": false,
+  "backendBaselineVerified": false,
+  "requiresFreshBaselineVerification": true,
+  "patchSha256": "299b9432b93e13d82794de9e75a563567a6e5d8fc1a4edcdeee51382647c8532",
+  "changedFiles": [
+    {
+      "path": "convex/activityFailure.ts",
+      "beforeSha256": "4b92a172bac51e0e9aaea427ef8a1fbd9c39a8711e037bce32bbf28415854450",
+      "afterSha256": "edb219d18bb8fd807759a6e3b0aac0722568d2bfa0d68a8007be704f7e842c05"
+    }
+  ]
+}

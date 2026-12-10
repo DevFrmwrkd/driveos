@@ -67,3 +67,45 @@ test('unavailable on-demand details preserve known context and report the eviden
 test('an unknown analysis event does not call the job-only detail lookup',()=>{const f=fixture();f.audit=[audit({action:'analysis_failed',entityType:'analysis',machineId:undefined,message:'Analysis failed.'})];const ui=harness(model(f));ui.render();const tree=ui.open();assert.match(text(tree),/Workspace analysis/);assert.match(text(tree),/Catalog analysis/);assert.deepEqual(ui.calls,[]);});
 test('offline previews can display missing details without starting a request',()=>{const f=fixture();f.audit=[audit()];const ui=harness(model(f),{resolveFailures:false});ui.render();ui.open();assert.deepEqual(ui.calls,[]);});
 test('the history tab preserves the failed reason and does not request an event by job ID',()=>{const f=fixture();f.jobs=[job()];const ui=harness(model(f));ui.render();const tree=ui.tab('Job history');assert.match(text(tree),/Another scan was already running/);ui.open();assert.deepEqual(ui.calls,[]);});
+
+// Partial scans: agents up to 1.2.6 send counts without error text.
+const backendFailure={};new Function('exports',compile(path.join(process.env.DRIVEOS_TEST_BACKEND_ROOT||fileURLToPath(new URL('../',import.meta.url)),'convex/activityFailure.ts')))(backendFailure);
+const TAIL='Analysis was skipped. Files that did not sync are retried on the next sync.';
+const partial=(patch={})=>({driveId:'drive-a',rootPath:'/synthetic',partial:true,fileCount:10,uploadedCount:7,errorsCount:3,...patch});
+test('a partial scan history row explains itself from counts, labelled partial, without a lookup',()=>{const f=fixture();f.jobs=[job({result:partial()})];const item=model(f).history[0];
+ assert.equal(item.status,'failed');assert.equal(item.title,'Synthetic Media · Partial scan');assert.equal(item.failure.incomplete,true);assert.equal(item.failure.source,'job');
+ assert.equal(item.detail,`Partial scan: the agent reported 3 errors while reading or uploading files. 10 files read, 7 uploaded. ${TAIL}`);assert.equal(item.failure.stage,'Reading and uploading files');
+ const ui=harness(model(f));ui.render();const tree=ui.tab('Job history');assert.ok([...nodes(tree)].some(n=>n.type==='span'&&text(n)==='partial'));assert.doesNotMatch(text(tree),/Scan failed/);ui.open();assert.deepEqual(ui.calls,[]);});
+test('a partial scan in Activity is explained under the old backend shape: a null-reason snapshot plus the exact job',()=>{const f=fixture();f.audit=[audit({failure:failure({reason:null})})];f.jobs=[job({result:partial({errorsCount:0,uploadedCount:0})})];
+ const event=model(f).activity[0];assert.equal(event.kind,'scan_partial');assert.equal(event.title,'Partial scan');assert.equal(event.failure.source,'job');assert.equal(event.failure.incomplete,true);
+ assert.match(event.failure.reason,/^Partial scan: catalog uploads stopped before the scan finished\./);assert.match(event.failure.nextStep,/\[Upload Budget\]/);assert.match(event.detail,/Synthetic Mac · Synthetic Media · Partial scan:/);
+ const ui=harness(model(f));ui.render();const tree=ui.open();assert.match(text(tree),/Reading and uploading files/);assert.match(text(tree),/Matching job report/);assert.deepEqual(ui.calls,[]);});
+test('a partial scan in Activity is explained under the new backend shape, directly or through the on-demand lookup',()=>{const reason=backendFailure.partialScanReason('scan',partial());const f=fixture();
+ f.audit=[audit({failure:failure({reason,source:'job'})})];const direct=model(f).activity[0];assert.equal(direct.title,'Partial scan');assert.equal(direct.kind,'scan_partial');assert.equal(direct.failure.reason,reason);
+ f.audit=[audit({failure:failure({reason:null,source:'unavailable'})})];const data=model(f);assert.equal(data.activity[0].failure.reasonRecorded,false);assert.equal(data.activity[0].failure.driveId,'drive-a');
+ const ui=harness(data);ui.render();let tree=ui.open();assert.equal(ui.calls.length,1);assert.deepEqual(ui.calls[0].args,{eventId:'event-a'});
+ ui.transport.value=failure({reason,source:'job'});tree=ui.render();assert.match(text(tree),/Partial scan: the agent reported 3 errors/);assert.match(text(tree),/Reading and uploading files/);assert.match(text(tree),/\[Scan Error\]/);});
+test('a changed partial scan job is fenced out but the event keeps its drive label',()=>{for(const patch of [{updatedAt:AT+1},{updatedAt:AT-1},{status:'completed'},{machineId:'other'}]){const f=fixture();f.audit=[audit({failure:failure({reason:null})})];f.jobs=[job({result:partial(),...patch})];
+ const event=model(f).activity[0];assert.equal(event.failure.source,'unavailable');assert.equal(event.failure.reasonRecorded,false);assert.equal(event.failure.incomplete,false);
+ assert.equal(event.failure.driveId,'drive-a');assert.equal(event.title,'Scan failed');assert.match(event.detail,/Synthetic Media/);assert.doesNotMatch(JSON.stringify(event),/Partial scan:/);}});
+test('partial scan first errors and causes pick the matching next step',()=>{const summary=cause=>`Partial scan: ${cause}. 4 files read, 3 uploaded. ${TAIL}`;
+ for(const [error,step,not] of [
+  [summary('1 file could not be read')+" First error: EACCES: permission denied, open '/synthetic/a.mov'",/permissions for the affected folder/,/connected and available/],
+  [summary('1 file could not be read')+" First error: EPERM: operation not permitted, open 'D:\\synthetic\\a.mov'",/permissions for the affected folder/,/connected and available/],
+  [summary('1 file could not be read')+" First error: ENOENT: no such file or directory, open '/synthetic/gone.mov'",/in use, moved or deleted during the scan/,/connected and available/],
+  [summary('1 file could not be read')+" First error: EBUSY: resource busy or locked, open 'D:\\synthetic\\open.mov'",/in use, moved or deleted during the scan/,/permissions/],
+  [summary('the DriveOS backend rate limit stopped catalog uploads'),/\[Upload Budget\]/,/permissions|connected and available/],
+  [summary('a catalog upload failed, so uploads stopped'),/\[Upload Error\]/,/permissions|connected and available/],
+  [backendFailure.partialScanReason('scan',partial()),/\[Scan Error\]/,/permissions|connected and available|Let the active scan/],
+ ]){const f=fixture();f.audit=[audit({failure:failure({reason:error})})];const event=model(f).activity[0];assert.equal(event.failure.incomplete,true,error);assert.equal(event.kind,'scan_partial');
+  assert.equal(event.failure.stage,'Reading and uploading files');assert.match(event.failure.nextStep,step,error);assert.doesNotMatch(event.failure.nextStep,not,error);assert.equal(event.failure.reason,error);}
+ const f=fixture();f.audit=[audit({failure:failure({reason:'ENOENT: no such file or directory, scandir /synthetic'})})];const plain=model(f).activity[0];assert.equal(plain.failure.incomplete,false);assert.equal(plain.title,'Scan failed');assert.match(plain.failure.nextStep,/connected and available/);});
+test('partial scan wording on the web matches the backend for every count shape',()=>{const cases=[partial(),partial({errorsCount:0}),partial({errorsCount:1,fileCount:1,uploadedCount:1}),partial({errorsCount:1234567,fileCount:1_000_000_000,uploadedCount:999}),
+ partial({errorsCount:undefined}),partial({errorsCount:-1}),partial({errorsCount:'2'}),partial({fileCount:Number.NaN}),partial({uploadedCount:undefined}),partial({errorsCount:2.5,fileCount:-1}),
+ partial({partial:'true'}),partial({partial:false}),{},null,undefined,[],'partial',{errorsCount:3,fileCount:3,uploadedCount:3}];
+ for(const action of ['scan','quarantine',undefined])for(const value of cases){const web=exports.partialScanSummary(action,value),backend=backendFailure.partialScanReason(action,value);assert.equal(web,backend,JSON.stringify([action,value]));if(web)assert.doesNotMatch(web,/NaN|undefined|null|object/);}
+ assert.equal(exports.partialScanSummary('scan',partial()),`Partial scan: the agent reported 3 errors while reading or uploading files. 10 files read, 7 uploaded. ${TAIL}`);});
+test('an agent error still wins over partial scan counts in history, and non-partial failures keep their wording',()=>{const f=fixture();f.jobs=[job({result:partial({error:'Another scan is running. Retry when it finishes.'})})];const item=model(f).history[0];
+ assert.equal(item.failure.incomplete,false);assert.equal(item.title,'Synthetic Media · Scan failed');assert.equal(item.failure.stage,'Starting scan');
+ f.jobs=[job({result:{driveId:'drive-a',fileCount:3,errorsCount:2}})];const unexplained=model(f).history[0];assert.equal(unexplained.failure.reasonRecorded,false);assert.equal(unexplained.title,'Synthetic Media · Scan failed');
+ const ui=harness(model(f));ui.render();const tree=ui.tab('Job history');assert.ok([...nodes(tree)].some(n=>n.type==='span'&&text(n)==='failed'));});

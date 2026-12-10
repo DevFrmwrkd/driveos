@@ -715,6 +715,7 @@ test("real one-shot CLI commands exit naturally and reject unfinished redirect r
       queuedScanJob = { _id: `scan-job-${status}`, action: "scan", status: "approved", machineId: `machine-${name}`,
         affectedFileIds: [], result: { rootPath: path.dirname(media) } };
       failureEndpoint = "/api/uploadBatch"; failureStatus = status;
+      const beforeAnalysis = analysisRequests.length;
       try {
         const run = await agent(home, ["run-jobs"]);
         assert.equal(run.code, 0, run.output); // Queue execution succeeded; its individual scan job failed.
@@ -727,6 +728,16 @@ test("real one-shot CLI commands exit naturally and reject unfinished redirect r
         assert.equal(report.result.partial, true);
         if (status === 429) assert.equal(report.result.errorsCount, 0);
         else assert.ok(report.result.errorsCount > 0);
+        // The job explains itself in Activity without copying backend error text.
+        assert.equal(report.result.uploadStopped, true);
+        assert.equal(report.result.uploadStopReason, status === 429 ? "rate_limited" : "upload_error");
+        assert.equal(report.result.fileErrorsCount, 0);
+        assert.match(report.result.error, status === 429
+          ? /^Partial scan: the DriveOS backend rate limit stopped catalog uploads\. \d+ files? read, 0 uploaded\. Analysis was skipped\./
+          : /^Partial scan: a catalog upload failed, so uploads stopped\. \d+ files? read, 0 uploaded\. Analysis was skipped\./);
+        assert.doesNotMatch(report.result.error, /First error|Synthetic HTTP|token/i);
+        assert.equal(Object.hasOwn(report.result, "firstFileError"), false);
+        assert.equal(analysisRequests.length, beforeAnalysis, "A partial scan job must not request analysis.");
         assertUnstamped(home); assertUnlocked(home);
         assert.deepEqual(fs.readdirSync(path.join(home, "jobs")).filter(file => file.endsWith(".lock")), []);
         failureEndpoint = undefined;
@@ -736,11 +747,51 @@ test("real one-shot CLI commands exit naturally and reject unfinished redirect r
         assert.equal(retry.code, 0, retry.output);
         assert.equal(queuedScanJob.status, "completed");
         assert.equal(jobReports.at(-1).result.partial, false);
+        assert.equal(Object.hasOwn(jobReports.at(-1).result, "error"), false, "A clean scan job reports no error.");
+        assert.equal(jobReports.at(-1).result.uploadStopped, false);
+        assert.equal(jobReports.at(-1).result.fileErrorsCount, 0);
         assertMetadata(name); assertUnlocked(home);
         assert.deepEqual(fs.readdirSync(path.join(home, "jobs")).filter(file => file.endsWith(".lock")), []);
       } finally { failureEndpoint = undefined; queuedScanJob = undefined; }
     });
   }
+
+  const posixReadDenied = process.platform !== "win32" && process.getuid?.() !== 0;
+  await t.test("a queued scan job names the first unreadable file in its partial scan error", {
+    skip: posixReadDenied ? false : "Needs POSIX file permissions and a non-root user (root can read any file).",
+  }, async () => {
+    const name = "job-scan-unreadable", home = await initialize(name);
+    const scanRoot = path.join(root, "unreadable-root");
+    const readable = path.join(scanRoot, "readable.dat"), unreadable = path.join(scanRoot, "unreadable.dat");
+    fs.mkdirSync(scanRoot);
+    for (const file of [readable, unreadable]) { fs.writeFileSync(file, Buffer.alloc(1024 * 1024, 66)); fs.utimesSync(file, stable, stable); }
+    fs.chmodSync(unreadable, 0o000);
+    const beforeAnalysis = analysisRequests.length;
+    queuedScanJob = { _id: "scan-job-unreadable", action: "scan", status: "approved", machineId: `machine-${name}`,
+      affectedFileIds: [], result: { rootPath: scanRoot } };
+    try {
+      const run = await agent(home, ["run-jobs"]);
+      assert.equal(run.code, 0, run.output);
+      assert.match(run.output, /\[Scan Error\]/);
+      const report = jobReports.at(-1);
+      assert.equal(report.jobId, "scan-job-unreadable"); assert.equal(report.status, "failed");
+      assert.equal(report.result.partial, true);
+      assert.equal(report.result.fileErrorsCount, 1); assert.equal(report.result.errorsCount, 1);
+      assert.equal(report.result.uploadStopped, false);
+      assert.equal(Object.hasOwn(report.result, "uploadStopReason"), false);
+      assert.equal(Object.hasOwn(report.result, "firstFileError"), false);
+      assert.match(report.result.error, /^Partial scan: 1 file could not be read\. 1 file read, 1 uploaded\. Analysis was skipped\./);
+      const marker = " First error: ", first = report.result.error.slice(report.result.error.indexOf(marker) + marker.length);
+      assert.ok(report.result.error.includes(marker), report.result.error);
+      assert.match(first, /^EACCES/);
+      assert.equal(first.split(unreadable).length - 1, 1, "The unreadable path appears exactly once.");
+      assert.ok(first.length <= 300);
+      assert.equal(analysisRequests.length, beforeAnalysis, "A partial scan job must not request analysis.");
+    } finally {
+      queuedScanJob = undefined;
+      fs.chmodSync(unreadable, 0o644);
+    }
+  });
 
   await t.test("connect redirect exits without following or saving replacement credentials", async () => {
     const home = await initialize("connect-before"), targetCount = targets;

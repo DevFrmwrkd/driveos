@@ -6,6 +6,8 @@ rollouts/catalog-analysis-memory/*.json text eol=lf
 rollouts/scan-tracker/scan-tracker.patch text eol=lf -whitespace
 rollouts/analysis-timeout/analysis-timeout.patch text eol=lf -whitespace
 rollouts/analysis-timeout/*.json text eol=lf
+rollouts/activity-partial-scan/activity-partial-scan.patch text eol=lf -whitespace
+rollouts/activity-partial-scan/*.json text eol=lf
 
 # Keep the local workflow guard and shell hooks consistent across platforms.
 .ci/** text eol=lf

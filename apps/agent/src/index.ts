@@ -21,6 +21,7 @@ import { BackendRedirectError, postBackendJson } from "./backendHttp.js";
 import { registeredWatchRoot, verifiedCatalogRoot, withoutScanRoot } from "./catalogRoots.js";
 import { watchTransport } from "./watchTransport.js";
 import { JOB_POLL_MIN_MS, JOB_POLL_MAX_MS, nextJobPollDelay, type JobPollResult } from "./jobPolling.js";
+import { boundedFileError, partialScanError, type UploadStopReason } from "./scanOutcome.js";
 
 dotenv.config({ path: path.resolve(process.cwd(), "apps/web/.env.local") });
 dotenv.config({ path: path.resolve(process.cwd(), ".env.local") });
@@ -917,7 +918,11 @@ async function executeJob(job: any, config: DriveOSConfig): Promise<JobExecution
       if (!root || !path.isAbsolute(root) || !fs.existsSync(root)) throw new Error("The requested drive is unavailable on this machine.");
       const scan = await performScan(root, loadConfig(), { checkStability: true });
       if (!scan.partial) await requestScanAnalysis(scan);
-      await reportJob(job, { status: scan.partial ? "failed" : "completed", result: { ...job.result, ...scan } });
+      // Activity shows only `error`. The first file error lives inside it, after
+      // the summary, so it is never reported as a separate result field.
+      const { firstFileError: _firstFileError, ...counts } = scan;
+      await reportJob(job, { status: scan.partial ? "failed" : "completed",
+        result: { ...job.result, ...counts, ...(scan.partial ? { error: partialScanError(scan) } : {}) } });
       return "executed";
     }
 
@@ -988,11 +993,17 @@ interface ScanResult {
   partial: boolean;
   fileCount: number;
   byteCount: number;
+  // File read errors plus failed upload batches. Kept for older backends.
   errorsCount: number;
   skippedUnstable: number;
   uploadedCount: number;
   skippedUnchanged: number;
   baselinedCount: number;
+  // Why a scan was partial. Only the first file error's bounded text is kept.
+  fileErrorsCount: number;
+  uploadStopped: boolean;
+  uploadStopReason?: UploadStopReason;
+  firstFileError?: string;
 }
 
 async function requestScanAnalysis(scan: ScanResult): Promise<void> {
@@ -1099,6 +1110,8 @@ async function performScan(scanDir: string, config: DriveOSConfig, options: Scan
     uploadedCount: 0,
     skippedUnchanged: 0,
     baselinedCount: 0,
+    fileErrorsCount: 0,
+    uploadStopped: false,
   };
 
   // Set when the backend rejects an upload or becomes unavailable. The rest of
@@ -1127,6 +1140,8 @@ async function performScan(scanDir: string, config: DriveOSConfig, options: Scan
         })
         .catch((err: any) => {
           uploadStopped = true;
+          // Record only the kind of stop. Upload and backend error text stays in the log.
+          result.uploadStopReason ??= err instanceof RateLimitedError ? "rate_limited" : "upload_error";
           // Force-persist stamps for batches that DID succeed before this failure.
           // Otherwise the throttled save could drop the last <30s of confirmed
           // uploads, so the next cycle re-uploads them — feeding the re-scan loop.
@@ -1208,6 +1223,8 @@ async function performScan(scanDir: string, config: DriveOSConfig, options: Scan
       if (fileBatch.length >= 100) await flushBatch();
     } catch (err: any) {
       result.errorsCount++;
+      result.fileErrorsCount++;
+      result.firstFileError ??= boundedFileError(filePath, err);
       console.warn(`[Scan Error] ${filePath}: ${err.message}`);
     }
   };
@@ -1237,6 +1254,7 @@ async function performScan(scanDir: string, config: DriveOSConfig, options: Scan
   // A rate-limited upload is incomplete even when it is not counted as a file
   // error. Preserve that outcome through jobs, one-shot commands and cycles.
   result.partial = uploadStopped || result.errorsCount > 0;
+  result.uploadStopped = uploadStopped;
   await syncToConvex("completeScan", {
     sessionId,
     status: result.partial ? "partial" : "completed",
@@ -1290,6 +1308,8 @@ async function runSyncCycleLocked(config: DriveOSConfig, options: ScanOptions, r
     uploadedCount: 0,
     skippedUnchanged: 0,
     baselinedCount: 0,
+    fileErrorsCount: 0,
+    uploadStopped: false,
   };
 
   // Full-catalog uploads are manual only. Even a no-op server mutation must
@@ -1344,6 +1364,10 @@ async function runSyncCycleLocked(config: DriveOSConfig, options: ScanOptions, r
         totals.uploadedCount += res.uploadedCount;
         totals.skippedUnchanged += res.skippedUnchanged;
         totals.baselinedCount += res.baselinedCount;
+        totals.fileErrorsCount += res.fileErrorsCount;
+        totals.uploadStopped ||= res.uploadStopped;
+        totals.uploadStopReason ??= res.uploadStopReason;
+        totals.firstFileError ??= res.firstFileError;
       } catch (err: any) {
         console.error(`[Sync] Scan of ${resolved} failed: ${err.message}`);
         totals.partial = true;

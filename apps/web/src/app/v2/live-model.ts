@@ -117,6 +117,8 @@ export type ActivityFailure = {
   reason: string;
   reportedError: string | null;
   reasonRecorded: boolean;
+  /** A scan that ran but could not read or upload every file. */
+  incomplete: boolean;
   nextStep: string;
   stage: string | null;
   source: "snapshot" | "job" | "event" | "unavailable";
@@ -234,18 +236,61 @@ function safeFailureText(value: unknown): string | null {
     .replace(/([?&][^\s=&#"'<>]{1,80}=)[^\s&#"'<>]*/g, "$1[redacted]")
     .trim().slice(0, 2000) || null;
 }
+
+// Identical copy of partialScanReason in convex/activityFailure.ts, so the
+// History tab and current backends explain agent 1.2.6 partial scans the same
+// way. A parity test compares both. This module must stay free of imports.
+const PARTIAL_SCAN_TAIL = "Analysis was skipped. Files that did not sync are retried on the next sync.";
+const reportedCount = (value: unknown): number | null =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 1_000_000_000 ? value : null;
+const groupedCount = (value: number) => String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+const countOf = (value: number, noun: string) => `${groupedCount(value)} ${noun}${value === 1 ? "" : "s"}`;
+
+/** Explain a partial scan from its reported counts when the agent sent no error text. */
+export function partialScanSummary(action: unknown, resultValue: unknown): string | null {
+  const result = resultValue !== null && typeof resultValue === "object" && !Array.isArray(resultValue)
+    ? resultValue as Record<string, unknown> : null;
+  if (action !== "scan" || result?.partial !== true) return null;
+  const errors = reportedCount(result.errorsCount), read = reportedCount(result.fileCount), uploaded = reportedCount(result.uploadedCount);
+  const progress = read !== null && uploaded !== null ? ` ${countOf(read, "file")} read, ${groupedCount(uploaded)} uploaded.` : "";
+  if (errors === null) return `Partial scan: the agent did not report why the scan was incomplete.${progress} ${PARTIAL_SCAN_TAIL}`;
+  // A partial scan without errors can only mean catalog uploads stopped early.
+  const cause = errors > 0 ? `the agent reported ${countOf(errors, "error")} while reading or uploading files.`
+    : "catalog uploads stopped before the scan finished. No file errors were reported.";
+  return `Partial scan: ${cause}${progress} ${PARTIAL_SCAN_TAIL}`;
+}
+/** The agent's error text wins; otherwise explain a partial scan from its counts. */
+function jobFailureReason(job: RawJob): string | null {
+  return safeFailureText(job.result?.error) ?? partialScanSummary(job.action, job.result);
+}
+
 function failureInfo(value: {
   operation: unknown; reason: unknown; source: ActivityFailure["source"];
   machineId?: string; driveId?: string; jobId?: string;
 }): ActivityFailure {
   const operation = typeof value.operation === "string" && Object.hasOwn(operationLabels, value.operation) ? value.operation : "unknown";
   const reportedError = safeFailureText(value.reason);
+  const incomplete = operation === "scan" && /^Partial scan:/.test(reportedError ?? "");
   let reason = reportedError || "The failure reason is not available in this activity record.";
   let nextStep = reportedError
     ? "Check the reported error on the owning app, or share the technical details with your administrator."
     : "Check the owning app’s logs or ask your administrator to investigate this event. The available record does not explain the cause.";
   let stage: string | null = operation === "analysis" ? "Catalog analysis" : null;
-  if (operation === "scan" && /Another scan is running\. Retry when it finishes\./i.test(reportedError || "")) {
+  if (incomplete) {
+    // The scan itself ran; some files did not sync. Never fall through to the
+    // "drive connected" advice: ENOENT here means a file moved mid-scan.
+    const text = reportedError ?? "";
+    stage = "Reading and uploading files";
+    if (/\b(EACCES|EPERM)\b|permission denied|access denied/i.test(text)) {
+      nextStep = "Check the app’s permissions for the affected folder on the owning computer. Files that did not sync are retried on the next sync.";
+    } else if (/\b(ENOENT|EBUSY)\b|no such file or directory|resource busy|\blocked\b/i.test(text)) {
+      nextStep = "Some files were in use, moved or deleted during the scan. No action is needed if the next sync of this drive completes.";
+    } else if (/rate limit|uploads stopped|upload failed/i.test(text)) {
+      nextStep = "No action is needed if the next sync of this drive completes. Otherwise, check the agent log on the owning computer for [Upload Budget] or [Upload Error] lines near this time.";
+    } else {
+      nextStep = "No action is needed if the next sync of this drive completes. Otherwise, check the agent log on the owning computer for [Scan Error] or [Upload Error] lines near this time.";
+    }
+  } else if (operation === "scan" && /Another scan is running\. Retry when it finishes\./i.test(reportedError || "")) {
     reason = "Another scan was already running on this computer.";
     nextStep = "Let the active scan finish, then try Scan & Analyze once. If this keeps happening, check the agent version on that computer.";
     stage = "Starting scan";
@@ -261,7 +306,7 @@ function failureInfo(value: {
   const identifier = (id: unknown) => typeof id === "string" && id.length <= 256 && !/[\u0000-\u001f\u007f]/.test(id) ? id : undefined;
   const machineId = identifier(value.machineId), driveId = identifier(value.driveId), jobId = identifier(value.jobId);
   return { operation, operationLabel: operationLabels[operation] || "Operation", reason, reportedError,
-    reasonRecorded: reportedError !== null, nextStep, stage, source: reportedError ? value.source : "unavailable",
+    reasonRecorded: reportedError !== null, incomplete, nextStep, stage, source: reportedError ? value.source : "unavailable",
     ...(machineId ? { machineId } : {}), ...(driveId ? { driveId } : {}),
     ...(jobId ? { jobId } : {}) };
 }
@@ -277,15 +322,19 @@ function auditFailure(audit: RawAudit, job: RawJob | undefined): ActivityFailure
     ["snapshot", "job", "unavailable"].includes(String(supplied.source)) &&
     (!supplied.jobId || supplied.jobId === audit.entityId) &&
     (!supplied.machineId || supplied.machineId === audit.machineId);
-  if (validSnapshot && supplied.source !== "unavailable") return failureInfo({ operation: supplied.operation, reason: supplied.reason,
-    source: supplied.source as ActivityFailure["source"], machineId: audit.machineId,
-    driveId: typeof supplied.driveId === "string" ? supplied.driveId : undefined,
-    jobId: typeof supplied.jobId === "string" ? supplied.jobId : audit.entityId });
+  const suppliedDriveId = validSnapshot && typeof supplied.driveId === "string" ? supplied.driveId : undefined;
+  if (validSnapshot && supplied.source !== "unavailable" && safeFailureText(supplied.reason) !== null)
+    return failureInfo({ operation: supplied.operation, reason: supplied.reason,
+      source: supplied.source as ActivityFailure["source"], machineId: audit.machineId, driveId: suppliedDriveId,
+      jobId: typeof supplied.jobId === "string" ? supplied.jobId : audit.entityId });
+  // Backends before the partial-scan fix send source "snapshot" with a null
+  // reason for partial scans. The exact, unchanged job can still explain it.
   const matched = audit.entityType === "cleanupJob" && audit.machineId && job && job._id === audit.entityId &&
     job.machineId === audit.machineId && job.status === "failed" && job.updatedAt === audit.createdAt;
-  return failureInfo({ operation: matched ? job.action : validSnapshot ? supplied.operation : "unknown", reason: matched ? job.result?.error : null,
-    source: matched ? "job" : "unavailable", machineId: audit.machineId,
-    driveId: matched && typeof job.result?.driveId === "string" ? job.result.driveId : undefined, jobId: audit.entityId });
+  if (matched) return failureInfo({ operation: job.action, reason: jobFailureReason(job), source: "job", machineId: audit.machineId,
+    driveId: typeof job.result?.driveId === "string" ? job.result.driveId : undefined, jobId: audit.entityId });
+  return failureInfo({ operation: validSnapshot ? supplied.operation : "unknown", reason: null, source: "unavailable",
+    machineId: audit.machineId, driveId: suppliedDriveId, jobId: audit.entityId });
 }
 
 export function activityFailurePresentation(value: NonNullable<RawAudit["failure"]>): ActivityFailure {
@@ -542,14 +591,14 @@ export function makeDashboardModel(input: RawInputs): DashboardModel {
           ? "scan_partial"
           : "scan_failed";
       }
-      if (audit.action === "job_failed" && failure?.operation === "scan") kind = "scan_failed";
+      if (audit.action === "job_failed" && failure?.operation === "scan") kind = failure.incomplete ? "scan_partial" : "scan_failed";
       const failedDrive = failure?.driveId ? driveMap.get(failure.driveId) : undefined;
       const driveLabel = failedDrive && failedDrive.machineId === failure?.machineId ? failedDrive.label : null;
       const owner = audit.machineId ? agentMap.get(audit.machineId)?.name || "Owning computer not reported" : "Workspace activity";
       return {
         id: audit._id,
         kind,
-        title: failure ? `${failure.operationLabel} failed` : safeFailureText(audit.message) || audit.action.replaceAll("_", " "),
+        title: failure ? (failure.incomplete ? "Partial scan" : `${failure.operationLabel} failed`) : safeFailureText(audit.message) || audit.action.replaceAll("_", " "),
         detail: failure ? [owner, driveLabel || (failure.driveId ? "Recorded drive is no longer available" : null), failure.reason].filter(Boolean).join(" · ") : owner,
         at: iso(audit.createdAt)!,
         ...(scan?.driveId ? { driveId: scan.driveId } : {}),
@@ -563,32 +612,40 @@ export function makeDashboardModel(input: RawInputs): DashboardModel {
       ["cancelled", "failed", "completed"].includes(job.status),
     )
     .sort((a, b) => b.updatedAt - a.updatedAt)
-    .map((job) => ({
-      id: job._id,
-      status: job.status,
-      title:
-        (driveMap.get(job.result?.driveId || "")?.label ||
-          job.result?.rootPath ||
-          "Removed or unknown drive") +
-        " · " +
-        (job.status === "cancelled"
-          ? "Request cancelled"
-          : job.status === "failed"
-            ? "Scan failed"
-            : "Scan completed"),
-      detail:
-        safeFailureText(job.result?.error) ||
-        (job.status === "cancelled"
-          ? "Request no longer active. Its original record is preserved."
-          : job.status === "completed"
-            ? "The owning agent reported this scan job complete."
-            : "Review the owning agent's scan result."),
-      at: iso(job.updatedAt) || iso(job.createdAt) || model.now,
-      ...(job.result?.driveId ? { driveId: job.result.driveId } : {}),
-      ...(job.machineId ? { agentId: job.machineId } : {}),
-      ...(job.status === "failed" ? { failure: failureInfo({ operation: job.action, reason: job.result?.error,
-        source: "job", machineId: job.machineId, driveId: job.result?.driveId, jobId: job._id }) } : {}),
-    }));
+    .map((job) => {
+      const reason = jobFailureReason(job);
+      const failure = job.status === "failed" ? failureInfo({ operation: job.action, reason,
+        source: "job", machineId: job.machineId, driveId: job.result?.driveId, jobId: job._id }) : undefined;
+      return {
+        id: job._id,
+        // Keep "failed": LiveDetails and other consumers depend on it. The UI
+        // labels a partial scan from failure.incomplete instead.
+        status: job.status,
+        title:
+          (driveMap.get(job.result?.driveId || "")?.label ||
+            job.result?.rootPath ||
+            "Removed or unknown drive") +
+          " · " +
+          (job.status === "cancelled"
+            ? "Request cancelled"
+            : failure?.incomplete
+              ? "Partial scan"
+              : job.status === "failed"
+                ? "Scan failed"
+                : "Scan completed"),
+        detail:
+          reason ||
+          (job.status === "cancelled"
+            ? "Request no longer active. Its original record is preserved."
+            : job.status === "completed"
+              ? "The owning agent reported this scan job complete."
+              : "Review the owning agent's scan result."),
+        at: iso(job.updatedAt) || iso(job.createdAt) || model.now,
+        ...(job.result?.driveId ? { driveId: job.result.driveId } : {}),
+        ...(job.machineId ? { agentId: job.machineId } : {}),
+        ...(failure ? { failure } : {}),
+      };
+    });
   model.analysis = analysisModel(input.analysis);
   model.windows = {
     jobsLimited: input.jobs.length >= 200,
