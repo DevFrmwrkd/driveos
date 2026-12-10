@@ -167,10 +167,13 @@ type ScreenProps = Record<string, any>;
     const machines = useQuery(api.drives.listMachines) || [];
     const issueToken = useMutation(api.agentAuth.issueMachineToken);
     const revokeToken = useMutation(api.agentAuth.revokeMachineToken);
+    const removeMachine = useMutation(api.agentAuth.removeMachine);
     const [adding, setAdding] = React.useState(false);
     const [newName, setNewName] = React.useState("");
     const [issued, setIssued] = React.useState<{ token: string; machineName: string } | null>(null);
     const [busy, setBusy] = React.useState(false);
+    const [removal, setRemoval] = React.useState<{ machine: any; blockers?: MachineRemovalBlockers } | null>(null);
+    const [removeBusy, setRemoveBusy] = React.useState(false);
 
     const convexUrl = process.env.NEXT_PUBLIC_CONVEX_URL || "";
 
@@ -195,6 +198,28 @@ type ScreenProps = Record<string, any>;
         toast("Token revoked", "shield", "warn");
       } catch (err: any) {
         toast(err?.data || err?.message || "Could not revoke", "alert", "risk");
+      }
+    };
+
+    const onConfirmRemove = async () => {
+      if (removeBusy || !removal) return;
+      const machine = removal.machine;
+      setRemoveBusy(true);
+      try {
+        const result = await removeMachine({ machineId: machine._id });
+        if (result.removed) {
+          toast(`Removed ${result.machineName}`, "trash", "ok");
+          setRemoval(null);
+        } else {
+          setRemoval({ machine, blockers: result.blockers });
+        }
+      } catch (err: any) {
+        // The web app deploys before the backend; an older server has no removeMachine.
+        const missing = /Could not find public function/i.test(String(err?.message || ""));
+        toast(missing ? "Removing machines isn't available on this workspace's server yet." : err?.data || err?.message || "Could not remove machine", "alert", "risk");
+        setRemoval(null);
+      } finally {
+        setRemoveBusy(false);
       }
     };
 
@@ -228,11 +253,43 @@ type ScreenProps = Record<string, any>;
                 a.agentVersion && a.agentVersion !== "pending" && h("span", { className: "mono dim", style: { fontSize: 11 } }, "v" + a.agentVersion),
                 h(StatusBadge, { status: a.status }),
                 canManage && h("button", { className: "btn sm", title: "Re-issue a new connect token", onClick: () => onIssue(a.name) }, h(Icon, { name: "rotate", size: 13 }), "Token"),
-                canManage && a.authTokenHash && h("button", { className: "btn sm ghost icon", title: "Revoke token", onClick: () => onRevoke(a._id) }, h(Icon, { name: "lock", size: 14 }))));
+                canManage && a.authTokenHash && h("button", { className: "btn sm ghost icon", title: "Revoke token", onClick: () => onRevoke(a._id) }, h(Icon, { name: "lock", size: 14 })),
+                canManage && h("button", { className: "btn sm ghost icon", title: "Remove machine", "aria-label": `Remove ${a.name}`, onClick: () => setRemoval({ machine: a }) }, h(Icon, { name: "trash", size: 14 }))));
           })),
 
       // One-time token modal
-      issued && h(TokenModal, { issued, convexUrl, toast, onClose: () => setIssued(null) }));
+      issued && h(TokenModal, { issued, convexUrl, toast, onClose: () => setIssued(null) }),
+
+      // Remove-machine confirmation, or what still blocks removal
+      removal && h(RemoveMachineModal, { machine: removal.machine, blockers: removal.blockers, busy: removeBusy,
+        onConfirm: onConfirmRemove, onClose: () => { if (!removeBusy) setRemoval(null); } }));
+  }
+
+  type MachineRemovalBlockers = { drives: number; jobs: number; quarantined: number };
+
+  function RemoveMachineModal({ machine, blockers, busy, onConfirm, onClose }: ScreenProps) {
+    const p = { fontSize: 13, lineHeight: 1.55, margin: "0 0 10px" };
+    if (blockers) {
+      const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+      const lines = [
+        blockers.drives > 0 && [count(blockers.drives, "tracked drive", "tracked drives"), "Stop tracking them in Settings → Tracked Drives."],
+        blockers.jobs > 0 && [count(blockers.jobs, "unfinished file operation", "unfinished file operations"), "Keep the agent connected until they finish."],
+        blockers.quarantined > 0 && [count(blockers.quarantined, "quarantined file", "quarantined files"), "Restore or permanently delete them on the Quarantine page while the agent is connected."],
+      ].filter(Boolean) as string[][];
+      return h(Modal, { title: `Can't remove ${machine.name} yet`, subtitle: "These still depend on this machine.", icon: "alert", iconKind: "warn", onClose, width: 560,
+        footer: [h("button", { key: "close", className: "btn", onClick: onClose }, "Close")] },
+        h("ul", { style: { margin: "0 0 12px", paddingLeft: 18 } }, lines.map(([what, how]) =>
+          h("li", { key: what, style: { fontSize: 13, lineHeight: 1.55, marginBottom: 6 } }, h("b", { className: "hi" }, what), ". ", how))),
+        h("p", { className: "muted", style: { ...p, margin: 0 } }, "Order: finish file operations and quarantined files first. Then revoke this machine's token, because a connected agent adds a stopped drive back on its next sync. Then stop tracking its drives and remove the machine."));
+    }
+    return h(Modal, { title: `Remove ${machine.name}?`, subtitle: "This can't be undone. You can add a machine with the same name later.", icon: "trash", iconKind: "risk", onClose, width: 560,
+      footer: [
+        h("button", { key: "cancel", className: "btn ghost", disabled: busy, onClick: onClose }, "Cancel"),
+        h("button", { key: "remove", className: "btn danger", disabled: busy, onClick: onConfirm }, busy ? "Removing…" : "Remove machine"),
+      ] },
+      h("p", { style: p }, "DriveOS deletes this machine and its connect token. If its agent is still running, it is disconnected on its next request."),
+      h("p", { style: p }, "Files on the machine's disks are not touched. Scan history, job history and the audit log are kept."),
+      h("p", { style: { ...p, margin: 0 } }, "Queued scans, manifests and folder setups for this machine are cancelled. Projects created on it are kept but lose their machine link."));
   }
 
   function TokenModal({ issued, convexUrl, toast, onClose }: ScreenProps) {

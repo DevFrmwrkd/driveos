@@ -1,7 +1,11 @@
 import { v, ConvexError } from "convex/values";
 import { internalQuery, mutation } from "./_generated/server";
+import type { Doc } from "./_generated/dataModel";
 import { requireRole } from "./access";
 import { rateLimiter } from "./rateLimits";
+import { quarantineMachine } from "./jobUtils";
+
+const MACHINE_MANAGERS = ["admin", "producer", "editor", "assistant_editor"];
 
 // Per-machine agent tokens, scoped to the issuing member's tenant.
 //
@@ -116,5 +120,120 @@ export const revokeMachineToken = mutation({
     }
     await ctx.db.patch(id, { authTokenHash: undefined, status: "offline" });
     return { success: true };
+  },
+});
+
+// Jobs that have not reached completed, failed or cancelled.
+const OPEN_JOB_STATUSES = ["draft", "pending_approval", "approved", "queued", "running"];
+// Only these actions carry no quarantine, recommendation, cluster or file
+// state, so removing their machine may close them server-side. Every other
+// open job (quarantine, purge, restore, ...) blocks removal instead.
+const CANCEL_ON_REMOVE = new Set(["scan", "generate_manifest", "create_folder_structure"]);
+const ACTIVE_QUARANTINE = new Set(["quarantined", "pending_restore", "pending_purge"]);
+export const MACHINE_REMOVED_JOB_ERROR = "Cancelled because its machine was removed from DriveOS.";
+
+export type MachineRemovalBlockers = { drives: number; jobs: number; quarantined: number };
+
+// Tracked drives on this machine, including legacy unassigned drives whose
+// catalog was written by it.
+async function machineDriveCount(ctx: any, tenantId: string, machineId: string) {
+  const linked = await ctx.db.query("drives").withIndex("by_tenant_machine_volume_identity", (q: any) =>
+    q.eq("tenantId", tenantId).eq("machineId", machineId)).collect();
+  const unassigned = await ctx.db.query("drives").withIndex("by_tenant_machine_volume_identity", (q: any) =>
+    q.eq("tenantId", tenantId).eq("machineId", undefined)).collect();
+  let legacy = 0;
+  for (const drive of unassigned) {
+    const owned = await ctx.db.query("files").withIndex("by_drive_catalog_owner", (q: any) =>
+      q.eq("driveId", String(drive._id)).eq("tenantId", tenantId).eq("machineId", machineId)).first();
+    if (owned) legacy++;
+  }
+  return linked.length + legacy;
+}
+
+// Dashboard-only: delete a machine and, with its row, its token hash. Refuses
+// while drives, file operations or quarantined files still depend on the
+// machine, and reports what is left so the user can clear it first.
+export const removeMachine = mutation({
+  args: { machineId: v.string() },
+  handler: async (ctx, args): Promise<
+    | { removed: false; blockers: MachineRemovalBlockers }
+    | { removed: true; machineName: string; cancelledJobs: number; unlinkedProjects: number }
+  > => {
+    const member = await requireRole(ctx, MACHINE_MANAGERS);
+    const tenantId = member.tenantId;
+    // The same message for malformed, missing and foreign ids, so the
+    // mutation cannot be used to probe other tenants' machines.
+    const id = ctx.db.normalizeId("machines", args.machineId);
+    if (!id) throw new ConvexError("Unknown machine.");
+    const machine = await ctx.db.get(id);
+    if (!machine || machine.tenantId !== tenantId) throw new ConvexError("Unknown machine.");
+    const machineId = String(id);
+
+    const drives = await machineDriveCount(ctx, tenantId, machineId);
+
+    const cancellable: Doc<"cleanupJobs">[] = [];
+    let jobs = 0;
+    for (const status of OPEN_JOB_STATUSES) {
+      const open = await ctx.db.query("cleanupJobs").withIndex("by_tenant_machine_status", (q) =>
+        q.eq("tenantId", tenantId).eq("machineId", machineId).eq("status", status)).collect();
+      for (const job of open) {
+        if (CANCEL_ON_REMOVE.has(job.action)) cancellable.push(job);
+        else jobs++;
+      }
+    }
+
+    // The same tenant-wide read as cleanup.listQuarantine. Legacy items
+    // without a machineId resolve through their file; an item that resolves
+    // to no machine cannot belong to this one.
+    const items = await ctx.db.query("quarantineItems").withIndex("by_tenant", (q) => q.eq("tenantId", tenantId)).collect();
+    let quarantined = 0;
+    for (const item of items) {
+      if (!ACTIVE_QUARANTINE.has(item.status)) continue;
+      let owner: string | null = null;
+      try { owner = String(await quarantineMachine(ctx, item, tenantId)); } catch { owner = null; }
+      if (owner === machineId) quarantined++;
+    }
+
+    if (drives > 0 || jobs > 0 || quarantined > 0) {
+      return { removed: false, blockers: { drives, jobs, quarantined } };
+    }
+
+    const now = Date.now();
+    for (const job of cancellable) {
+      await ctx.db.patch(job._id, {
+        status: "cancelled",
+        pollBlocked: undefined,
+        pollBlockedReason: undefined,
+        updatedAt: now,
+        result: { ...(job.result ?? {}), error: MACHINE_REMOVED_JOB_ERROR },
+      });
+    }
+
+    // Projects created on this machine are kept; they lose only the link.
+    const projects = await ctx.db.query("projects").withIndex("by_tenant", (q) => q.eq("tenantId", tenantId)).collect();
+    let unlinkedProjects = 0;
+    for (const project of projects) {
+      if (project.machineId !== machineId) continue;
+      await ctx.db.patch(project._id, { machineId: undefined });
+      unlinkedProjects++;
+    }
+
+    // Deleting the row removes authTokenHash, so verifyMachineToken returns
+    // null and every agent request gets the same 401 as a revoked token.
+    await ctx.db.delete(id);
+
+    await ctx.db.insert("auditLogs", {
+      tenantId,
+      actorId: member.email,
+      machineId,
+      action: "machine_removed",
+      entityType: "machine",
+      entityId: machineId,
+      message: `Removed machine "${machine.name}".`,
+      metadata: { cancelledJobs: cancellable.length, unlinkedProjects },
+      createdAt: now,
+    });
+
+    return { removed: true, machineName: machine.name, cancelledJobs: cancellable.length, unlinkedProjects };
   },
 });
