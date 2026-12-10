@@ -412,18 +412,18 @@ test("the blocked dialog lists only remaining blockers with correct plurals and 
   const one = blocked({ drives: 1, jobs: 0, quarantined: 3 }), oneText = text(one);
   assert.equal(one.props.title, "Can't remove Editing-Bay-1 yet");
   assert.equal(one.props.iconKind, "warn");
-  assert.match(oneText, /1 tracked drive\. Stop tracking them in Settings → Tracked Drives\./);
+  assert.match(oneText, /1 tracked drive\. Stop tracking it in Settings → Tracked Drives\./);
   assert.match(oneText, /3 quarantined files\. Restore or permanently delete them on the Quarantine page while the agent is connected\./);
   assert.doesNotMatch(oneText, /unfinished file operation/);
   assert.match(oneText, /revoke this machine's token/);
   assert.deepEqual(plain(one.props.footer.map(text)), ["Close"]);
 
   const many = text(blocked({ drives: 2, jobs: 1, quarantined: 1 }));
-  assert.match(many, /2 tracked drives\./);
-  assert.match(many, /1 unfinished file operation\. Keep the agent connected/);
-  assert.match(many, /1 quarantined file\./);
+  assert.match(many, /2 tracked drives\. Stop tracking them in Settings → Tracked Drives\./);
+  assert.match(many, /1 unfinished file operation\. Keep the agent connected until it finishes\./);
+  assert.match(many, /1 quarantined file\. Restore or permanently delete it on the Quarantine page while the agent is connected\./);
   const jobsOnly = text(blocked({ drives: 0, jobs: 4, quarantined: 0 }));
-  assert.match(jobsOnly, /4 unfinished file operations\./);
+  assert.match(jobsOnly, /4 unfinished file operations\. Keep the agent connected until they finish\./);
   assert.doesNotMatch(jobsOnly, /tracked drive|quarantined file\b|quarantined files\./);
 });
 

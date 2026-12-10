@@ -270,11 +270,13 @@ type ScreenProps = Record<string, any>;
   function RemoveMachineModal({ machine, blockers, busy, onConfirm, onClose }: ScreenProps) {
     const p = { fontSize: 13, lineHeight: 1.55, margin: "0 0 10px" };
     if (blockers) {
-      const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+      const plural = (n: number, one: string, many: string) => (n === 1 ? one : many);
+      const count = (n: number, one: string, many: string) => `${n} ${plural(n, one, many)}`;
+      const { drives, jobs, quarantined } = blockers;
       const lines = [
-        blockers.drives > 0 && [count(blockers.drives, "tracked drive", "tracked drives"), "Stop tracking them in Settings → Tracked Drives."],
-        blockers.jobs > 0 && [count(blockers.jobs, "unfinished file operation", "unfinished file operations"), "Keep the agent connected until they finish."],
-        blockers.quarantined > 0 && [count(blockers.quarantined, "quarantined file", "quarantined files"), "Restore or permanently delete them on the Quarantine page while the agent is connected."],
+        drives > 0 && [count(drives, "tracked drive", "tracked drives"), `Stop tracking ${plural(drives, "it", "them")} in Settings → Tracked Drives.`],
+        jobs > 0 && [count(jobs, "unfinished file operation", "unfinished file operations"), `Keep the agent connected until ${plural(jobs, "it finishes", "they finish")}.`],
+        quarantined > 0 && [count(quarantined, "quarantined file", "quarantined files"), `Restore or permanently delete ${plural(quarantined, "it", "them")} on the Quarantine page while the agent is connected.`],
       ].filter(Boolean) as string[][];
       return h(Modal, { title: `Can't remove ${machine.name} yet`, subtitle: "These still depend on this machine.", icon: "alert", iconKind: "warn", onClose, width: 560,
         footer: [h("button", { key: "close", className: "btn", onClick: onClose }, "Close")] },
