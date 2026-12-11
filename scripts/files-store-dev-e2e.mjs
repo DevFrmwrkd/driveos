@@ -375,6 +375,19 @@ const prC = {
       step("1 cutover", cutover.ok ? "ok" : cutover.failures);
       if (!cutover.ok) return;
     } else step("1 cutover", "B is already on Turso");
+    // The purge (check 7) needs a recorded token reset that started after the
+    // switch. The switch schedules one; a workspace switched before resets
+    // were recorded gets one by hand.
+    const resetAfterSwitch = () => {
+      const db = convexRun("filesStore:status").databases.find(row => row.tenantId === B.tenantId);
+      return { ok: typeof db?.cutoverAt === "number" && (db?.lastRotationSuccess?.startedAt ?? -1) >= db.cutoverAt, last: db?.lastRotation ?? null };
+    };
+    let reset = resetAfterSwitch();
+    for (let i = 0; i < 12 && !reset.ok; i++) { await sleep(5000); reset = resetAfterSwitch(); }
+    if (!reset.ok) step("1 manual token reset", convexRun("filesStoreActions:rotateTenantCredentials", { tenantId: B.tenantId }).status);
+    reset = resetAfterSwitch();
+    step("1 token reset after the switch", reset.ok ? "yes" : { last: reset.last });
+    if (!reset.ok) return;
 
     // 2. Agent scan, then analysis.
     step("2 agent scan", scanCounts(agent(B, ["scan", "--path", B.media, "--full-hash"], urls)));

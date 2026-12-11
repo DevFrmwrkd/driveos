@@ -77,10 +77,12 @@ export const list = query({
       const projectId = ctx.db.normalizeId("projects", args.projectId);
       const project = projectId ? inTenant(await ctx.db.get(projectId), tenantId) : null;
       if (!project) return [];
-      return await ctx.db
+      const rows = await ctx.db
         .query("files")
         .withIndex("by_project_active", (q) => q.eq("projectId", args.projectId).eq("deletedAt", undefined))
         .take(limit);
+      // The index has no tenant: never list a row stamped with another tenant.
+      return rows.filter((file) => file.tenantId === undefined || file.tenantId === tenantId);
     }
     if (args.driveId) {
       const driveId = ctx.db.normalizeId("drives", args.driveId);

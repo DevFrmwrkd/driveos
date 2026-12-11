@@ -253,6 +253,7 @@ test("verify is INCONCLUSIVE when the mismatched drive had activity after verify
 test("measureWrites schema-compare builds the shipped v1 and v2 schemas side by side, reports each step and drops both tables", async t => {
   const s = setup();
   t.after(s.done);
+  t.after(withEnv({ CONVEX_CLOUD_URL: "http://127.0.0.1:3210" })); // measureWrites runs only on dev or a loopback backend
   assert.equal((await s.run("backfill")).status, "completed");
   const tenantId = s.catalog.alpha.tenant._id;
   const before = s.turso.query(s.dbName("alpha"), "SELECT * FROM files ORDER BY id");

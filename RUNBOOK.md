@@ -50,10 +50,19 @@ The data-access module is `packages/shared/src/filesStore/`: `pipeline.ts`
 | `TURSO_MAX_DATABASES` | no | operator | Cap on registry rows (default 25). |
 | `TURSO_AGENT_TOKEN_MINUTES` | no | operator | Agent token lifetime (`dual` only), default 60, clamped to 15–240. |
 | `DRIVEOS_ENABLE_SYNTHETIC_SEED` | no | operator | `1` on dev only, for `filesStoreDevSeed`. Never on prod. |
-| `FILES_STORE_PURGE_MIN_DAYS` | no | operator | Days a workspace must be on Turso before its purge (section 15): an integer 0–365, default 7; an invalid value means 7. On prod it is never below 7. Set `0` on dev only for the e2e run, then remove it. |
+| `FILES_STORE_PURGE_MIN_DAYS` | no | operator | Days a workspace must be on Turso before its purge (section 15): an integer 0–365, default 7; an invalid value means 7. Never below 7 outside dev and local (see below). Set `0` on dev only for the e2e run, then remove it. |
 
 Missing or invalid Turso settings make the store `not_configured`: agents get
 `mode: "convex"` and nothing is created.
+
+**Production safeguards apply everywhere except dev and local.** A purge
+minimum below 7 days, a real purge without `--backup-ref`,
+`filesStoreDevSeed` and `measureWrites` are allowed only when the backend's
+own `CONVEX_CLOUD_URL` names the dev deployment
+(`nautical-giraffe-891.convex.cloud`) or a loopback backend (`127.0.0.1`,
+`localhost`, `[::1]`). Every other deployment counts as production: prod,
+any other `*.convex.cloud` name, a custom domain, and a missing or unreadable
+URL (`isNonProdDeployment` in `convex/filesStoreConfig.ts`).
 
 **While any workspace is on Turso, never remove a `TURSO_*` variable or
 `FILES_STORE_TOKEN_KEY`.** A switched workspace stays in `turso` mode whatever
@@ -218,6 +227,26 @@ the generation changed while verify ran.
   `filesStoreActions:rotateTenantCredentials`, which also deletes the cached
   token. Rotation can affect the whole group outside AWS: other workspaces'
   agents get one 401 and fetch new credentials; the server re-mints.
+- Every reset that reaches Turso is recorded on the workspace's registry row:
+  `lastRotation` (the most recently started attempt: `startedAt`, taken just
+  before the Turso call, `finishedAt`, `status` `rotated` or `failed`,
+  `attempt`, sanitized `error`) and, separately, `lastRotationSuccess` (the
+  most recently started success). `node scripts/files-store-run.mjs status`
+  shows both per database. A failed reset retries 3 times (after 30, 60 and
+  90 seconds).
+- Reset one workspace's tokens by hand:
+
+  ```
+  node scripts/files-store-run.mjs rotate --tenants <id>
+  ```
+
+  Outside dev and local it needs `--allow-write <type:name>`, like every
+  command that changes data. Prints status, attempt, start time and any
+  error. Exit codes: 0 rotated, 1 failed (retries are scheduled), 3 not
+  configured or no database.
+- The purge (section 15, check 7) needs a successful reset that started at or
+  after the switch. **Workspaces switched before resets were recorded need
+  one manual `rotate` before their purge.**
 
 ## 9. The outbox (`turso` workspaces)
 
@@ -253,7 +282,7 @@ different order.
 
 ## 11. Measurement
 
-`filesStoreJobs:measureWrites` (dev only):
+`filesStoreJobs:measureWrites` (the dev deployment and loopback backends only; section 2):
 
 ```
 npx convex run filesStoreJobs:measureWrites '{"tenantId":"<id>","scenario":"schema-compare","rows":1000}'
@@ -295,6 +324,19 @@ step (insert, unchanged re-save, hash change, soft delete) and drops both.
   legacy) or else by its natural key ((drive, path) for files with a drive,
   (provider, providerFileId) for cloud files), so a retried page or a resumed
   run never inserts duplicates. File rows without a drive are inserted.
+- The copy skips a Turso row whose drive (files) or cloud connection (cloud
+  files) exists in Convex but is not this workspace's, before any match,
+  patch or insert and in dry runs too. Such a row is neither inserted nor used
+  to move one of the workspace's rows onto that drive. The run totals and the
+  CLI output count them (`skippedForeign`, `cloudSkippedForeign`); the
+  backfill after the reverse run sweeps them from Turso. Rows whose drive or
+  connection no longer exists are copied as before.
+- The copy then clears a row's project when that project is missing in Convex
+  or belongs to another workspace, before any match, patch or insert and in
+  dry runs too, so another workspace's project never lists the row. The row
+  itself is copied without the project. The run totals and the CLI output
+  count them (`clearedForeignProject`, `cloudClearedForeignProject`); the
+  backfill after the reverse run clears the project in Turso too.
 - **After a purge (section 15)** no restore is needed. The reverse run gives
   every row a new Convex id (Convex never reuses ids), remaps every active
   quarantine item and keep proof whose ids no longer resolve (looked up in
@@ -324,11 +366,19 @@ step (insert, unchanged re-save, hash change, soft delete) and drops both.
 5. `dual`, backfill (optionally `--skip` QA workspaces), verify until PASS.
 6. Switch single workspaces with `cutover` (`--allow-write prod:<name>`).
 7. Purge single workspaces (section 15), each at least 7 days after its
-   switch, only after the **security review of PR A + B + C** and a Convex
-   backup export whose name is passed as `--backup-ref`. Dry run first:
-   `node scripts/files-store-run.mjs purge --tenants <id> --confirm <name>:<id> --deployment prod:<name> --allow-write prod:<name> --dry-run`,
-   then the same command with `--backup-ref "<export name>"` instead of
-   `--dry-run`.
+   switch, only after the **security review of PR A + B + C**. For each
+   workspace, in this order:
+   1. `status`: the workspace's `lastRotationSuccess.startedAt` is at or after
+      its `cutoverAt`. If not (it was switched before resets were recorded),
+      run `node scripts/files-store-run.mjs rotate --tenants <id> --deployment prod:<name> --allow-write prod:<name>`
+      and check `status` again.
+   2. Dry run:
+      `node scripts/files-store-run.mjs purge --tenants <id> --confirm <name>:<id> --deployment prod:<name> --allow-write prod:<name> --dry-run`.
+   3. Take a Convex backup export, then confirm it exists (section 15,
+      "Before a real purge": open the prod backups page, find the export by
+      its exact name, check that it finished after the workspace's switch).
+   4. Only then the same purge command with `--backup-ref "<that exact name>"`
+      instead of `--dry-run`.
 
 ## 14. Dev cleanup
 
@@ -366,10 +416,26 @@ node scripts/files-store-run.mjs cancel --run <runId>
 Outside dev and local the command needs `--allow-write <type:name>` (even a
 dry run mints a Turso token), and a real run there also needs `--backup-ref`
 naming the Convex backup export taken just before (3–120 letters, digits,
-spaces or `: . _ / -`). Output: failures, totals and ids, never paths. Exit
+spaces or `: . _ / -`). "Dev and local" means the dev deployment or a loopback
+backend only (section 2). Output: failures, totals and ids, never paths. Exit
 codes: 0 purged or dry run PASS, 1 refused (checks or backup check), 3 failed.
 
-**Checks** (each failure is listed, nothing is written; the gate re-checks 1–6):
+**Before a real purge: confirm the backup export.** The purge only checks
+that `--backup-ref` is well formed; it cannot see the export. Outside dev and
+local, before every real run:
+
+1. Open the prod deployment in the Convex dashboard and go to its backups page
+   (Settings, Backup & Restore).
+2. Find the export by its exact name, the text you will pass as
+   `--backup-ref`.
+3. Check that it finished, and that it finished after the workspace switched
+   to Turso. `status` shows the switch as `cutoverAt` (milliseconds, UTC);
+   `node -e "console.log(new Date(<cutoverAt>).toString())"` prints it in
+   local time to compare with the dashboard.
+4. Only then pass that exact name as `--backup-ref`. If any step fails, take a
+   new export and start again at step 1.
+
+**Checks** (each failure is listed, nothing is written; the gate re-checks 1–7):
 
 1. Turso configured, `FILES_STORE_TOKEN_KEY` valid.
 2. The workspace is on Turso (otherwise only this failure is listed); its
@@ -378,9 +444,13 @@ codes: 0 purged or dry run PASS, 1 refused (checks or backup check), 3 failed.
 4. The outbox is empty, stuck changes included.
 5. No cleanup job approved, queued or running.
 6. On Turso for at least `FILES_STORE_PURGE_MIN_DAYS` days (default 7; never
-   below 7 on prod).
-7. `--confirm` names this deployment and the workspace.
-8. `--backup-ref` well-formed when given; required for a real run on prod.
+   below 7 outside dev and local).
+7. A database token reset that started at or after the switch has succeeded
+   (`lastRotationSuccess`, section 8), so no token from `dual` mode still
+   works. Fix with `files-store-run.mjs rotate --tenants <id>`.
+8. `--confirm` names this deployment and the workspace.
+9. `--backup-ref` well-formed when given; required for a real run outside dev
+   and local.
 
 **Phases** (a run keeps a lease, saves its position after every page and
 works in 4-minute slices):
@@ -393,7 +463,7 @@ works in 4-minute slices):
    nothing is deleted. Segments: rows stamped with the workspace (all
    `deletedAt` values), legacy file rows without a `tenantId` on its drives,
    cloud file rows stamped with it, legacy cloud rows on its connections.
-3. **gate**: re-checks 1–6, records `filesStoreDatabases.convexPurge`
+3. **gate**: re-checks 1–7, records `filesStoreDatabases.convexPurge`
    (run id, start, `backupRef`), sets `drives.tursoCatalogAt` on every drive
    that still has its own Convex rows (at most 2,000 drives), and records the
    gate time on the run. From here on rows are deleted.

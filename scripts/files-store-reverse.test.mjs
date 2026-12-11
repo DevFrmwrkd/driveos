@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import test from "node:test";
 import { root, withEnv } from "./lib/convex-harness.mjs";
 import { agent, DEPLOYMENT, jobRoute, media, openSession, setup, signIn, TURSO_MODE_ENV } from "./lib/turso-fixture.mjs";
-import { planDeployment } from "./files-store-run.mjs";
+import { planDeployment, printReverse, rotationSummary } from "./files-store-run.mjs";
 
 // The reverse run (PR B, D9) and the run script's production guard (§2.12).
 const { fileRowFromSql, canonicalFileRow } = createRequire(import.meta.url)(path.join(root, "packages/shared/dist/filesStore/index.js"));
@@ -175,6 +175,16 @@ test("the run script guard: dev and local run everything; other deployments only
   assert.equal(planDeployment("purge", { ...allow, dryRun: true }, prodEnv, nowhere).ok, true);
   assert.match(planDeployment("purge", allow, prodEnv, nowhere).error, /without --backup-ref/);
   assert.equal(planDeployment("purge", { ...allow, "backup-ref": "convex-export-2026-12-11" }, prodEnv, nowhere).ok, true);
+  // rotate changes data: it runs on dev and local, elsewhere only with --allow-write naming the deployment.
+  assert.equal(planDeployment("rotate", {}, dev, nowhere).ok, true);
+  assert.equal(planDeployment("rotate", {}, { CONVEX_SELF_HOSTED_URL: "http://127.0.0.1:3210" }, nowhere).ok, true);
+  assert.match(planDeployment("rotate", prod, prodEnv, nowhere).error, /Refusing rotate on prod:determined-anaconda-827: only status and backfill --dry-run/);
+  assert.match(planDeployment("rotate", { ...prod, "allow-write": "prod:other" }, prodEnv, nowhere).error, /--allow-write prod:determined-anaconda-827/);
+  assert.equal(planDeployment("rotate", allow, prodEnv, nowhere).ok, true);
+  assert.match(planDeployment("rotate", {}, { CONVEX_SELF_HOSTED_URL: "http://10.0.0.5:3210" }, nowhere).error, /only loopback/);
+  assert.deepEqual(rotationSummary({ status: "failed", attempt: 0, startedAt: Date.UTC(2026, 11, 11, 10), error: "PlatformError: x", retryScheduled: true }),
+    { status: "failed", attempt: 0, startedAt: "2026-12-11T10:00:00.000Z", retryScheduled: true, error: "PlatformError: x" });
+  assert.deepEqual(rotationSummary({ status: "no_database" }), { status: "no_database" });
   void withEnv;
 });
 
@@ -214,7 +224,7 @@ test("reverse after a purge: every row comes back once under a new id, quarantin
   await jobRoute(s, "updateJobStatus", "alpha", { jobId: job._id, status: "running", claimToken: CLAIM, keepCopyProtocol: 1 });
   await jobRoute(s, "updateJobStatus", "alpha", { jobId: job._id, status: "completed", claimToken: CLAIM, keepCopyProtocol: 1, result: {},
     quarantineFiles: [{ fileId: extra._id, originalPath: "D:/alpha/dup/extra.mov", quarantinePath: "D:/q/extra.mov", sizeBytes: 5_000_000 }] });
-  await s.drain({ only: ["catalogOutbox.drain"] });
+  await s.drain({ only: ["catalogOutbox.drain", "filesStoreActions.rotateTenantCredentials"] });
   const quarantined = s.store.rows("quarantineItems").at(-1);
   assert.deepEqual([quarantined.fileId, quarantined.keepCopyProof.fileId, quarantined.keepCopyProof.keepFileId], [extra._id, extra._id, keep._id]);
   // A Turso-period upload (a Turso id).
@@ -296,4 +306,171 @@ test("reverseApplyRows applied twice to the same page creates no duplicates", as
   assert.equal(rowsPerKey(s, "alpha").size, rows.length);
   assert.ok([...rowsPerKey(s, "alpha").values()].every(n => n === 1));
   await fs.cancelRun.handler(s.ctx, { runId: started.runId });
+});
+
+test("the reverse copy skips and counts Turso rows on another workspace's drive or connection, before update and insert, dry runs included; a gone drive is copied as before", async t => {
+  const s = setup();
+  t.after(s.done);
+  const alpha = s.tenantId("alpha"), beta = s.tenantId("beta");
+  const alphaDrive = s.catalog.alpha.drive, betaDrive = s.catalog.beta.drive;
+  const betaConnection = s.store.add("cloudConnections", { tenantId: beta, provider: "google_drive", accountEmail: "beta@driveos.test", status: "connected",
+    quotaBytesTotal: 1, quotaBytesUsed: 0, lastSyncAt: 0, createdAt: 1 });
+  const noWorkspaceDrive = s.store.add("drives", { label: "no workspace", volumeId: "vol-none", capacityBytes: 0, freeBytes: 0, usedBytes: 0,
+    mountPath: "E:/", tier: "hot", status: "offline", lastSeenAt: 1, firstSeenAt: 1 });
+  const goneDrive = s.store.add("drives", { tenantId: alpha, label: "gone", volumeId: "vol-gone", capacityBytes: 0, freeBytes: 0, usedBytes: 0,
+    mountPath: "F:/", tier: "hot", status: "offline", lastSeenAt: 1, firstSeenAt: 1 });
+  await s.store.db.delete(goneDrive._id);
+  await s.prepare();
+  assert.equal((await s.cutover()).ok, true);
+  const db = s.dbName("alpha");
+  const [template] = s.turso.query(db, "SELECT * FROM files WHERE drive_id = ? ORDER BY id LIMIT 1", alphaDrive._id);
+  const insertFile = (id, driveId, path) => {
+    const row = { ...template, id, drive_id: driveId, path };
+    const columns = Object.keys(row);
+    s.turso.run(db, `INSERT INTO files (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`, ...columns.map(column => row[column]));
+  };
+  // (1) One of alpha's own rows, moved onto beta's drive in Turso: the copy must not patch it there.
+  s.turso.run(db, "UPDATE files SET drive_id = ? WHERE id = ?", betaDrive._id, template.id);
+  // (2) Turso-created rows on beta's drive and on a drive of no workspace: the copy must not insert them.
+  insertFile(`t${"b".repeat(31)}`, betaDrive._id, "D:/beta/planted.mov");
+  insertFile(`t${"c".repeat(31)}`, noWorkspaceDrive._id, "E:/planted.mov");
+  // (3) A Turso-created row on a drive that no longer exists: copied as before.
+  insertFile(`t${"d".repeat(31)}`, goneDrive._id, "F:/kept.mov");
+  // (4) A cloud row on beta's connection.
+  s.turso.run(db, `INSERT INTO cloud_files (id, provider, provider_file_id, cloud_connection_id, name, path, parent_id, size_bytes, mime_type, md5_checksum,
+    modified_time, trashed, project_id, classification, metadata, synced_at) VALUES (?, 'google_drive', 'planted-cloud', ?, 'p.mov', '/p.mov', 'root', 1, 'video/mp4',
+    NULL, 1.5, 0, NULL, 'RAW', NULL, 1)`, `t${"e".repeat(31)}`, betaConnection._id);
+  const betaBefore = JSON.stringify([s.store.rows("files").filter(f => f.tenantId === beta), s.store.rows("cloudFiles").filter(c => c.tenantId === beta)]);
+  const alphaRowBefore = JSON.stringify(s.store.raw(template.id));
+
+  const expected = { skippedForeign: 3, cloudSkippedForeign: 1, inserted: 1, patched: 0, cloudInserted: 0, cloudPatched: 0 };
+  const pick = totals => Object.fromEntries(Object.keys(expected).map(key => [key, totals[key]]));
+  const dry = await finishReverseRun(s, (await runReverse(s, true)).runId);
+  assert.equal(dry.status, "completed", JSON.stringify(dry.error));
+  assert.deepEqual(pick(dry.totals), expected, "a dry run counts the same skips");
+  assert.equal(JSON.stringify(s.store.raw(template.id)), alphaRowBefore);
+
+  const real = await finishReverseRun(s, (await runReverse(s)).runId);
+  assert.equal(real.status, "completed", JSON.stringify(real.error));
+  assert.deepEqual(pick(real.totals), expected);
+  assert.equal(s.registry("alpha").primary, undefined, "the workspace is back in dual");
+  assert.equal(s.store.raw(template.id).driveId, alphaDrive._id, "alpha's row stays on alpha's drive");
+  assert.equal(JSON.stringify(s.store.raw(template.id)), alphaRowBefore);
+  const alphaFiles = s.store.rows("files").filter(f => f.tenantId === alpha);
+  assert.equal(alphaFiles.some(f => f.driveId === betaDrive._id || f.driveId === noWorkspaceDrive._id), false, "nothing of alpha's lands on another drive");
+  assert.equal(s.store.rows("files").some(f => f.path === "D:/beta/planted.mov" || f.path === "E:/planted.mov"), false);
+  assert.deepEqual(alphaFiles.filter(f => f.driveId === goneDrive._id).map(f => f.path), ["F:/kept.mov"], "a gone drive's row is copied as before");
+  assert.equal(s.store.rows("cloudFiles").some(c => c.providerFileId === "planted-cloud"), false);
+  assert.equal(JSON.stringify([s.store.rows("files").filter(f => f.tenantId === beta), s.store.rows("cloudFiles").filter(c => c.tenantId === beta)]), betaBefore,
+    "beta's rows are untouched");
+  // The CLI prints the totals (with both counts) and a line naming the skips.
+  const lines = [];
+  printReverse(real, (...parts) => lines.push(parts.join(" ")));
+  assert.match(lines[0], /^Reverse: .*"skippedForeign":3.*"cloudSkippedForeign":1/);
+  assert.equal(lines[1], "Skipped 3 file row(s) and 1 cloud row(s) on another workspace's drive or connection (not copied).");
+  const quiet = [];
+  printReverse({ dryRun: false, totals: { skippedForeign: 0, cloudSkippedForeign: 0 }, report: {} }, (...parts) => quiet.push(parts.join(" ")));
+  assert.equal(quiet.length, 1);
+  // The backfill after the reverse run sweeps the skipped rows from Turso.
+  const backfill = await s.run("backfill", { tenants: [alpha] });
+  assert.equal(backfill.status, "completed", JSON.stringify(backfill.error));
+  assert.deepEqual(s.turso.query(db, "SELECT id FROM files WHERE drive_id IN (?, ?)", betaDrive._id, noWorkspaceDrive._id), []);
+  assert.deepEqual(s.turso.query(db, "SELECT id FROM cloud_files WHERE cloud_connection_id = ?", betaConnection._id), []);
+});
+
+test("the reverse copy clears a project that is missing or another workspace's, before update and insert, dry runs included; beta's project lists none of alpha's rows", async t => {
+  // Security regression (PR #88 re-audit): an agent holding alpha's Turso token could name beta's project on alpha's rows,
+  // and the reverse copy wrote that projectId into Convex, so beta's files.list({ projectId }) showed alpha's files.
+  const s = setup();
+  t.after(s.done);
+  const alpha = s.tenantId("alpha"), beta = s.tenantId("beta");
+  const alphaDrive = s.catalog.alpha.drive;
+  const [renamed, pointedOnly, ownLinked] = s.catalog.alpha.files;
+  const project = (tenantId, slug) => s.store.add("projects", { tenantId, name: slug, client: "client", slug, ownerId: "x", status: "active", tier: "hot", createdAt: 1 });
+  const betaProject = project(beta, "beta-private"), alphaProject = project(alpha, "alpha-own"), goneProject = project(alpha, "alpha-gone");
+  await s.store.db.delete(goneProject._id);
+  const alphaConnection = s.store.add("cloudConnections", { tenantId: alpha, provider: "google_drive", accountEmail: "alpha@driveos.test", status: "connected",
+    quotaBytesTotal: 1, quotaBytesUsed: 0, lastSyncAt: 0, createdAt: 1 });
+  await s.prepare();
+  assert.equal((await s.cutover()).ok, true);
+  const db = s.dbName("alpha");
+  const [template] = s.turso.query(db, "SELECT * FROM files WHERE id = ?", renamed._id);
+  const insertFile = (id, path, projectId) => {
+    const row = { ...template, id, drive_id: alphaDrive._id, path, name: path.split("/").pop(), project_id: projectId };
+    const columns = Object.keys(row);
+    s.turso.run(db, `INSERT INTO files (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`, ...columns.map(column => row[column]));
+  };
+  const insertCloud = (id, providerFileId, projectId) => s.turso.run(db, `INSERT INTO cloud_files (id, provider, provider_file_id, cloud_connection_id, name, path,
+    parent_id, size_bytes, mime_type, md5_checksum, modified_time, trashed, project_id, classification, metadata, synced_at) VALUES (?, 'google_drive', ?, ?, 'c.mov',
+    '/c.mov', 'root', 1, 'video/mp4', NULL, 1.5, 0, ?, 'RAW', NULL, 1)`, id, providerFileId, alphaConnection._id, projectId);
+  // Patch path: alpha's rows re-pointed at beta's project, one with another change (patched) and one without (nothing else to write).
+  s.turso.run(db, "UPDATE files SET project_id = ?, name = 'renamed.mov' WHERE id = ?", betaProject._id, renamed._id);
+  s.turso.run(db, "UPDATE files SET project_id = ? WHERE id = ?", betaProject._id, pointedOnly._id);
+  // Control: a row linked to alpha's own project keeps the link.
+  s.turso.run(db, "UPDATE files SET project_id = ? WHERE id = ?", alphaProject._id, ownLinked._id);
+  // Insert path: Turso-created rows on alpha's own drive naming beta's project, a malformed id and a deleted project.
+  insertFile(`t${"f".repeat(31)}`, "D:/alpha/planted-into-beta-project.mov", betaProject._id);
+  insertFile(`t${"g".repeat(31)}`, "D:/alpha/malformed-project.mov", "not-a-project");
+  insertFile(`t${"h".repeat(31)}`, "D:/alpha/gone-project.mov", goneProject._id);
+  // Cloud rows on alpha's own connection: beta's project is cleared, alpha's is kept.
+  insertCloud(`t${"i".repeat(31)}`, "cloud-beta-project", betaProject._id);
+  insertCloud(`t${"j".repeat(31)}`, "cloud-alpha-project", alphaProject._id);
+  const convexBefore = JSON.stringify([s.store.rows("files"), s.store.rows("cloudFiles")]);
+  const pointedOnlyBefore = JSON.stringify(s.store.raw(pointedOnly._id));
+
+  const dry = await finishReverseRun(s, (await runReverse(s, true)).runId);
+  assert.equal(dry.status, "completed", JSON.stringify(dry.error));
+  assert.equal(JSON.stringify([s.store.rows("files"), s.store.rows("cloudFiles")]), convexBefore, "a dry run writes nothing");
+  const real = await finishReverseRun(s, (await runReverse(s)).runId);
+  assert.equal(real.status, "completed", JSON.stringify(real.error));
+  const foreign = new Set([betaProject._id, goneProject._id, "not-a-project"]);
+  assert.deepEqual([...s.store.rows("files"), ...s.store.rows("cloudFiles")].filter(row => foreign.has(row.projectId)).map(row => row.path), [],
+    "no Convex row names beta's project, a deleted project or a malformed one");
+  signIn(s, "beta", "viewer");
+  assert.deepEqual((await s.m("files").list.handler(s.ctx, { projectId: betaProject._id })).map(f => f.path), [], "beta's project lists none of alpha's rows");
+
+  // unchanged: the re-pointed row with nothing else to write, plus the seed row this test leaves alone.
+  const expected = { clearedForeignProject: 5, cloudClearedForeignProject: 1, patched: 2, unchanged: 2, inserted: 3, cloudInserted: 2, skippedForeign: 0 };
+  const pick = totals => Object.fromEntries(Object.keys(expected).map(key => [key, totals[key]]));
+  assert.deepEqual(pick(dry.totals), expected, "a dry run counts the same clears");
+  assert.deepEqual(pick(real.totals), expected);
+  assert.equal(s.registry("alpha").primary, undefined, "the workspace is back in dual");
+  assert.deepEqual([s.store.raw(renamed._id).name, s.store.raw(renamed._id).projectId], ["renamed.mov", undefined], "the patch keeps the other changes, without the project");
+  assert.equal(JSON.stringify(s.store.raw(pointedOnly._id)), pointedOnlyBefore, "nothing else changed: no write");
+  assert.equal(s.store.raw(ownLinked._id).projectId, alphaProject._id, "alpha's own project is kept");
+  const alphaFile = path => s.store.rows("files").find(f => f.tenantId === alpha && f.path === path);
+  for (const path of ["D:/alpha/planted-into-beta-project.mov", "D:/alpha/malformed-project.mov", "D:/alpha/gone-project.mov"])
+    assert.deepEqual([Boolean(alphaFile(path)), alphaFile(path)?.projectId], [true, undefined], `${path} is copied without the project`);
+  const cloud = providerFileId => s.store.rows("cloudFiles").find(c => c.tenantId === alpha && c.providerFileId === providerFileId);
+  assert.deepEqual([cloud("cloud-beta-project")?.projectId, cloud("cloud-alpha-project")?.projectId], [undefined, alphaProject._id]);
+  signIn(s, "alpha", "viewer");
+  assert.deepEqual((await s.m("files").list.handler(s.ctx, { projectId: alphaProject._id })).map(f => f.path), [ownLinked.path]);
+  // The CLI prints both counts and a line naming the clears.
+  const lines = [];
+  printReverse(real, (...parts) => lines.push(parts.join(" ")));
+  assert.match(lines[0], /^Reverse: .*"clearedForeignProject":5.*"cloudClearedForeignProject":1/);
+  assert.equal(lines[1], "Cleared the project on 5 file row(s) and 1 cloud row(s) whose project is missing or another workspace's (copied without it).");
+  // The backfill after the reverse run clears the projects in Turso too; verify passes.
+  const backfill = await s.run("backfill", { tenants: [alpha] });
+  assert.equal(backfill.status, "completed", JSON.stringify(backfill.error));
+  const ids = [...foreign];
+  assert.deepEqual(s.turso.query(db, `SELECT id FROM files WHERE project_id IN (${ids.map(() => "?").join(", ")})`, ...ids), []);
+  assert.deepEqual(s.turso.query(db, `SELECT id FROM cloud_files WHERE project_id IN (${ids.map(() => "?").join(", ")})`, ...ids), []);
+  const verify = await s.run("verify", { tenants: [alpha] });
+  assert.equal(verify.report.verdict, "PASS", JSON.stringify(verify.report.tenants[alpha]));
+});
+
+test("files.list for a project never lists a row stamped with another workspace; the project's own and legacy rows stay listed", async t => {
+  const s = setup();
+  t.after(s.done);
+  const alpha = s.tenantId("alpha"), beta = s.tenantId("beta");
+  const betaProject = s.store.add("projects", { tenantId: beta, name: "Beta", client: "client", slug: "beta", ownerId: "x", status: "active", tier: "hot", createdAt: 1 });
+  const [alphaFile] = s.catalog.alpha.files, [betaFile, legacyFile] = s.catalog.beta.files;
+  await s.store.db.patch(alphaFile._id, { projectId: betaProject._id });
+  await s.store.db.patch(betaFile._id, { projectId: betaProject._id });
+  await s.store.db.patch(legacyFile._id, { projectId: betaProject._id, tenantId: undefined });
+  signIn(s, "beta", "viewer");
+  const listed = await s.m("files").list.handler(s.ctx, { projectId: betaProject._id });
+  assert.deepEqual(listed.map(f => f.path).sort(), [betaFile.path, legacyFile.path].sort());
+  assert.equal(listed.some(f => f.tenantId === alpha), false);
 });

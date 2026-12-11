@@ -9,6 +9,7 @@
 //   node scripts/files-store-run.mjs cutover --tenants <id> --confirm <deployment>:<tenantId>
 //   node scripts/files-store-run.mjs reverse --tenants <id> --confirm <deployment>:<tenantId> [--dry-run]
 //   node scripts/files-store-run.mjs purge --tenants <id> --confirm <deployment>:<tenantId> [--dry-run] [--backup-ref <text>]
+//   node scripts/files-store-run.mjs rotate --tenants <id>
 //
 // Every command also takes --deployment <type:name> (e.g. prod:determined-anaconda-827;
 // "prod" adds --prod to every convex run) and refuses when the backend's own
@@ -22,10 +23,13 @@
 // `purge` (PR C) is never read-only (even its dry run mints a Turso token), so
 // outside dev and local it needs --allow-write, and a real purge there also
 // needs --backup-ref naming the Convex backup export taken first.
+// `rotate` resets one workspace database's tokens now and records the attempt
+// (a purge needs a successful reset that started after the switch); outside
+// dev and local it needs --allow-write.
 //
-// Exit codes: 0 PASS / completed / purged, 1 FAIL / completed with issues /
-// refused (a purge whose checks or backup check refused), 2 INCONCLUSIVE,
-// 3 precondition or error.
+// Exit codes: 0 PASS / completed / purged / rotated, 1 FAIL / completed with
+// issues / refused (a purge whose checks or backup check refused) / rotation
+// failed (retries are scheduled), 2 INCONCLUSIVE, 3 precondition or error.
 //
 // Prints ids and counts only, never file paths, tokens or environment values.
 import fs from "node:fs";
@@ -130,6 +134,22 @@ function printPurge(status) {
     drainCalls: status.totals?.drainCalls ?? 0, markedDrives: status.totals?.markedDrives ?? 0, ...(report.leftovers ? { analysisLeftovers: report.leftovers } : {}) }));
   if (report.unexplainedIds?.length || report.mismatchIds?.length || report.removedDriveIds?.length)
     console.log("Ids:", JSON.stringify({ unexplained: report.unexplainedIds, mismatch: report.mismatchIds, removedDrive: report.removedDriveIds }));
+}
+
+/** What `rotate` prints: status, attempt, start time, retry, and the sanitized error. */
+export function rotationSummary(result) {
+  return { status: result?.status ?? "unknown", ...(result?.attempt !== undefined ? { attempt: result.attempt } : {}),
+    ...(result?.startedAt !== undefined ? { startedAt: new Date(result.startedAt).toISOString() } : {}),
+    ...(result?.retryScheduled !== undefined ? { retryScheduled: result.retryScheduled } : {}), ...(result?.error ? { error: result.error } : {}) };
+}
+
+export function printReverse(status, log = console.log) {
+  const t = status.totals ?? {};
+  log("Reverse:", JSON.stringify({ dryRun: status.dryRun, ...t, status: status.report?.status ?? null }));
+  const skipped = (t.skippedForeign ?? 0) + (t.cloudSkippedForeign ?? 0);
+  if (skipped) log(`Skipped ${t.skippedForeign ?? 0} file row(s) and ${t.cloudSkippedForeign ?? 0} cloud row(s) on another workspace's drive or connection (not copied).`);
+  const cleared = (t.clearedForeignProject ?? 0) + (t.cloudClearedForeignProject ?? 0);
+  if (cleared) log(`Cleared the project on ${t.clearedForeignProject ?? 0} file row(s) and ${t.cloudClearedForeignProject ?? 0} cloud row(s) whose project is missing or another workspace's (copied without it).`);
 }
 
 function exitFor(status) {
@@ -249,14 +269,24 @@ async function main() {
       return 1;
     }
     runId = started.runId;
+  } else if (command === "rotate") {
+    // Resets ONE workspace database's tokens now (RUNBOOK.md section 8).
+    const tenants = list(options.tenants) ?? [];
+    if (tenants.length !== 1) {
+      console.error("Usage: node scripts/files-store-run.mjs rotate --tenants <id>");
+      return 3;
+    }
+    const result = convexRun("filesStoreActions:rotateTenantCredentials", { tenantId: tenants[0] }, options);
+    console.log("Rotation:", JSON.stringify(rotationSummary(result)));
+    return result?.status === "rotated" ? 0 : result?.status === "failed" ? 1 : 3;
   } else {
-    console.error("Usage: node scripts/files-store-run.mjs <status|backfill|verify|resume|cancel|cutover|reverse|purge> [options]");
+    console.error("Usage: node scripts/files-store-run.mjs <status|backfill|verify|resume|cancel|cutover|reverse|purge|rotate> [options]");
     return 3;
   }
   console.log(`Run ${runId} started.`);
   const status = await follow(runId, options);
   if (status.kind === "backfill") printBackfill(status);
-  else if (status.kind === "reverse") console.log("Reverse:", JSON.stringify({ dryRun: status.dryRun, ...status.totals, status: status.report?.status ?? null }));
+  else if (status.kind === "reverse") printReverse(status);
   else if (status.kind === "purge") printPurge(status);
   else printVerify(status);
   return exitFor(status);

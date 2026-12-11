@@ -35,6 +35,10 @@ export const migrateAll = internalAction({
 
 const ROTATE_RETRIES = 3;
 
+// Resets the workspace database's tokens (every token minted before the
+// Turso call stops working) and records the attempt on its registry row
+// (filesStore:recordRotation). A failure retries up to 3 times, 30 s apart
+// and growing. Also run by hand: files-store-run.mjs rotate.
 export const rotateTenantCredentials = internalAction({
   args: { tenantId: v.string(), attempt: v.optional(v.number()) },
   handler: async (ctx, args): Promise<any> => {
@@ -44,15 +48,22 @@ export const rotateTenantCredentials = internalAction({
     if (!row?.hostname) return { status: "no_database" };
     // The server's cached token dies with the rotation too; drop it first.
     await ctx.runMutation(internal.filesStoreTokens.deleteCachedTokens, { tenantId: args.tenantId });
+    const attempt = args.attempt ?? 0;
+    // Taken before the Turso call: the purge counts a reset only if it started after the switch.
+    const startedAt = Date.now();
+    let error: string | undefined;
     try {
       await platformFor(loaded.config).rotateTokens(row.dbName);
-      return { status: "rotated" };
-    } catch (error) {
-      const attempt = args.attempt ?? 0;
-      if (attempt < ROTATE_RETRIES)
-        await ctx.scheduler.runAfter((attempt + 1) * 30_000, internal.filesStoreActions.rotateTenantCredentials, { tenantId: args.tenantId, attempt: attempt + 1 });
-      return { status: "failed", attempt, error: safeError(error, [loaded.config.apiToken]) };
+    } catch (caught) {
+      error = safeError(caught, [loaded.config.apiToken]);
     }
+    await ctx.runMutation(internal.filesStore.recordRotation, { tenantId: args.tenantId, dbName: row.dbName, startedAt, finishedAt: Date.now(), attempt,
+      ...(error !== undefined ? { error } : {}) });
+    if (error === undefined) return { status: "rotated", attempt, startedAt };
+    const retry = attempt < ROTATE_RETRIES;
+    if (retry)
+      await ctx.scheduler.runAfter((attempt + 1) * 30_000, internal.filesStoreActions.rotateTenantCredentials, { tenantId: args.tenantId, attempt: attempt + 1 });
+    return { status: "failed", attempt, startedAt, error, retryScheduled: retry };
   },
 });
 

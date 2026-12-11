@@ -1,18 +1,19 @@
 import { ConvexError, v } from "convex/values";
 import { internalMutation } from "./_generated/server";
 import { markFilesMirrorDirty, refuseTursoWorkspace } from "./filesBackend";
-import { PROD_DEPLOYMENT } from "./filesStoreConfig";
+import { isNonProdDeployment } from "./filesStoreConfig";
 
 // Synthetic catalog rows for the dev-only Turso run (RUNBOOK.md, PR A). Every
 // row lives under /driveos-synthetic/ and carries metadata.synthetic = true.
-// Guarded twice: DRIVEOS_ENABLE_SYNTHETIC_SEED=1 and never the prod deployment.
+// Guarded twice: DRIVEOS_ENABLE_SYNTHETIC_SEED=1, and only on the dev deployment
+// or a loopback backend (any other or unknown deployment counts as production).
 
 const ROOT = "/driveos-synthetic";
 const CONFLICT_PATH = `${ROOT}/conflict/pair.mov`;
 
 function assertDevSeedAllowed() {
   if (process.env.DRIVEOS_ENABLE_SYNTHETIC_SEED !== "1") throw new ConvexError("Synthetic seeding is disabled on this deployment.");
-  if ((process.env.CONVEX_CLOUD_URL ?? "").includes(PROD_DEPLOYMENT)) throw new ConvexError("Synthetic seeding never runs on production.");
+  if (!isNonProdDeployment()) throw new ConvexError("Synthetic seeding never runs on production (only on the dev deployment or a loopback backend).");
 }
 
 const isSynthetic = (doc: any) => typeof doc.path === "string" && doc.path.startsWith(`${ROOT}/`) && doc.metadata?.synthetic === true;
