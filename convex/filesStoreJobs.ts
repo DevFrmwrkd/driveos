@@ -7,9 +7,10 @@ import { filesStoreConfig, safeError, type FilesStoreConfig } from "./filesStore
 import { databaseClient, platformFor, provisionTenantDatabase } from "./filesStoreProvision";
 import { FilesStoreError, type PipelineClient, type StmtResult } from "../packages/shared/src/filesStore/pipeline";
 import {
-  canonicalCloudFileRow, canonicalFileRow, cloudFileRowFromSql, differingFields, DUPLICATE_GROUPS_SQL, duplicateGroupsOf, fileRowFromSql,
+  canonicalCloudFileRow, canonicalFileRow, cloudFileRowFromSql, differingFields, DUPLICATE_GROUPS_SQL, duplicateGroupsOf, FILE_COLUMNS, fileRowFromSql,
   upsertCloudFileRowsStatements, upsertFileRowsStatements, validateCloudFileRow, validateFileRow, type CloudFileRow, type DuplicateGroup, type FileRow,
 } from "../packages/shared/src/filesStore/rows";
+import { MIGRATIONS } from "../packages/shared/src/filesStore/migrations.generated";
 
 // Backfill (= reconcile) and verify workers for the per-workspace Turso file
 // store, plus the rows-written measurement. Every worker holds a run lease,
@@ -759,21 +760,88 @@ function measureRow(i: number, patch: Partial<FileRow> = {}): FileRow {
   };
 }
 
+// Builds the v1 (0001: rowid table, TEXT primary key, 5 indexes) and v2 (0002:
+// WITHOUT ROWID, 4 indexes) files DDL under another table name, taken from the
+// embedded migrations so the measurement uses exactly the shipped schema.
+export function measureTableStatements(table: "measure_v1" | "measure_v2"): string[] {
+  const version = table === "measure_v1" ? 1 : 2;
+  const migration = MIGRATIONS.find(m => m.version === version)!;
+  const create = migration.statements.find(sql => /^CREATE TABLE (IF NOT EXISTS )?files(_v2)? \(/.test(sql))!;
+  const indexes = migration.statements.filter(sql => /^CREATE (UNIQUE )?INDEX (IF NOT EXISTS )?files_\w+ ON files\(/.test(sql));
+  return [
+    create.replace(/^CREATE TABLE (IF NOT EXISTS )?files(_v2)? \(/, `CREATE TABLE ${table} (`),
+    ...indexes.map(sql => sql.replace(/INDEX (IF NOT EXISTS )?files_(\w+) ON files\(/, `INDEX ${table}_$2 ON ${table}(`)),
+  ];
+}
+
+async function schemaCompare(client: PipelineClient, count: number) {
+  const tables = ["measure_v1", "measure_v2"] as const;
+  const drop = tables.map(table => ({ sql: `DROP TABLE IF EXISTS ${table}` }));
+  await client.execute(drop);
+  const out: Record<string, any> = {};
+  try {
+    for (const table of tables) {
+      await client.execute(measureTableStatements(table).map(sql => ({ sql })));
+      const columns = FILE_COLUMNS.join(",");
+      const rows = Array.from({ length: count }, (_, i) => measureRow(i, { syncedAt: 1 }));
+      const ids = rows.map(row => row.id);
+      const byIds = (sql: string, args: (string | number | null)[] = []) => {
+        const stmts = [];
+        for (let i = 0; i < ids.length; i += 200) {
+          const chunk = ids.slice(i, i + 200);
+          stmts.push({ sql: `${sql} WHERE id IN (${chunk.map(() => "?").join(",")})`, args: [...args, ...chunk] });
+        }
+        return stmts;
+      };
+      const insert = upsertFileRowsStatements(rows).map(stmt => ({ ...stmt, sql: stmt.sql.replace(/^INSERT INTO files /, `INSERT INTO ${table} `)
+        .replace(/ON CONFLICT\(id\)[\s\S]*$/, "") }));
+      // The PR A upsert fence on an unchanged row: must write nothing.
+      const resave = upsertFileRowsStatements(rows.map(row => ({ ...row, syncedAt: 2 }))).map(stmt => ({ ...stmt,
+        sql: stmt.sql.replace(/^INSERT INTO files /, `INSERT INTO ${table} `).replace(/\bfiles\./g, `${table}.`) }));
+      // Order matters: the unchanged re-save runs while rows still equal the inserted ones.
+      const steps: [string, { sql: string; args?: any[] }[]][] = [
+        ["insert", insert],
+        ["resaveUnchanged", resave],
+        ["hashChange", byIds(`UPDATE ${table} SET full_hash = 'mf' || id, observation_revision = observation_revision + 1`)],
+        ["softDelete", byIds(`UPDATE ${table} SET deleted_at = ?, observation_revision = observation_revision + 1`, [1_700_000_100_000])],
+      ];
+      const result: Record<string, any> = { columns: columns.split(",").length, indexes: measureTableStatements(table).length - 1 };
+      for (const [name, statements] of steps) {
+        const results = await client.execute(statements);
+        const rowsWritten = results.reduce((n, r) => n + (r.rowsWritten ?? 0), 0);
+        result[name] = { statements: statements.length, affected: results.reduce((n, r) => n + r.affectedRowCount, 0), rowsWritten,
+          perRow: Math.round((rowsWritten / count) * 100) / 100 };
+      }
+      out[table] = result;
+    }
+  } finally {
+    await client.execute(drop);
+  }
+  return out;
+}
+
 // One scenario per call (an action may run 10 minutes). The e2e driver runs
 // cleanup, insert, reupsert, update, delete, cleanup in order and reads the
-// Turso usage API before and after each.
+// Turso usage API before and after each. "schema-compare" creates the v1 and
+// v2 files schemas as measure_v1 / measure_v2, writes the same rows to both,
+// reports rows written per statement kind, and drops both tables.
 export const measureWrites = internalAction({
-  args: { tenantId: v.string(), scenario: v.union(v.literal("insert"), v.literal("reupsert"), v.literal("update"), v.literal("delete"), v.literal("cleanup"), v.literal("usage")),
+  args: { tenantId: v.string(), scenario: v.union(v.literal("insert"), v.literal("reupsert"), v.literal("update"), v.literal("delete"), v.literal("cleanup"), v.literal("usage"),
+    v.literal("schema-compare")),
     rows: v.optional(v.number()) },
   handler: async (ctx, args): Promise<any> => {
     const config = requireConfig();
     if ((process.env.CONVEX_CLOUD_URL ?? "").includes("determined-anaconda-827")) throw new Error("measureWrites is dev-only.");
     const db: any = await ctx.runQuery(internal.filesStore.tenantDatabase, { tenantId: args.tenantId });
-    if (!db?.ready || !db.hostname) throw new Error("The workspace database is not ready.");
+    if (!db?.hostname || (args.scenario !== "schema-compare" && !db?.ready)) throw new Error("The workspace database is not ready.");
     const count = Math.min(5000, Math.max(1, Math.floor(args.rows ?? 1000)));
     const usage = async (): Promise<{ rowsRead: number; rowsWritten: number; storageBytes: number }> => await platformFor(config).usage(db.dbName);
     if (args.scenario === "usage") return { usage: await usage() };
     const { client, token } = await databaseClient(config, { dbName: db.dbName, hostname: db.hostname });
+    if (args.scenario === "schema-compare") {
+      try { return { scenario: args.scenario, rows: count, ...(await schemaCompare(client, count)) }; }
+      catch (error) { throw new Error(safeError(error, [config.apiToken, token])); }
+    }
     try {
       let statements;
       if (args.scenario === "cleanup") statements = [{ sql: "DELETE FROM files WHERE drive_id = ?", args: [MEASURE_DRIVE] }];

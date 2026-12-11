@@ -41,11 +41,10 @@ test("migrations apply twice, keep the same schema and create the required index
   const db = turso.standalone("driveos-test-m");
   const client = createPipelineClient({ url: db.url, token: db.token, fetch: turso.fetch });
   const first = await applyMigrations(client, 1);
-  assert.deepEqual(first, { applied: [1], version: LATEST_SCHEMA_VERSION });
+  assert.deepEqual(first, { applied: [1, 2], version: LATEST_SCHEMA_VERSION });
+  assert.equal(LATEST_SCHEMA_VERSION, 2);
   const master = () => db.sqlite.prepare("SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all();
   const before = master();
-  // Re-running every statement directly must also succeed (the re-runnable rule).
-  for (const migration of MIGRATIONS) await client.execute(migration.statements.map(sql => ({ sql })));
   const second = await applyMigrations(client, 2);
   assert.deepEqual(second, { applied: [], version: LATEST_SCHEMA_VERSION });
   assert.deepEqual(master(), before);
@@ -54,10 +53,33 @@ test("migrations apply twice, keep the same schema and create the required index
   assert.match(indexes.files_full_hash, /files\(full_hash\)/);
   assert.match(indexes.files_quick_hash_size, /files\(quick_hash, size_bytes\)/);
   assert.match(indexes.files_project, /files\(project_id\)/);
-  assert.match(indexes.files_classification, /files\(classification\)/);
+  assert.equal(indexes.files_classification, undefined, "v2 drops the unused classification index");
   assert.match(indexes.cloud_files_provider_file, /CREATE UNIQUE INDEX .*cloud_files\(provider, provider_file_id\)/);
-  assert.equal(Object.keys(indexes).filter(name => name.startsWith("files_")).length, 5, "keep the files index list minimal");
-  assert.deepEqual(db.sqlite.prepare("SELECT version, name FROM schema_migrations").all().map(row => ({ ...row })), [{ version: 1, name: "0001_init" }]);
+  assert.equal(Object.keys(indexes).filter(name => name.startsWith("files_")).length, 4, "keep the files index list minimal");
+  const filesSql = db.sqlite.prepare("SELECT sql FROM sqlite_master WHERE name = 'files'").get().sql;
+  assert.match(filesSql, /WITHOUT ROWID\s*$/);
+  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name LIKE 'sqlite_autoindex_files%'").get().n, 0,
+    "a WITHOUT ROWID table needs no separate primary-key index");
+  assert.deepEqual(db.sqlite.prepare("SELECT id, generation FROM catalog_state").all().map(row => ({ ...row })), [{ id: 1, generation: 0 }]);
+  assert.deepEqual(db.sqlite.prepare("SELECT version, name FROM schema_migrations ORDER BY version").all().map(row => ({ ...row })),
+    [{ version: 1, name: "0001_init" }, { version: 2, name: "0002_without_rowid" }]);
+});
+
+test("every statement of a non-transactional migration can be re-run; transactional ones are marked by their first line", async () => {
+  assert.deepEqual(MIGRATIONS.map(m => [m.version, Boolean(m.transactional)]), [[1, false], [2, true]]);
+  const turso = createFakeTurso();
+  const db = turso.standalone("driveos-test-rerun");
+  const client = createPipelineClient({ url: db.url, token: db.token, fetch: turso.fetch });
+  const v1 = MIGRATIONS.filter(m => m.version === 1);
+  await applyMigrations(client, 1, v1);
+  const master = () => db.sqlite.prepare("SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all();
+  const before = master();
+  for (const migration of v1) await client.execute(migration.statements.map(sql => ({ sql })));
+  assert.deepEqual(master(), before);
+  for (const migration of readMigrations()) {
+    const firstLine = fs.readFileSync(path.join(root, "packages/shared/src/filesStore/migrations", `${migration.name}.sql`), "utf8").split("\n", 1)[0].trim();
+    assert.equal(Boolean(migration.transactional), firstLine === "-- driveos:transaction", migration.name);
+  }
 });
 
 test("the embedded migrations equal the .sql files, and checksum drift is refused", async () => {
@@ -228,4 +250,138 @@ test("platform names are prefix-checked and the client has no delete operation",
   assert.equal(/api\.turso\.tech/.test(source) && !/process\.env/.test(source), true, "the API base URL has no env override");
   const index = fs.readFileSync(path.join(root, "packages/shared/src/filesStore/index.ts"), "utf8") + fs.readFileSync(path.join(root, "packages/shared/src/index.ts"), "utf8");
   assert.equal(/from\s+["'][^"']*platform["']/.test(index), false, "platform.ts must never be re-exported to the agent");
+});
+
+// ---- PR B: transactions, migration 0002 and the catalog statements ----------
+
+test("executeTransaction commits every statement, or rolls all of them back when one fails mid-batch", async () => {
+  const { client, db, turso } = await migrated();
+  const results = await client.executeTransaction([
+    store.insertFile(fileRow({ id: "a1", path: "/p/a" })), store.insertFile(fileRow({ id: "a2", path: "/p/b" })), store.BUMP_GENERATION,
+  ]);
+  assert.deepEqual(results.map(r => r.affectedRowCount), [1, 1, 1]);
+  assert.equal((await rowsOf(client, "SELECT COUNT(*) AS n FROM files"))[0].n, 2);
+  // Statement 2 of 3 violates the primary key: nothing of the batch remains.
+  await assert.rejects(client.executeTransaction([
+    store.insertFile(fileRow({ id: "b1", path: "/p/c" })),
+    { sql: "INSERT INTO files (id, source, path, name, extension, size_bytes, created_at_file, modified_at_file, last_seen_at, classification, risk_level, storage_tier, is_generated, is_raw, is_final, is_project_file, synced_at) SELECT id, source, '/p/z', name, extension, size_bytes, created_at_file, modified_at_file, last_seen_at, classification, risk_level, storage_tier, is_generated, is_raw, is_final, is_project_file, synced_at FROM files WHERE id = 'a1'" },
+    store.BUMP_GENERATION,
+  ]), error => error instanceof FilesStoreError && error.kind === "constraint" && error.statementIndex === 1);
+  assert.deepEqual((await rowsOf(client, "SELECT id FROM files ORDER BY id")).map(r => r.id), ["a1", "a2"]);
+  assert.equal(store.generationOf(await rowsOf(client, store.READ_GENERATION.sql)), 1, "the generation bump was rolled back too");
+  // A failing COMMIT also leaves nothing behind.
+  turso.failStatement(db.url.slice(8).split("-frmwrkd")[0], /^COMMIT$/);
+  await assert.rejects(client.executeTransaction([store.insertFile(fileRow({ id: "c1", path: "/p/d" }))]), /did not commit/);
+  assert.equal((await rowsOf(client, "SELECT COUNT(*) AS n FROM files"))[0].n, 2);
+  assert.deepEqual(await client.executeTransaction([]), []);
+});
+
+test("0002 rebuilds a populated v1 database with identical rows; a re-run does nothing; a failed run leaves v1 intact", async () => {
+  const turso = createFakeTurso();
+  const db = turso.standalone("driveos-test-v1");
+  const client = createPipelineClient({ url: db.url, token: db.token, fetch: turso.fetch });
+  const v1 = MIGRATIONS.filter(m => m.version === 1);
+  await applyMigrations(client, 1, v1);
+  const rows = Array.from({ length: 120 }, (_, i) => fileRow({ id: `k${String(i).padStart(4, "0")}`, path: `/p/${i}`, driveId: i % 7 ? "d1" : null,
+    modifiedAtFile: 1_733_912_345_678.9012 + i, fullHash: i % 3 ? null : `f${i % 5}`, deletedAt: i % 11 ? null : 1_700_000_300_000.5,
+    metadata: i % 13 ? null : JSON.stringify({ i }), observationRevision: i }));
+  await client.execute(upsertFileRowsStatements(rows));
+  const snapshot = () => db.sqlite.prepare("SELECT * FROM files ORDER BY id").all().map(row => ({ ...row }));
+  const before = snapshot();
+  const v1Master = db.sqlite.prepare("SELECT name, sql FROM sqlite_master ORDER BY name").all().map(row => ({ ...row }));
+
+  turso.failStatement("driveos-test-v1", /^ALTER TABLE files_v2 RENAME TO files$/);
+  await assert.rejects(applyMigrations(client, 2), FilesStoreError);
+  assert.deepEqual(db.sqlite.prepare("SELECT name, sql FROM sqlite_master ORDER BY name").all().map(row => ({ ...row })), v1Master, "the failed run left v1 untouched");
+  assert.deepEqual(snapshot(), before);
+  assert.deepEqual(db.sqlite.prepare("SELECT version FROM schema_migrations").all().map(r => r.version), [1]);
+
+  assert.deepEqual(await applyMigrations(client, 3), { applied: [2], version: 2 });
+  assert.deepEqual(snapshot(), before, "every row and value survives the rebuild");
+  for (const [a, b] of before.map((row, i) => [row, snapshot()[i]])) assert.ok(Object.is(a.modified_at_file, b.modified_at_file));
+  assert.match(db.sqlite.prepare("SELECT sql FROM sqlite_master WHERE name = 'files'").get().sql, /WITHOUT ROWID/);
+  assert.deepEqual(await applyMigrations(client, 4), { applied: [], version: 2 });
+  assert.deepEqual(snapshot(), before);
+  // The unique key still holds after the rebuild.
+  const [clash] = await client.executeSettled([store.insertFile(fileRow({ id: "zz", path: "/p/1", driveId: "d1" }))]);
+  assert.equal(clash.affectedRowCount, 0);
+});
+
+test("catalog statements: conditional insert, revision-checked update and delete, quarantine, restore, purge", async () => {
+  const { client } = await migrated();
+  const one = async stmt => (await client.execute([stmt]))[0];
+  const get = async id => fileRowFromSql((await one(store.selectFilesByIds([id])[0])).rows[0]);
+  assert.equal((await one(store.insertFile(fileRow({ id: "r1" })))).affectedRowCount, 1);
+  assert.equal((await one(store.insertFile(fileRow({ id: "r2" })))).affectedRowCount, 0, "same drive and path: nothing inserted");
+
+  assert.equal((await one(store.casUpdateFile(fileRow({ id: "r1", observationRevision: 2, sizeBytes: 7 }), 5))).affectedRowCount, 0, "stale revision");
+  assert.equal((await one(store.casUpdateFile(fileRow({ id: "r1", observationRevision: 2, sizeBytes: 7, fullHash: "fh" }), 1))).affectedRowCount, 1);
+  assert.deepEqual([(await get("r1")).sizeBytes, (await get("r1")).fullHash, (await get("r1")).observationRevision], [7, "fh", 2]);
+
+  const fingerprint = { path: "/Volumes/Media/a.mov", sizeBytes: 7, modifiedAtFile: 1_700_000_123_456.789, quickHash: "q1", fullHash: "fh" };
+  const del = patch => store.casDeleteFile({ id: "r1", expectedRevision: 2, fingerprint: { ...fingerprint, ...patch }, deletedAt: 50, syncedAt: 60 });
+  assert.equal((await one(del({ quickHash: "other" }))).affectedRowCount, 0);
+  assert.equal((await one(del({ fullHash: null }))).affectedRowCount, 0, "a missing hash never matches a stored one");
+  assert.equal((await one(store.casDeleteFile({ id: "r1", expectedRevision: 1, fingerprint, deletedAt: 50, syncedAt: 60 }))).affectedRowCount, 0);
+  assert.equal((await one(del({}))).affectedRowCount, 1);
+  assert.deepEqual([(await get("r1")).deletedAt, (await get("r1")).observationRevision], [50, 3]);
+  assert.equal((await one(del({}))).affectedRowCount, 0, "already deleted");
+
+  assert.equal((await one(store.restoreFile("r1", 70, 71))).affectedRowCount, 1);
+  assert.deepEqual([(await get("r1")).deletedAt, (await get("r1")).observationRevision, (await get("r1")).lastSeenAt], [null, 4, 70]);
+  assert.equal((await one(store.markQuarantined("r1", 80, 81))).affectedRowCount, 1);
+  assert.deepEqual([(await get("r1")).deletedAt, (await get("r1")).observationRevision], [80, 4], "quarantine does not bump the revision");
+  assert.equal((await one(store.markQuarantined("r1", 90, 91))).affectedRowCount, 0);
+
+  await client.execute(Array.from({ length: 7 }, (_, i) => store.insertFile(fileRow({ id: `p${i}`, path: `/purge/${i}`, driveId: "gone" }))));
+  assert.equal((await one(store.purgeDrivePage("gone", 5))).affectedRowCount, 5);
+  assert.equal((await one(store.purgeDrivePage("gone", 5))).affectedRowCount, 2);
+  assert.equal((await one(store.purgeDrivePage("gone", 5))).affectedRowCount, 0);
+});
+
+test("catalog reads: ids and drive paths chunk at 200, active lists filter, order by id and clamp their limit", async () => {
+  const ids = Array.from({ length: 450 }, (_, i) => `id${i}`);
+  assert.deepEqual(store.selectFilesByIds([...ids, "id1"]).map(s => s.args.length), [200, 200, 50]);
+  assert.deepEqual(store.selectFilesByDrivePaths("d", ids).map(s => s.args.length), [201, 201, 51]);
+  const { client } = await migrated();
+  await client.execute(Array.from({ length: 30 }, (_, i) => store.insertFile(fileRow({ id: `f${String(i).padStart(2, "0")}`, path: `/l/${i}`,
+    driveId: i % 2 ? "odd" : "even", projectId: i % 3 ? null : "proj", classification: i % 5 ? "RAW" : "FINAL", riskLevel: i < 10 ? "red" : "green",
+    deletedAt: i === 4 ? 1 : null }))));
+  const list = async filter => (await client.execute([store.listActiveFiles(filter)]))[0].rows.map(r => r.id);
+  assert.equal((await list({ limit: 100 })).length, 29, "deleted rows are excluded");
+  assert.deepEqual(await list({ limit: 3 }), ["f00", "f01", "f02"]);
+  assert.deepEqual(await list({ limit: 3, afterId: "f02" }), ["f03", "f05", "f06"]);
+  assert.ok((await list({ driveId: "odd", limit: 100 })).every(id => Number(id.slice(1)) % 2 === 1));
+  assert.deepEqual(await list({ projectId: "proj", classification: "FINAL", limit: 100 }), ["f00", "f15"]);
+  assert.equal((await list({ riskLevel: "red", limit: 100 })).length, 9);
+  assert.equal(store.listActiveFiles({ limit: 10_000 }).args.at(-1), 500);
+  assert.equal(store.listActiveFiles({ limit: -5 }).args.at(-1), 1);
+  assert.equal(store.listActiveFiles({ limit: Number.NaN }).args.at(-1), 1);
+  const [count] = await client.execute([store.COUNT_ACTIVE_FILES]);
+  assert.deepEqual([count.rows[0].n, count.rows[0].generation], [29, 0]);
+  // Values never reach the SQL text.
+  const hostile = "x' OR 1=1 --";
+  const stmt = store.listActiveFiles({ driveId: hostile, classification: hostile, limit: 5 });
+  assert.equal(stmt.sql.includes(hostile), false);
+  assert.deepEqual(await list({ driveId: hostile, limit: 5 }), []);
+});
+
+test("cloud upserts key on (provider, provider_file_id); new catalog ids are not Convex ids", async () => {
+  const { client } = await migrated();
+  const cloud = { id: "c1", provider: "google_drive", providerFileId: "p1", cloudConnectionId: "conn", name: "a", path: "/a", parentId: "root",
+    sizeBytes: 10, mimeType: "video/mp4", md5Checksum: null, modifiedTime: 1.5, trashed: false, projectId: null, classification: "RAW", metadata: null, syncedAt: 10 };
+  await client.execute(store.upsertCloudFiles([cloud, { ...cloud, id: "c2", providerFileId: "p2" }]));
+  await client.execute(store.upsertCloudFiles([{ ...cloud, id: "ignored", name: "renamed", trashed: true }]));
+  assert.deepEqual((await rowsOf(client, "SELECT id, name, trashed FROM cloud_files ORDER BY id")).map(r => ({ ...r })),
+    [{ id: "c1", name: "renamed", trashed: 1 }, { id: "c2", name: "a", trashed: 0 }]);
+  assert.deepEqual((await client.execute([store.listCloudFiles({ connectionId: "conn", limit: 10 })]))[0].rows.map(r => r.id), ["c2"]);
+  const seen = new Set();
+  for (let i = 0; i < 200; i++) {
+    const id = store.newCatalogId();
+    assert.ok(store.isCatalogId(id), id);
+    assert.equal(id.length, 32);
+    seen.add(id);
+  }
+  assert.equal(seen.size, 200);
+  assert.equal(store.isCatalogId("k17abc0000000000000000000000001"), false);
 });

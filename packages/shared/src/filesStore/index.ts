@@ -8,6 +8,12 @@ export {
   isTursoDatabaseUrl, isTursoHostname, upsertCloudFileRowsStatements, upsertFileRowsStatements, validateCloudFileRow, validateFileRow,
 } from "./rows";
 export type { CloudFileRow, DuplicateGroup, FileRow } from "./rows";
+export {
+  BUMP_GENERATION, COUNT_ACTIVE_FILES, GENERATION_SUBQUERY, MAX_IDS_PER_SELECT, MAX_LIST_LIMIT, READ_GENERATION, casDeleteFile, casUpdateFile,
+  generationOf, insertFile, isCatalogId, listActiveFiles, listCloudFiles, markQuarantined, newCatalogId, purgeDrivePage, restoreFile,
+  selectFilesByDrivePaths, selectFilesByIds, upsertCloudFiles,
+} from "./catalog";
+export type { ActiveFilesFilter, CatalogFingerprintArgs, CloudFilesFilter } from "./catalog";
 export { applyMigrations, appliedMigrations, MigrationDriftError } from "./migrate";
 export { LATEST_SCHEMA_VERSION, MIGRATIONS } from "./migrations.generated";
 export type { FilesStoreMigration } from "./migrations.generated";
