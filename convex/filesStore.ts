@@ -844,10 +844,25 @@ async function namesOtherWorkspaceParent(ctx: any, table: "files" | "cloudFiles"
 }
 
 /**
+ * A Turso row's project link, kept only when the project exists in Convex and
+ * is this workspace's; otherwise null. The upload paths refuse such a project
+ * (files.uploadBatch, catalogWrites.writeScope); the copy keeps the row and
+ * drops the link instead, so another workspace's project never lists it.
+ */
+async function ownProjectId(ctx: any, projectId: string | null, tenantId: string): Promise<string | null> {
+  if (projectId === null) return null;
+  const id = ctx.db.normalizeId("projects", projectId);
+  const project = id ? await ctx.db.get(id) : null;
+  return project?.tenantId === tenantId ? projectId : null;
+}
+
+/**
  * Patches matching Convex rows from Turso rows and inserts the rest (new ids).
  * A row on another workspace's drive (or cloud connection) is skipped and
  * counted first, dry runs included, so the copy neither inserts it nor moves
- * one of this workspace's rows onto that drive.
+ * one of this workspace's rows onto that drive. Next, a project link that is
+ * missing in Convex or another workspace's is cleared and counted, dry runs
+ * included, before any match, patch or insert.
  * A row matches by id when this workspace owns it, stamped or legacy (the
  * patch stamps tenantId); otherwise by its natural key, so a retried page or a
  * workspace whose rows PR C purged gets exactly one Convex row per key. Writes
@@ -858,11 +873,14 @@ export const reverseApplyRows = internalMutation({
   args: { runId: v.string(), lease: v.string(), tenantId: v.string(), table: v.union(v.literal("files"), v.literal("cloudFiles")), rows: v.array(v.any()), dryRun: v.boolean() },
   handler: async (ctx, args) => {
     if (!(await holdsRunLease(ctx, args.runId, args.lease, "reverse"))) return { ok: false };
-    const counts = { patched: 0, unchanged: 0, inserted: 0, skippedForeign: 0 };
+    const counts = { patched: 0, unchanged: 0, inserted: 0, skippedForeign: 0, clearedForeignProject: 0 };
     const files = args.table === "files";
     for (const input of args.rows.slice(0, 500)) {
-      const row: any = files ? validateFileRow(input) : validateCloudFileRow(input);
-      if (await namesOtherWorkspaceParent(ctx, args.table, row, args.tenantId)) { counts.skippedForeign++; continue; }
+      const validated: any = files ? validateFileRow(input) : validateCloudFileRow(input);
+      if (await namesOtherWorkspaceParent(ctx, args.table, validated, args.tenantId)) { counts.skippedForeign++; continue; }
+      const projectId = await ownProjectId(ctx, validated.projectId, args.tenantId);
+      if (projectId !== validated.projectId) counts.clearedForeignProject++;
+      const row: any = { ...validated, projectId };
       const id = ctx.db.normalizeId(args.table, row.id);
       const byId: any = id ? await ctx.db.get(id) : null;
       const idOwner = await catalogDocOwner(ctx, args.table, byId, args.tenantId);

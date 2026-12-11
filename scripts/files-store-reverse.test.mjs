@@ -377,3 +377,100 @@ test("the reverse copy skips and counts Turso rows on another workspace's drive 
   assert.deepEqual(s.turso.query(db, "SELECT id FROM files WHERE drive_id IN (?, ?)", betaDrive._id, noWorkspaceDrive._id), []);
   assert.deepEqual(s.turso.query(db, "SELECT id FROM cloud_files WHERE cloud_connection_id = ?", betaConnection._id), []);
 });
+
+test("the reverse copy clears a project that is missing or another workspace's, before update and insert, dry runs included; beta's project lists none of alpha's rows", async t => {
+  // Security regression (PR #88 re-audit): an agent holding alpha's Turso token could name beta's project on alpha's rows,
+  // and the reverse copy wrote that projectId into Convex, so beta's files.list({ projectId }) showed alpha's files.
+  const s = setup();
+  t.after(s.done);
+  const alpha = s.tenantId("alpha"), beta = s.tenantId("beta");
+  const alphaDrive = s.catalog.alpha.drive;
+  const [renamed, pointedOnly, ownLinked] = s.catalog.alpha.files;
+  const project = (tenantId, slug) => s.store.add("projects", { tenantId, name: slug, client: "client", slug, ownerId: "x", status: "active", tier: "hot", createdAt: 1 });
+  const betaProject = project(beta, "beta-private"), alphaProject = project(alpha, "alpha-own"), goneProject = project(alpha, "alpha-gone");
+  await s.store.db.delete(goneProject._id);
+  const alphaConnection = s.store.add("cloudConnections", { tenantId: alpha, provider: "google_drive", accountEmail: "alpha@driveos.test", status: "connected",
+    quotaBytesTotal: 1, quotaBytesUsed: 0, lastSyncAt: 0, createdAt: 1 });
+  await s.prepare();
+  assert.equal((await s.cutover()).ok, true);
+  const db = s.dbName("alpha");
+  const [template] = s.turso.query(db, "SELECT * FROM files WHERE id = ?", renamed._id);
+  const insertFile = (id, path, projectId) => {
+    const row = { ...template, id, drive_id: alphaDrive._id, path, name: path.split("/").pop(), project_id: projectId };
+    const columns = Object.keys(row);
+    s.turso.run(db, `INSERT INTO files (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`, ...columns.map(column => row[column]));
+  };
+  const insertCloud = (id, providerFileId, projectId) => s.turso.run(db, `INSERT INTO cloud_files (id, provider, provider_file_id, cloud_connection_id, name, path,
+    parent_id, size_bytes, mime_type, md5_checksum, modified_time, trashed, project_id, classification, metadata, synced_at) VALUES (?, 'google_drive', ?, ?, 'c.mov',
+    '/c.mov', 'root', 1, 'video/mp4', NULL, 1.5, 0, ?, 'RAW', NULL, 1)`, id, providerFileId, alphaConnection._id, projectId);
+  // Patch path: alpha's rows re-pointed at beta's project, one with another change (patched) and one without (nothing else to write).
+  s.turso.run(db, "UPDATE files SET project_id = ?, name = 'renamed.mov' WHERE id = ?", betaProject._id, renamed._id);
+  s.turso.run(db, "UPDATE files SET project_id = ? WHERE id = ?", betaProject._id, pointedOnly._id);
+  // Control: a row linked to alpha's own project keeps the link.
+  s.turso.run(db, "UPDATE files SET project_id = ? WHERE id = ?", alphaProject._id, ownLinked._id);
+  // Insert path: Turso-created rows on alpha's own drive naming beta's project, a malformed id and a deleted project.
+  insertFile(`t${"f".repeat(31)}`, "D:/alpha/planted-into-beta-project.mov", betaProject._id);
+  insertFile(`t${"g".repeat(31)}`, "D:/alpha/malformed-project.mov", "not-a-project");
+  insertFile(`t${"h".repeat(31)}`, "D:/alpha/gone-project.mov", goneProject._id);
+  // Cloud rows on alpha's own connection: beta's project is cleared, alpha's is kept.
+  insertCloud(`t${"i".repeat(31)}`, "cloud-beta-project", betaProject._id);
+  insertCloud(`t${"j".repeat(31)}`, "cloud-alpha-project", alphaProject._id);
+  const convexBefore = JSON.stringify([s.store.rows("files"), s.store.rows("cloudFiles")]);
+  const pointedOnlyBefore = JSON.stringify(s.store.raw(pointedOnly._id));
+
+  const dry = await finishReverseRun(s, (await runReverse(s, true)).runId);
+  assert.equal(dry.status, "completed", JSON.stringify(dry.error));
+  assert.equal(JSON.stringify([s.store.rows("files"), s.store.rows("cloudFiles")]), convexBefore, "a dry run writes nothing");
+  const real = await finishReverseRun(s, (await runReverse(s)).runId);
+  assert.equal(real.status, "completed", JSON.stringify(real.error));
+  const foreign = new Set([betaProject._id, goneProject._id, "not-a-project"]);
+  assert.deepEqual([...s.store.rows("files"), ...s.store.rows("cloudFiles")].filter(row => foreign.has(row.projectId)).map(row => row.path), [],
+    "no Convex row names beta's project, a deleted project or a malformed one");
+  signIn(s, "beta", "viewer");
+  assert.deepEqual((await s.m("files").list.handler(s.ctx, { projectId: betaProject._id })).map(f => f.path), [], "beta's project lists none of alpha's rows");
+
+  // unchanged: the re-pointed row with nothing else to write, plus the seed row this test leaves alone.
+  const expected = { clearedForeignProject: 5, cloudClearedForeignProject: 1, patched: 2, unchanged: 2, inserted: 3, cloudInserted: 2, skippedForeign: 0 };
+  const pick = totals => Object.fromEntries(Object.keys(expected).map(key => [key, totals[key]]));
+  assert.deepEqual(pick(dry.totals), expected, "a dry run counts the same clears");
+  assert.deepEqual(pick(real.totals), expected);
+  assert.equal(s.registry("alpha").primary, undefined, "the workspace is back in dual");
+  assert.deepEqual([s.store.raw(renamed._id).name, s.store.raw(renamed._id).projectId], ["renamed.mov", undefined], "the patch keeps the other changes, without the project");
+  assert.equal(JSON.stringify(s.store.raw(pointedOnly._id)), pointedOnlyBefore, "nothing else changed: no write");
+  assert.equal(s.store.raw(ownLinked._id).projectId, alphaProject._id, "alpha's own project is kept");
+  const alphaFile = path => s.store.rows("files").find(f => f.tenantId === alpha && f.path === path);
+  for (const path of ["D:/alpha/planted-into-beta-project.mov", "D:/alpha/malformed-project.mov", "D:/alpha/gone-project.mov"])
+    assert.deepEqual([Boolean(alphaFile(path)), alphaFile(path)?.projectId], [true, undefined], `${path} is copied without the project`);
+  const cloud = providerFileId => s.store.rows("cloudFiles").find(c => c.tenantId === alpha && c.providerFileId === providerFileId);
+  assert.deepEqual([cloud("cloud-beta-project")?.projectId, cloud("cloud-alpha-project")?.projectId], [undefined, alphaProject._id]);
+  signIn(s, "alpha", "viewer");
+  assert.deepEqual((await s.m("files").list.handler(s.ctx, { projectId: alphaProject._id })).map(f => f.path), [ownLinked.path]);
+  // The CLI prints both counts and a line naming the clears.
+  const lines = [];
+  printReverse(real, (...parts) => lines.push(parts.join(" ")));
+  assert.match(lines[0], /^Reverse: .*"clearedForeignProject":5.*"cloudClearedForeignProject":1/);
+  assert.equal(lines[1], "Cleared the project on 5 file row(s) and 1 cloud row(s) whose project is missing or another workspace's (copied without it).");
+  // The backfill after the reverse run clears the projects in Turso too; verify passes.
+  const backfill = await s.run("backfill", { tenants: [alpha] });
+  assert.equal(backfill.status, "completed", JSON.stringify(backfill.error));
+  const ids = [...foreign];
+  assert.deepEqual(s.turso.query(db, `SELECT id FROM files WHERE project_id IN (${ids.map(() => "?").join(", ")})`, ...ids), []);
+  assert.deepEqual(s.turso.query(db, `SELECT id FROM cloud_files WHERE project_id IN (${ids.map(() => "?").join(", ")})`, ...ids), []);
+  const verify = await s.run("verify", { tenants: [alpha] });
+  assert.equal(verify.report.verdict, "PASS", JSON.stringify(verify.report.tenants[alpha]));
+});
+
+test("files.list for a project never lists a row stamped with another workspace; the project's own and legacy rows stay listed", async t => {
+  const s = setup();
+  t.after(s.done);
+  const alpha = s.tenantId("alpha"), beta = s.tenantId("beta");
+  const betaProject = s.store.add("projects", { tenantId: beta, name: "Beta", client: "client", slug: "beta", ownerId: "x", status: "active", tier: "hot", createdAt: 1 });
+  const [alphaFile] = s.catalog.alpha.files, [betaFile, legacyFile] = s.catalog.beta.files;
+  await s.store.db.patch(alphaFile._id, { projectId: betaProject._id });
+  await s.store.db.patch(betaFile._id, { projectId: betaProject._id });
+  await s.store.db.patch(legacyFile._id, { projectId: betaProject._id, tenantId: undefined });
+  signIn(s, "beta", "viewer");
+  const listed = await s.m("files").list.handler(s.ctx, { projectId: betaProject._id });
+  assert.deepEqual(listed.map(f => f.path).sort(), [betaFile.path, legacyFile.path].sort());
+  assert.equal(listed.some(f => f.tenantId === alpha), false);
+});

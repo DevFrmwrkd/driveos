@@ -148,6 +148,8 @@ export function printReverse(status, log = console.log) {
   log("Reverse:", JSON.stringify({ dryRun: status.dryRun, ...t, status: status.report?.status ?? null }));
   const skipped = (t.skippedForeign ?? 0) + (t.cloudSkippedForeign ?? 0);
   if (skipped) log(`Skipped ${t.skippedForeign ?? 0} file row(s) and ${t.cloudSkippedForeign ?? 0} cloud row(s) on another workspace's drive or connection (not copied).`);
+  const cleared = (t.clearedForeignProject ?? 0) + (t.cloudClearedForeignProject ?? 0);
+  if (cleared) log(`Cleared the project on ${t.clearedForeignProject ?? 0} file row(s) and ${t.cloudClearedForeignProject ?? 0} cloud row(s) whose project is missing or another workspace's (copied without it).`);
 }
 
 function exitFor(status) {

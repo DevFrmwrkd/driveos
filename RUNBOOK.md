@@ -331,6 +331,12 @@ step (insert, unchanged re-save, hash change, soft delete) and drops both.
   CLI output count them (`skippedForeign`, `cloudSkippedForeign`); the
   backfill after the reverse run sweeps them from Turso. Rows whose drive or
   connection no longer exists are copied as before.
+- The copy then clears a row's project when that project is missing in Convex
+  or belongs to another workspace, before any match, patch or insert and in
+  dry runs too, so another workspace's project never lists the row. The row
+  itself is copied without the project. The run totals and the CLI output
+  count them (`clearedForeignProject`, `cloudClearedForeignProject`); the
+  backfill after the reverse run clears the project in Turso too.
 - **After a purge (section 15)** no restore is needed. The reverse run gives
   every row a new Convex id (Convex never reuses ids), remaps every active
   quarantine item and keep proof whose ids no longer resolve (looked up in

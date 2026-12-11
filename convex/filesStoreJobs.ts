@@ -826,8 +826,9 @@ export const verify = internalAction({
 // workspace's Convex rows that Turso no longer has (done first, so rows this
 // run inserts are never swept), (2) patches the Convex rows that Turso has
 // and inserts Turso-created rows with new ids, for files and cloud files,
-// skipping (and counting) rows on another workspace's drive or connection,
-// (3) points active quarantine items at the new ids, (4) returns the
+// skipping (and counting) rows on another workspace's drive or connection
+// and clearing (and counting) project links that are missing or another
+// workspace's, (3) points active quarantine items at the new ids, (4) returns the
 // workspace to dual. A dry run counts only and freezes nothing.
 
 async function reverseWorker(rc: RunContext): Promise<"done" | "yield"> {
@@ -835,8 +836,8 @@ async function reverseWorker(rc: RunContext): Promise<"done" | "yield"> {
   const tenantId: string = rc.run.tenantIds[0];
   const dryRun: boolean = rc.run.dryRun;
   const t = rc.totals;
-  for (const key of ["swept", "patched", "unchanged", "inserted", "skippedForeign", "cloudSwept", "cloudPatched", "cloudUnchanged", "cloudInserted",
-    "cloudSkippedForeign", "remapped", "unmapped"]) t[key] ??= 0;
+  for (const key of ["swept", "patched", "unchanged", "inserted", "skippedForeign", "clearedForeignProject", "cloudSwept", "cloudPatched", "cloudUnchanged",
+    "cloudInserted", "cloudSkippedForeign", "cloudClearedForeignProject", "remapped", "unmapped"]) t[key] ??= 0;
   if (p.phase === "grace") {
     const wait = p.graceUntil - now();
     if (wait > 0) { rc.delayMs = wait; return "yield"; }
@@ -879,7 +880,7 @@ async function reverseWorker(rc: RunContext): Promise<"done" | "yield"> {
         if (!result.ok) throw new LostLease();
         const key = (name: string) => prefix ? `${prefix}${name[0].toUpperCase()}${name.slice(1)}` : name;
         t[key("patched")] += result.patched; t[key("unchanged")] += result.unchanged; t[key("inserted")] += result.inserted;
-        t[key("skippedForeign")] += result.skippedForeign;
+        t[key("skippedForeign")] += result.skippedForeign; t[key("clearedForeignProject")] += result.clearedForeignProject;
         p.cursor = String(rows[rows.length - 1].id);
       }
       if (rows.length < 500) Object.assign(p, phase === "copy" ? { phase: "cloudCopy", cursor: "" } : { phase: dryRun ? "finish" : "remap", cursor: null });
