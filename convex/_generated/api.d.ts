@@ -10,8 +10,12 @@
 
 import type * as ResendOTP from "../ResendOTP.js";
 import type * as access from "../access.js";
+import type * as activityFailure from "../activityFailure.js";
+import type * as activityMessage from "../activityMessage.js";
 import type * as admin from "../admin.js";
 import type * as agentAuth from "../agentAuth.js";
+import type * as analysisRunner from "../analysisRunner.js";
+import type * as analysisWorkspace from "../analysisWorkspace.js";
 import type * as archive from "../archive.js";
 import type * as audit from "../audit.js";
 import type * as auth from "../auth.js";
@@ -59,8 +63,12 @@ import type {
 declare const fullApi: ApiFromModules<{
   ResendOTP: typeof ResendOTP;
   access: typeof access;
+  activityFailure: typeof activityFailure;
+  activityMessage: typeof activityMessage;
   admin: typeof admin;
   agentAuth: typeof agentAuth;
+  analysisRunner: typeof analysisRunner;
+  analysisWorkspace: typeof analysisWorkspace;
   archive: typeof archive;
   audit: typeof audit;
   auth: typeof auth;
