@@ -388,3 +388,32 @@ test("cloud upserts key on (provider, provider_file_id); new catalog ids are not
   assert.equal(seen.size, 200);
   assert.equal(store.isCatalogId("k17abc0000000000000000000000001"), false);
 });
+
+test("duplicate group pages: at most 32 groups, about 8,000 member rows, ranked members capped at 512, generation on every row", async () => {
+  const { client } = await migrated();
+  const rows = [];
+  for (let g = 0; g < 40; g++) for (let i = 0; i < 2; i++) rows.push(fileRow({ id: `g${String(g).padStart(2, "0")}-${i}`, path: `/s/${g}/${i}`, fullHash: `h${String(g).padStart(2, "0")}` }));
+  for (let g = 0; g < 20; g++) for (let i = 0; i < 520; i++) rows.push(fileRow({ id: `b${String(g).padStart(2, "0")}-${String(i).padStart(3, "0")}`, path: `/b/${g}/${i}`,
+    fullHash: `z${String(g).padStart(2, "0")}`, modifiedAtFile: 1_700_000_000_000 + i, storageTier: i === 7 ? "cold" : "hot" }));
+  rows.push(fileRow({ id: "q1", path: "/q/1", fullHash: "", quickHash: "qq" }), fileRow({ id: "q2", path: "/q/2", fullHash: null, quickHash: "qq" }));
+  for (let i = 0; i < rows.length; i += 100) await client.execute(upsertFileRowsStatements(rows.slice(i, i + 100)));
+  const page = async (kind, after) => (await client.execute([store.duplicateGroupPage(kind, after)]))[0].rows;
+  const first = await page("exact", "");
+  const groups = rows => [...new Set(rows.map(r => r.h))];
+  assert.equal(groups(first).length, 32);
+  assert.deepEqual([first[0].keyed_groups, first[0].page_groups, first[0].generation], [32, 32, 0]);
+  // A group is included while the rows before it stay under 8,000: 8 small groups (16 rows), then 16 large ones (16 + 15 x 512 = 7,696).
+  const second = await page("exact", first.at(-1).h);
+  assert.deepEqual([groups(second)[0], groups(second).length, second[0].keyed_groups, second[0].page_groups], ["h32", 24, 28, 24]);
+  const big = await page("exact", "h39");
+  assert.equal(groups(big).length, 16, "15 x 512 = 7,680 rows precede the 16th group");
+  const z00 = big.filter(r => r.h === "z00");
+  assert.equal(z00.length, 512, "at most 512 listed copies");
+  assert.equal(z00[0].total, 520);
+  assert.equal(z00[0].id, "b00-007", "the cold copy ranks first");
+  assert.equal(z00[1].id, "b00-519", "then the newest");
+  assert.ok(z00.every((r, i) => r.rank === i + 1));
+  const likely = await page("likely", "");
+  assert.deepEqual(likely.map(r => r.id).sort(), ["q1", "q2"], "an empty full hash groups by quick hash");
+  assert.equal((await page("exact", "z99")).length, 0);
+});

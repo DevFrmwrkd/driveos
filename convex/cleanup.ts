@@ -13,6 +13,7 @@ import { makeActivityFailureSnapshot } from "./activityFailure";
 import { markFilesMirrorDirty, tenantFilesMode } from "./filesBackend";
 import { convexFileSource, fileSnapshotValidator, snapshotFromEntries, snapshotMissId, type FileSource } from "./fileCatalog";
 import { enqueueCatalogChange, OUTBOX_PENDING_MESSAGE, outboxPending } from "./catalogOutboxQueue";
+import { MAX_STORED_MEMBERS, storedMember } from "./duplicateMembers";
 
 export const EDITORS = ["admin", "producer", "editor", "assistant_editor"];
 export const REFRESH_FOR_TURSO = "This workspace's file catalog moved. Refresh the page and try again.";
@@ -674,18 +675,23 @@ export const pollPendingJobs = internalMutation({ args: { machineId: v.string(),
 // Duplicate Center shows every copy with matching totals, and reopen a cluster
 // that cleanup (not a user) resolved. A cluster that analysis already dropped
 // is recreated by the analysis this restore queues.
-async function rejoinDuplicateCluster(ctx: any, file: any, tenantId: string, now: number) {
+async function rejoinDuplicateCluster(ctx: any, file: any, tenantId: string, now: number, turso = false) {
   if (!file.fullHash) return;
   const cluster = await exactClusterForHash(ctx, tenantId, file.fullHash);
   if (!cluster) return;
   const fileId = String(file._id);
   const fileIds: string[] = cluster.fileIds.includes(fileId) ? cluster.fileIds : [...cluster.fileIds, fileId];
   const reopen = resolvedByCleanup(cluster) && fileIds.length >= 2;
+  // Stored copy details (Duplicate Center for a workspace on Turso).
+  const members = cluster.members ?? [];
+  const storedMembers = turso && members.length < MAX_STORED_MEMBERS && !members.some((m: any) => m.id === fileId)
+    ? { members: [...members, storedMember({ ...file, deletedAt: undefined })] } : {};
   await ctx.db.patch(cluster._id, {
     fileIds, fileCount: fileIds.length,
     totalBytes: file.sizeBytes * fileIds.length, wastedBytes: file.sizeBytes * Math.max(0, fileIds.length - 1),
     projectIds: file.projectId && !cluster.projectIds.includes(file.projectId) ? [...cluster.projectIds, file.projectId] : cluster.projectIds,
     recommendedKeepFileId: fileIds.includes(cluster.recommendedKeepFileId ?? "") ? cluster.recommendedKeepFileId : fileIds[0],
+    ...storedMembers,
     ...(reopen ? { status: "open", resolution: undefined } : {}), updatedAt: now,
   });
 }
@@ -701,7 +707,7 @@ async function finishRestore(ctx: any, item: any, tenantId: string, access: Cata
       await ctx.db.patch(file._id, { deletedAt: undefined, lastSeenAt: now, observationRevision: (file.observationRevision ?? 0) + 1 });
       await markFilesMirrorDirty(ctx, tenantId, "restore");
     }
-    await rejoinDuplicateCluster(ctx, file, tenantId, now);
+    await rejoinDuplicateCluster(ctx, file, tenantId, now, access.turso);
     // Readers hide cached groups until this tenant's queued analysis validates
     // the restored catalog, so the group returns without another scan.
     await requestRestoreAnalysis(ctx, tenantId);
@@ -812,6 +818,7 @@ export const updateJobStatus = internalMutation({ args: {
           await ctx.db.patch(cluster._id, { fileIds: remaining, fileCount: remaining.length,
             totalBytes: perFileBytes * remaining.length, wastedBytes: perFileBytes * Math.max(0, remaining.length - 1),
             recommendedKeepFileId: remaining.includes(cluster.recommendedKeepFileId ?? "") ? cluster.recommendedKeepFileId : remaining[0],
+            ...(cluster.members ? { members: cluster.members.filter((m: any) => m.id !== qf.fileId) } : {}),
             ...decision, updatedAt: now });
         }
       }

@@ -137,6 +137,12 @@ export default defineSchema({
       token: v.string(), deadline: v.number(), maxFiles: v.number(), automatic: v.boolean(),
       workspaceId: v.optional(v.string()), claimedDirtyCount: v.optional(v.number()),
       scanSessionId: v.optional(v.string()), machineId: v.optional(v.string()),
+      // PR B: the SQL engine for workspaces on Turso (analysisSql.ts). runToken
+      // is stable for the run (results carry "sql:<runToken>"); sqlGeneration
+      // is the Turso catalog_state generation captured by the first page.
+      engine: v.optional(v.literal("sql")), phase: v.optional(v.string()), cursor: v.optional(v.any()),
+      sqlGeneration: v.optional(v.number()), runToken: v.optional(v.string()), published: v.optional(v.boolean()),
+      rec: v.optional(v.any()),
     })),
     resultBuildRunId: v.optional(v.string()),
     // Generation whose duplicate groups are completely published (see
@@ -360,6 +366,13 @@ export default defineSchema({
     // return) or "user" (explicit decision, preserved). Missing on legacy rows.
     resolution: v.optional(v.string()),
     seenWorkspaceId: v.optional(v.string()),
+    // PR B: details of the first (most trusted) copies, at most 20, stored by
+    // the SQL engine so Duplicate Center stays a live query for workspaces on
+    // Turso without reading file rows. Kept in step with fileIds by cleanup.
+    members: v.optional(v.array(v.object({
+      id: v.string(), path: v.string(), machineId: v.optional(v.string()), driveId: v.optional(v.string()),
+      source: v.string(), classification: v.string(), sizeBytes: v.number(), protected: v.boolean(),
+    }))),
     createdAt: v.number(),
     updatedAt: v.number(),
   })

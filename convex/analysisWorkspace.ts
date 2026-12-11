@@ -158,3 +158,31 @@ export const discardWorkspace = internalMutation({
     return { done: true };
   },
 });
+
+// PR B: a workspace on Turso never uses these scratch tables (analysisSql.ts).
+// Before PR C drops them, this empties one workspace's leftovers. It deletes
+// only workspaces that are no longer active or whose deadline has passed;
+// call until done is true. Each call discards at most one workspace's page.
+export const drainTenant = internalMutation({
+  args: { tenantId: v.string() },
+  handler: async (ctx, args) => {
+    const now = Date.now();
+    let remaining = 0;
+    for (const purpose of ["duplicates", "recommendations"]) {
+      for (const status of ["active", "discarding", "completed", "failed"]) {
+        const rows = await ctx.db.query("analysisWorkspaces").withIndex("by_tenant_purpose_status", q =>
+          q.eq("tenantId", args.tenantId).eq("purpose", purpose).eq("status", status)).take(50);
+        for (const work of rows) {
+          if (work.status === "active" && work.deadline > now && work.expiresAt > now) { remaining++; continue; }
+          const page = await ctx.db.query("analysisEntries").withIndex("by_workspace_kind_key", q => q.eq("workspaceId", String(work._id)))
+            .paginate({ cursor: null, numItems: ANALYSIS_PAGE_ROWS, maximumBytesRead: ANALYSIS_PAGE_BYTES });
+          for (const row of page.page) await ctx.db.delete(row._id);
+          if (page.isDone) await ctx.db.delete(work._id);
+          else if (work.status !== "discarding") await ctx.db.patch(work._id, { status: "discarding" });
+          return { done: false, activeKept: remaining };
+        }
+      }
+    }
+    return { done: true, activeKept: remaining };
+  },
+});

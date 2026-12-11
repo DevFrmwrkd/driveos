@@ -139,6 +139,96 @@ export function listCloudFiles(filter: CloudFilesFilter): Stmt {
   return { sql: `SELECT * FROM cloud_files WHERE ${where.join(" AND ")} ORDER BY id LIMIT ?`, args: [...args, clampLimit(filter.limit)] };
 }
 
+// ---- SQL analysis (convex/analysisSql.ts) ----------------------------------------
+
+export const MAX_GROUP_MEMBERS = 512;
+export const MAX_PAGE_GROUPS = 32;
+export const MAX_PAGE_MEMBER_ROWS = 8000;
+export const MAX_SELECTED_FILES = 4000;
+
+/**
+ * The trust score of convex/duplicates.ts getTrustScore, adding the terms in
+ * the same order so the floating-point result (and therefore the ranking) is
+ * identical: cold 100, cloud 80, RAW in a /RAW/ folder 60, final 50, then
+ * modifiedAtFile * 1e-10.
+ */
+export function trustScoreSql(alias = "f"): string {
+  const c = `${alias}.`;
+  return `(0 + CASE WHEN ${c}storage_tier = 'cold' THEN 100 ELSE 0 END + CASE WHEN ${c}source = 'cloud' THEN 80 ELSE 0 END ` +
+    `+ CASE WHEN ${c}is_raw = 1 AND instr(${c}path, '/RAW/') > 0 THEN 60 ELSE 0 END + CASE WHEN ${c}is_final = 1 THEN 50 ELSE 0 END ` +
+    `+ ${c}modified_at_file * 0.0000000001)`;
+}
+
+// The same grouping rules as convex/duplicates.ts collectDuplicatePage: not
+// deleted, size > 0, a hash of at most 512 characters; "exact" groups by a
+// non-empty full hash, "likely" by the quick hash of files without one.
+function groupHash(kind: "exact" | "likely", alias: string) {
+  const c = `${alias}.`;
+  return kind === "exact"
+    ? { column: `${c}full_hash`, filter: `${c}full_hash > ? AND length(${c}full_hash) <= ${MAX_DUPLICATE_HASH_LENGTH}` }
+    : { column: `${c}quick_hash`, filter: `(${c}full_hash IS NULL OR ${c}full_hash = '') AND ${c}quick_hash > ? AND length(${c}quick_hash) <= ${MAX_DUPLICATE_HASH_LENGTH}` };
+}
+
+/**
+ * One page of duplicate groups after `afterHash` (exclusive), read in ONE
+ * statement: at most `maxGroups` groups and about `maxRows` member rows (the
+ * first group is always included), each group's members ranked by trust
+ * score (ties: lower id first), at most 512 per group, with the group's total
+ * copy count, and the catalog_state generation on every row.
+ * Columns: every files column, h, total, rank, generation, keyed_groups, page_groups.
+ */
+export function duplicateGroupPage(kind: "exact" | "likely", afterHash: string,
+  options: { maxGroups?: number; maxRows?: number } = {}): Stmt {
+  const maxGroups = Math.min(MAX_PAGE_GROUPS, Math.max(1, Math.floor(options.maxGroups ?? MAX_PAGE_GROUPS)));
+  const maxRows = Math.min(MAX_PAGE_MEMBER_ROWS, Math.max(1, Math.floor(options.maxRows ?? MAX_PAGE_MEMBER_ROWS)));
+  const outer = groupHash(kind, "files"), inner = groupHash(kind, "f");
+  const sql = `WITH keyed AS (
+  SELECT ${outer.column} AS h, COUNT(*) AS n FROM files
+  WHERE deleted_at IS NULL AND size_bytes > 0 AND ${outer.filter}
+  GROUP BY ${outer.column} HAVING COUNT(*) >= 2 ORDER BY ${outer.column} LIMIT ?
+), bounded AS (
+  SELECT h, n, SUM(MIN(n, ${MAX_GROUP_MEMBERS})) OVER (ORDER BY h ROWS UNBOUNDED PRECEDING) AS running FROM keyed
+), page AS (
+  SELECT h, n FROM bounded WHERE running - MIN(n, ${MAX_GROUP_MEMBERS}) < ?
+), ranked AS (
+  SELECT f.*, page.h AS h, page.n AS total,
+    ROW_NUMBER() OVER (PARTITION BY page.h ORDER BY ${trustScoreSql("f")} DESC, f.id) AS rank
+  FROM files f JOIN page ON ${inner.column} = page.h
+  WHERE f.deleted_at IS NULL AND f.size_bytes > 0 AND ${inner.filter}
+)
+SELECT ranked.*, ${GENERATION_SUBQUERY} AS generation, (SELECT COUNT(*) FROM keyed) AS keyed_groups, (SELECT COUNT(*) FROM page) AS page_groups
+FROM ranked WHERE rank <= ${MAX_GROUP_MEMBERS} ORDER BY h, rank`;
+  return { sql, args: [afterHash, maxGroups, maxRows, afterHash] };
+}
+
+/** Active files that cache/proxy suggestions may use, by id after `afterId`. */
+export function recommendationCandidates(afterId: string, limit = 2000): Stmt {
+  return {
+    sql: "SELECT * FROM files WHERE deleted_at IS NULL AND classification IN ('CACHE', 'RENDER_PREVIEW', 'PROXY') AND id > ? ORDER BY id LIMIT ?",
+    args: [afterId, Math.min(2000, Math.max(1, Math.floor(limit)))],
+  };
+}
+
+export interface ProjectFileScope { projectId: string; classification?: string; source?: string }
+function projectWhere(scope: ProjectFileScope) {
+  const where = ["deleted_at IS NULL", "project_id = ?", "size_bytes >= 0"], args: SqlValue[] = [scope.projectId];
+  if (scope.classification !== undefined) { where.push("classification = ?"); args.push(scope.classification); }
+  if (scope.source !== undefined) { where.push("source = ?"); args.push(scope.source); }
+  return { where: where.join(" AND "), args };
+}
+
+/** Count and bytes of a project's active files (optionally one classification and source). */
+export function projectTotals(scope: ProjectFileScope): Stmt {
+  const { where, args } = projectWhere(scope);
+  return { sql: `SELECT COUNT(*) AS n, COALESCE(SUM(size_bytes), 0) AS bytes, ${GENERATION_SUBQUERY} AS generation FROM files WHERE ${where}`, args };
+}
+
+/** The first 4,000 of those files by id (the suggestion's selection). */
+export function projectSelection(scope: ProjectFileScope, limit = MAX_SELECTED_FILES): Stmt {
+  const { where, args } = projectWhere(scope);
+  return { sql: `SELECT id, size_bytes FROM files WHERE ${where} ORDER BY id LIMIT ?`, args: [...args, Math.min(MAX_SELECTED_FILES, Math.max(1, Math.floor(limit)))] };
+}
+
 // ---- Ids for rows created in Turso ------------------------------------------
 
 const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";

@@ -3,6 +3,7 @@ import { internalAction, internalMutation, internalQuery, mutation, query } from
 import type { MutationCtx } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { requireMember, requireRole } from "./access";
+import { tenantFilesMode } from "./filesBackend";
 import { analysisStateForTenant, canPublishAnalysis, catalogGeneration, catalogAnalysisIsCurrent, analysisFollowUpDelay, duplicateResultsAreCurrent,
   hasRequestedRestoreAnalysis, hasRequestedScanAnalysis, invalidateAnalysisInputs, ownsAnalysisRun, ANALYSIS_MIN_INTERVAL_MS } from "./catalogAnalysis";
 
@@ -210,8 +211,10 @@ export const requestAnalysis = mutation({
     if (owner.active) return { scheduled: false, message: "Analysis is already queued or running." };
     if (state && state.lastRunAt + MANUAL_ANALYSIS_COOLDOWN_MS > Date.now())
       return { scheduled: false, message: "Analysis was run recently. Try again in five minutes." };
-    // Tenant-only prefix intentionally includes soft-deleted catalog rows.
-    const file = await ctx.db.query("files").withIndex("by_tenant_active", q => q.eq("tenantId", tenantId)).first();
+    // Tenant-only prefix intentionally includes soft-deleted catalog rows. A
+    // workspace on Turso counts as having files (its rows are not in Convex).
+    const file = await tenantFilesMode(ctx, tenantId) === "turso" ||
+      await ctx.db.query("files").withIndex("by_tenant_active", q => q.eq("tenantId", tenantId)).first();
     if (!file) return { scheduled: false, message: "Scan a drive before running analysis." };
     if (!state) {
       const value = { tenantId, dirtyCount: 0, scheduled: false, lastRunAt: 0 };
