@@ -6,6 +6,7 @@ import { hashToken } from "./agentAuth";
 import { MAX_CATALOG_RECEIPTS } from "./catalogObservations";
 import { filesMirrorProtocol, filesMirrorStatus, filesStoreCredentials } from "./filesStoreHttp";
 import { tursoCatalogReceipts, tursoReportMissingFiles, tursoUploadBatch } from "./catalogWrites";
+import { tursoSnapshot } from "./fileCatalog";
 
 const http = httpRouter();
 
@@ -213,17 +214,29 @@ post("createManifest", async (ctx, body, machine) => {
   return { success: true, manifestId };
 });
 
+// A workspace on Turso answers { needFiles } first (before writing anything);
+// the route reads those rows from Turso and calls again with that copy.
 post("pollPendingJobs", async (ctx, body, machine) => {
-  return await ctx.runMutation(internal.cleanup.pollPendingJobs, { ...scoped(body, machine), machineId: machine.machineId });
+  const args = { ...scoped(body, machine), machineId: machine.machineId };
+  const result = await ctx.runMutation(internal.cleanup.pollPendingJobs, args);
+  if (result && !Array.isArray(result) && Array.isArray(result.needFiles))
+    return await ctx.runMutation(internal.cleanup.pollPendingJobs, { ...args, fileSnapshot: await tursoSnapshot(ctx, machine.tenantId, result.needFiles) });
+  return result;
 });
 
 post("getJob", async (ctx, body, machine) => {
-  const job = await ctx.runQuery(internal.cleanup.getJob, { ...scoped(body, machine), machineId: machine.machineId });
+  const args = { ...scoped(body, machine), machineId: machine.machineId };
+  let job = await ctx.runQuery(internal.cleanup.getJob, args);
+  if (job && Array.isArray(job.needFiles))
+    job = await ctx.runQuery(internal.cleanup.getJob, { ...args, fileSnapshot: await tursoSnapshot(ctx, machine.tenantId, job.needFiles) });
   return { success: true, job };
 });
 
 post("updateJobStatus", async (ctx, body, machine) => {
-  const result = await ctx.runMutation(internal.cleanup.updateJobStatus, { ...scoped(body, machine), machineId: machine.machineId });
+  const args = { ...scoped(body, machine), machineId: machine.machineId };
+  let result = await ctx.runMutation(internal.cleanup.updateJobStatus, args);
+  if (result && Array.isArray(result.needFiles))
+    result = await ctx.runMutation(internal.cleanup.updateJobStatus, { ...args, fileSnapshot: await tursoSnapshot(ctx, machine.tenantId, result.needFiles) });
   return { success: true, ...result };
 });
 

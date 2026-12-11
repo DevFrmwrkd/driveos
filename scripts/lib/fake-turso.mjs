@@ -184,6 +184,8 @@ export function createFakeTurso({ org = FAKE_ORG, now = () => Date.now() } = {})
     run(name, sql, ...args) { return databases.get(name).sqlite.prepare(sql).run(...args); },
     /** Makes the next batch step whose SQL matches `pattern` fail on database `name`. */
     failStatement(name, pattern) { databases.get(name).failNext = sql => pattern.test(sql); },
+    /** Removes every fault. */
+    clearFaults() { faults.length = 0; },
     /** Adds a fault: match(url, init) => boolean, respond(url, init) => fake response. */
     fault(match, respond, { once = true } = {}) { faults.push({ match, respond, once }); },
     response,

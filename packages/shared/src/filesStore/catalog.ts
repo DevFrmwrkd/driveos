@@ -116,11 +116,14 @@ export function purgeDrivePage(driveId: string, limit = 500): Stmt {
   return { sql: "DELETE FROM files WHERE id IN (SELECT id FROM files WHERE drive_id = ? LIMIT ?)", args: [driveId, clampLimit(limit)] };
 }
 
+// The columns cloud.uploadCloudFileBatch patches on an existing row (it keeps
+// provider, connection, trashed and metadata as they are).
+const CLOUD_UPLOAD_UPDATES = ["name", "path", "parent_id", "size_bytes", "mime_type", "md5_checksum", "modified_time", "classification", "project_id", "synced_at"];
+
 /** Cloud metadata keyed by (provider, provider_file_id); ids of new rows come from the caller. */
 export function upsertCloudFiles(rows: CloudFileRow[]): Stmt[] {
   const columns = CLOUD_FILE_FIELDS.map(([, column]) => column);
-  const updates = columns.filter(column => column !== "id" && column !== "provider" && column !== "provider_file_id")
-    .map(column => `${column} = excluded.${column}`).join(", ");
+  const updates = CLOUD_UPLOAD_UPDATES.map(column => `${column} = excluded.${column}`).join(", ");
   return chunks(rows, 50).map(chunk => ({
     sql: `INSERT INTO cloud_files (${columns.join(",")}) VALUES ${chunk.map(() => `(${placeholders(columns.length)})`).join(",")} ` +
       `ON CONFLICT(provider, provider_file_id) DO UPDATE SET ${updates}`,

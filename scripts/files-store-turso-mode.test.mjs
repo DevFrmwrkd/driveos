@@ -1,58 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createFakeTurso, decodeFakeJwt } from "./lib/fake-turso.mjs";
-import { createCtx, createDb, createLoader, seedCatalog, TURSO_ENV, withEnv } from "./lib/convex-harness.mjs";
+import { decodeFakeJwt } from "./lib/fake-turso.mjs";
+import { withEnv } from "./lib/convex-harness.mjs";
+import { agent, DEPLOYMENT, media, openSession, setup, TOKEN_KEY, TURSO_MODE_ENV } from "./lib/turso-fixture.mjs";
 
-// PR B "turso" mode: the gated switch, its guards, the credentials answer and
-// the server token cache, on real Convex handlers with a fake Turso.
-const rateLimitsStub = {
-  rateLimiter: { limit: async () => ({ ok: true }) },
-  checkFilesStoreCredentialsLimit: { handler: async () => ({ ok: true }) },
-  checkAgentRateLimit: { handler: async () => ({ ok: true }) },
-};
-export const TOKEN_KEY = Buffer.alloc(32, 7).toString("base64");
-export const DEPLOYMENT = "nautical-giraffe-891";
-export const TURSO_MODE_ENV = { ...TURSO_ENV, FILES_BACKEND: "turso", FILES_STORE_TOKEN_KEY: TOKEN_KEY, CONVEX_CLOUD_URL: `https://${DEPLOYMENT}.convex.cloud` };
-
-export function setup({ env = TURSO_MODE_ENV, filesPerDrive = 4, stubs = {} } = {}) {
-  const restore = withEnv(env);
-  const loader = createLoader({ stubs: { "./rateLimits": rateLimitsStub, ...stubs } });
-  const store = createDb();
-  const catalog = seedCatalog(store, { filesPerDrive });
-  for (const slug of Object.keys(catalog)) {
-    store.raw(catalog[slug].drive._id).identityVersion = 1;
-    catalog[slug].drive.identityVersion = 1;
-  }
-  const { ctx, scheduled, drain } = createCtx(store, loader);
-  ctx.db.system = { get: async () => null };
-  ctx.scheduler.cancel = async () => {};
-  const turso = createFakeTurso();
-  const previousFetch = globalThis.fetch;
-  globalThis.fetch = turso.fetch;
-  const m = name => loader.module(name);
-  const done = () => { restore(); globalThis.fetch = previousFetch; };
-  async function run(kind, args = {}) {
-    const started = kind === "backfill" ? await m("filesStore").startBackfill.handler(ctx, { dryRun: false, ...args })
-      : await m("filesStore").startVerify.handler(ctx, args);
-    await drain({ only: [`filesStoreJobs.${kind}`] });
-    return await m("filesStore").runStatus.handler(ctx, { runId: started.runId });
-  }
-  const tenantId = slug => catalog[slug].tenant._id;
-  const dbName = slug => `driveos-test-${tenantId(slug)}`;
-  const registry = slug => store.rows("filesStoreDatabases").find(row => row.tenantId === tenantId(slug));
-  const confirm = slug => `${DEPLOYMENT}:${tenantId(slug)}`;
-  /** Backfill + verify (PASS) so the switch checks can pass. */
-  async function prepare() {
-    const backfill = await run("backfill");
-    assert.equal(backfill.status, "completed", JSON.stringify(backfill.error));
-    const verify = await run("verify");
-    assert.equal(verify.report.verdict, "PASS", JSON.stringify(verify.report));
-  }
-  async function cutover(slug = "alpha", args = {}) {
-    return await m("filesStore").cutover.handler(ctx, { tenantId: tenantId(slug), confirm: confirm(slug), ...args });
-  }
-  return { loader, store, catalog, ctx, scheduled, drain, turso, m, done, run, tenantId, dbName, registry, confirm, prepare, cutover };
-}
+// PR B "turso" mode: the gated switch, its guards, the credentials answer, the
+// server token cache and agent catalog writes.
 
 test("the switch refuses until every check passes and lists each failing check", async t => {
   const s = setup({ env: { ...TURSO_MODE_ENV, FILES_BACKEND: "dual", FILES_STORE_TOKEN_KEY: undefined } });
@@ -296,41 +249,6 @@ test("the server token cache encrypts per workspace, reuses one token, re-mints 
   assert.equal(tokens.tokenKeyStatus({ FILES_STORE_TOKEN_KEY: Buffer.alloc(16).toString("base64") }), "invalid");
   assert.equal(tokens.tokenKeyStatus({}), "missing");
 });
-
-// ---- Agent writes in "turso" mode (catalogWrites) ---------------------------
-
-/** What http.ts does for the three catalog routes, without the router. */
-async function agent(s, route, slug, body) {
-  const { tenant, machine } = s.catalog[slug];
-  const args = { ...body, tenantId: tenant._id, machineId: machine._id };
-  const files = s.m("files"), writes = s.m("catalogWrites");
-  let result;
-  if (route === "uploadBatch") {
-    result = await files.uploadBatch.handler(s.ctx, args);
-    if (result?.redirect === "turso") result = await writes.tursoUploadBatch(s.ctx, { scanSessionId: body.scanSessionId, machineId: machine._id,
-      driveId: body.driveId, tenantId: tenant._id, catalogReceiptProtocol: body.catalogReceiptProtocol, files: body.files });
-  } else if (route === "getCatalogReceipts") {
-    result = await files.getCatalogReceipts.handler(s.ctx, args);
-    if (result?.redirect === "turso") result = await writes.tursoCatalogReceipts(s.ctx, { scanSessionId: body.scanSessionId, machineId: machine._id,
-      driveId: body.driveId, tenantId: tenant._id, files: body.files });
-  } else {
-    result = await files.reportMissingFiles.handler(s.ctx, args);
-    if (result?.redirect === "turso") result = await writes.tursoReportMissingFiles(s.ctx, { scanSessionId: body.scanSessionId, machineId: machine._id,
-      driveId: body.driveId, tenantId: tenant._id, files: body.files });
-  }
-  if (result instanceof Response) return { status: result.status, retryAfter: result.headers.get("Retry-After"), body: JSON.parse(await result.text()) };
-  return { status: 200, body: result };
-}
-
-const media = (n, patch = {}) => ({ path: `D:/alpha/new-${n}.mov`, name: `new-${n}.mov`, extension: "mov", sizeBytes: 3_000_000 + n,
-  createdAtFile: 1_733_000_000_000.25, modifiedAtFile: 1_733_000_000_999.75, quickHash: `nq${n}`, classification: "RAW", riskLevel: "red",
-  isGenerated: false, isRaw: true, isFinal: false, isProjectFile: false, ...patch });
-
-function openSession(s, slug = "alpha") {
-  const { tenant, machine, drive } = s.catalog[slug];
-  return s.store.add("scanSessions", { tenantId: tenant._id, machineId: machine._id, driveId: drive._id, rootPath: drive.mountPath, startedAt: 1,
-    status: "running", filesScanned: 0, bytesScanned: 0, errorsCount: 0, agentVersion: "1.2.6" })._id;
-}
 
 /** Uploads, an unchanged rescan, a hash keep/clear, a forced observation, a deletion receipt, a re-appearance and a receipt lookup. */
 async function scanScript(s) {

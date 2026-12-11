@@ -74,8 +74,31 @@ export function createDb() {
         return desc ? list.reverse() : list;
       };
       const chain = {
-        withIndex(_index, build) { if (build) { const q = { eq(key, value) { filters.push(row => row[key] === value); return q; } }; build(q); } return chain; },
-        filter(build) { const q = { field: f => row => row[f], eq: (a, b) => row => (typeof a === "function" ? a(row) : a) === (typeof b === "function" ? b(row) : b) }; filters.push(build(q)); return chain; },
+        withIndex(_index, build) {
+          if (build) {
+            const q = {
+              eq(key, value) { filters.push(row => row[key] === value); return q; },
+              gt(key, value) { filters.push(row => row[key] !== undefined && row[key] > value); return q; },
+              gte(key, value) { filters.push(row => row[key] !== undefined && row[key] >= value); return q; },
+              lt(key, value) { filters.push(row => row[key] !== undefined && row[key] < value); return q; },
+              lte(key, value) { filters.push(row => row[key] !== undefined && row[key] <= value); return q; },
+            };
+            build(q);
+          }
+          return chain;
+        },
+        filter(build) {
+          const value = (x, row) => typeof x === "function" ? x(row) : x;
+          const q = {
+            field: f => row => f.split(".").reduce((v, part) => v?.[part], row),
+            eq: (a, b) => row => value(a, row) === value(b, row),
+            neq: (a, b) => row => value(a, row) !== value(b, row),
+            and: (...conds) => row => conds.every(c => value(c, row)),
+            or: (...conds) => row => conds.some(c => value(c, row)),
+          };
+          filters.push(build(q));
+          return chain;
+        },
         order(direction) { desc = direction === "desc"; return chain; },
         async first() { return structuredClone(selected()[0] ?? null); },
         async take(count) { return structuredClone(selected().slice(0, count)); },

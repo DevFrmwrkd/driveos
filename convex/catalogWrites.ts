@@ -24,6 +24,7 @@ import { internal } from "./_generated/api";
 import { catalogScope, cleanupReservations, dirtyCatalog } from "./files";
 import { tenantFilesMode } from "./filesBackend";
 import { safeError } from "./filesStoreConfig";
+import { bumpCatalogVersion } from "./catalogOutboxQueue";
 import { planCatalogUpload, type UploadFile } from "./catalogPlanner";
 import { catalogFingerprintMatches, catalogKnownFingerprintMatches, catalogPathWithin, catalogReceipt, type CatalogReceipt } from "./catalogObservations";
 import { readFilesByDrivePaths, readFilesByIds, rowFromDoc, tenantDatabase, type CatalogDoc } from "./fileCatalog";
@@ -39,13 +40,6 @@ function json(data: unknown, status = 200, headers: Record<string, string> = {})
 const updateAgent = () => json({ error: "This workspace's catalog moved to the Turso file store. Update the DriveOS agent to keep scanning." }, 409);
 const frozen = () => json({ error: "The catalog is paused for maintenance. Retry later." }, 503, { "Retry-After": String(FREEZE_RETRY_SECONDS) });
 const retrySoon = (error: string) => json({ error }, 503, { "Retry-After": String(CONFLICT_RETRY_SECONDS) });
-
-export async function bumpCatalogVersion(ctx: any, tenantId: string) {
-  const row = await ctx.db.query("catalogVersions").withIndex("by_tenant", (q: any) => q.eq("tenantId", tenantId)).first();
-  const now = Date.now();
-  if (row) await ctx.db.patch(row._id, { version: row.version + 1, updatedAt: now });
-  else await ctx.db.insert("catalogVersions", { tenantId, version: 1, updatedAt: now });
-}
 
 export async function writeFrozen(ctx: any, tenantId: string) {
   const row = await ctx.db.query("filesStoreDatabases").withIndex("by_tenant", (q: any) => q.eq("tenantId", tenantId)).first();

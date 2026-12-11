@@ -5,8 +5,9 @@
 // the rows as a FileSource; every Convex check and write still happens in one
 // transaction, only the freshness of the file rows changes. This module
 // registers no functions.
-import { jsonToConvex, v } from "convex/values";
+import { ConvexError, jsonToConvex, v } from "convex/values";
 import { serverDatabaseClient, type ServerDatabase } from "./filesStoreTokens";
+import { safeError } from "./filesStoreConfig";
 import { toFileRow } from "./filesStoreRows";
 import type { FetchLike, PipelineClient } from "../packages/shared/src/filesStore/pipeline";
 import { fileRowFromSql, type FileRow } from "../packages/shared/src/filesStore/rows";
@@ -87,13 +88,28 @@ export async function readFilesByDrivePaths(client: PipelineClient, driveId: str
 
 // ---- File sources -------------------------------------------------------------
 
-/** Thrown when mutation code asks a snapshot for a row the action did not read. Retry with a fresh read. */
-export class SnapshotMiss extends Error {
-  constructor(readonly fileId: string) {
-    super("A file changed while this request was prepared. Try again.");
-    this.name = "SnapshotMiss";
-  }
+export const SNAPSHOT_MISS = "SNAPSHOT_MISS";
+
+/**
+ * Thrown when mutation code asks a snapshot for a row the action did not read.
+ * A ConvexError, so the transaction rolls back and the calling action sees
+ * `data.code === "SNAPSHOT_MISS"` and retries with that id read as well.
+ */
+export function snapshotMiss(fileId: string) {
+  return new ConvexError({ code: SNAPSHOT_MISS, fileId, message: "A file changed while this request was prepared. Try again." });
 }
+
+export function snapshotMissId(error: unknown): string | null {
+  const data = (error as any)?.data;
+  return data && typeof data === "object" && data.code === SNAPSHOT_MISS && typeof data.fileId === "string" ? data.fileId : null;
+}
+
+/** Validator for the snapshot an action passes to a mutation: [id, row or null] pairs. */
+export const fileSnapshotValidator = v.array(v.object({ id: v.string(), doc: v.union(catalogDocValidator, v.null()) }));
+export type FileSnapshotEntries = { id: string; doc: CatalogDoc | null }[];
+export const snapshotEntries = (snapshot: Record<string, CatalogDoc | null>): FileSnapshotEntries =>
+  Object.entries(snapshot).map(([id, doc]) => ({ id, doc }));
+export const snapshotFromEntries = (entries: FileSnapshotEntries) => snapshotFileSource(Object.fromEntries(entries.map(entry => [entry.id, entry.doc])));
 
 export interface FileSource {
   /** The row (deleted or not), or null if it does not exist. */
@@ -114,7 +130,7 @@ export function convexFileSource(ctx: any): FileSource {
 export function snapshotFileSource(entries: Record<string, CatalogDoc | null>): FileSource {
   return {
     async get(fileId: string) {
-      if (!Object.prototype.hasOwnProperty.call(entries, fileId)) throw new SnapshotMiss(fileId);
+      if (!Object.prototype.hasOwnProperty.call(entries, fileId)) throw snapshotMiss(fileId);
       return entries[fileId] ? { ...entries[fileId] } : null;
     },
   };
@@ -126,4 +142,15 @@ export async function readSnapshot(client: PipelineClient, ids: string[], tenant
   const out: Record<string, CatalogDoc | null> = {};
   for (const id of new Set(ids)) out[id] = found.get(id) ?? null;
   return out;
+}
+
+/** For HTTP actions: the rows for these ids from the caller's workspace database, as snapshot entries. */
+export async function tursoSnapshot(ctx: any, tenantId: string, ids: string[], deps: { fetch?: FetchLike } = {}): Promise<FileSnapshotEntries> {
+  if (!ids.length) return [];
+  const db = await tenantDatabase(ctx, tenantId, deps);
+  try {
+    return snapshotEntries(await readSnapshot(db.client, ids, tenantId));
+  } catch (error) {
+    throw new Error(safeError(error, db.secrets));
+  }
 }

@@ -371,10 +371,13 @@ test("cloud upserts key on (provider, provider_file_id); new catalog ids are not
   const cloud = { id: "c1", provider: "google_drive", providerFileId: "p1", cloudConnectionId: "conn", name: "a", path: "/a", parentId: "root",
     sizeBytes: 10, mimeType: "video/mp4", md5Checksum: null, modifiedTime: 1.5, trashed: false, projectId: null, classification: "RAW", metadata: null, syncedAt: 10 };
   await client.execute(store.upsertCloudFiles([cloud, { ...cloud, id: "c2", providerFileId: "p2" }]));
-  await client.execute(store.upsertCloudFiles([{ ...cloud, id: "ignored", name: "renamed", trashed: true }]));
-  assert.deepEqual((await rowsOf(client, "SELECT id, name, trashed FROM cloud_files ORDER BY id")).map(r => ({ ...r })),
-    [{ id: "c1", name: "renamed", trashed: 1 }, { id: "c2", name: "a", trashed: 0 }]);
-  assert.deepEqual((await client.execute([store.listCloudFiles({ connectionId: "conn", limit: 10 })]))[0].rows.map(r => r.id), ["c2"]);
+  await client.execute([{ sql: "UPDATE cloud_files SET trashed = 1 WHERE id = 'c2'" }]);
+  await client.execute(store.upsertCloudFiles([{ ...cloud, id: "ignored", name: "renamed", cloudConnectionId: "other", trashed: false },
+    { ...cloud, id: "ignored2", providerFileId: "p2", name: "b" }]));
+  // Like the Convex patch: name and metadata fields change; id, connection and trashed stay.
+  assert.deepEqual((await rowsOf(client, "SELECT id, name, cloud_connection_id, trashed FROM cloud_files ORDER BY id")).map(r => ({ ...r })),
+    [{ id: "c1", name: "renamed", cloud_connection_id: "conn", trashed: 0 }, { id: "c2", name: "b", cloud_connection_id: "conn", trashed: 1 }]);
+  assert.deepEqual((await client.execute([store.listCloudFiles({ connectionId: "conn", limit: 10 })]))[0].rows.map(r => r.id), ["c1"]);
   const seen = new Set();
   for (let i = 0; i < 200; i++) {
     const id = store.newCatalogId();

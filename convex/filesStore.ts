@@ -266,6 +266,8 @@ export async function cutoverFailures(ctx: any, tenantId: string, confirm: strin
   if (row && needsBackfill(row)) failures.push("3: the workspace needs a backfill (marked dirty, never copied, or a backfill is in progress).");
   const running = await runningRunFor(ctx, tenantId, ["backfill", "verify", "reverse"]);
   if (running) failures.push(`3: ${running.kind} run ${running._id} is still running for this workspace.`);
+  if (await ctx.db.query("catalogOutbox").withIndex("by_tenant_created", (q: any) => q.eq("tenantId", tenantId)).first())
+    failures.push("3: catalog changes from an earlier Turso period are still waiting in the outbox.");
   // 4. A fresh verify at the current catalog generation.
   const generation = catalogGeneration(await analysisStateForTenant(ctx, tenantId));
   const verify = row?.lastVerify;

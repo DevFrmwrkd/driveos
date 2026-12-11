@@ -3,7 +3,8 @@ import { internalMutation, internalQuery, mutation, query } from "./_generated/s
 import { internal } from "./_generated/api";
 import { requireMember, requireRole, inTenant } from "./access";
 import { insertApprovedJob } from "./jobUtils";
-import { markFilesMirrorDirty } from "./filesBackend";
+import { markFilesMirrorDirty, tenantFilesMode } from "./filesBackend";
+import { enqueueCatalogChange } from "./catalogOutboxQueue";
 import { windowsCatalogRoot, windowsVolumeRoot } from "../packages/shared/src/index";
 
 // Max file rows deleted per transaction when removing a drive's catalog. Convex
@@ -175,6 +176,13 @@ async function deleteDriveCatalog(
     message: `Stopped tracking drive "${label}". Removing its file records in the background.`,
     createdAt: Date.now(),
   });
+
+  // A workspace on Turso: its Convex rows stay as they were at the switch;
+  // the outbox deletes the drive's Turso rows in pages of 500.
+  if (await tenantFilesMode(ctx, tenantId) === "turso") {
+    await enqueueCatalogChange(ctx, tenantId, "purgeDrive", { driveId: String(driveId) });
+    return;
+  }
 
   // Kick off paged file deletion (bounded per transaction, self-reschedules).
   await ctx.scheduler.runAfter(0, internal.drives.purgeDriveFiles, {
