@@ -1,119 +1,164 @@
-# Turso file store runbook (PR A)
+# Turso file store runbook (PR A + PR B)
 
 This runbook covers the per-workspace Turso copy of DriveOS file rows: setup,
-migrations, switching the backend, backfill, verify, credentials and rollback.
-PR A keeps Convex authoritative. Reads still come from Convex; Turso reads and
-SQL duplicate analysis arrive in PR B, and deleting Convex rows in PR C.
+migrations, the `dual` mirror, switching single workspaces to Turso, backfill,
+verify, credentials, the outbox, SQL analysis and rollback (the reverse run).
 
-Every production step in section 10 needs the owner's OK first.
+- PR A: Convex is authoritative; `dual` mirrors rows to Turso.
+- PR B: a workspace can be **switched** to Turso. Its file rows then live only
+  in Turso; Convex keeps everything else. Deleting the old Convex file rows is
+  PR C and needs the owner's OK.
+
+Every production step in section 13 needs the owner's OK first, and a
+security review comes before any production step.
 
 ## 1. Where data lives
 
 | Data | Where | Notes |
 |---|---|---|
 | Workspaces, members, machines, drives, projects, scans, duplicate groups, recommendations, cleanup jobs, quarantine, audit | Convex | Unchanged. |
-| `files`, `cloudFiles` (one row per file) | Convex (authoritative) **and**, in `dual` mode, one Turso database per workspace | Tables `files` and `cloud_files` in Turso. Row `id` = the Convex `_id`. |
-| Database registry (`filesStoreDatabases`) and run state (`filesStoreRuns`) | Convex | Ids, statuses and counts only. Never a token or a file path. |
+| `files`, `cloudFiles` (one row per file), workspace in `convex` or `dual` mode | Convex (authoritative); in `dual` also one Turso database per workspace | Tables `files` and `cloud_files` in Turso. Row `id` = the Convex `_id`. |
+| Same, workspace switched to Turso (`turso` mode) | Turso only | Convex rows stop changing at the switch (kept until PR C). Rows created in Turso get ids of `t` + 31 base32 characters. |
+| Database registry (`filesStoreDatabases`), run state (`filesStoreRuns`) | Convex | Ids, statuses and counts only. Never a file path; never a plain token. |
+| Server Turso tokens (`filesStoreServerTokens`) | Convex | One 12-hour token per database, AES-256-GCM encrypted with `FILES_STORE_TOKEN_KEY`. |
+| File changes waiting for Turso (`catalogOutbox`), dashboard reload counter (`catalogVersions`) | Convex | See section 9. |
 
-Only `files` and `cloudFiles` hold one row per file in `convex/schema.ts`.
-`analysisWorkspaces` / `analysisEntries` are temporary analysis state; PR B
-removes them instead of moving them.
+`analysisWorkspaces` / `analysisEntries` are temporary analysis state for the
+Convex engine. Turso workspaces never use them (section 10); they are dropped
+in PR C after `analysisWorkspace:drainTenant` empties them.
 
-The single data-access module is `packages/shared/src/filesStore/`:
-`pipeline.ts` (the `/v2/pipeline` client), `rows.ts`, `migrate.ts`, the
-migrations and `platform.ts` (Turso Platform API, imported by Convex only).
+The data-access module is `packages/shared/src/filesStore/`: `pipeline.ts`
+(the `/v2/pipeline` client, including `executeTransaction`), `rows.ts`,
+`catalog.ts` (every Turso-mode statement), `migrate.ts`, the migrations and
+`platform.ts` (Turso Platform API, imported by Convex only).
 
 ## 2. Environment variables (Convex env)
 
 | Name | Secret | Set by | Value |
 |---|---|---|---|
-| `FILES_BACKEND` | no | operator | unset or `convex` (default), `dual`. `turso` behaves as `dual` until PR B; any other value behaves as `convex`. |
+| `FILES_BACKEND` | no | operator | unset or `convex` (default), `dual`, or `turso` (= `dual`, and the switch command may run). Any other value behaves as `convex`. |
+| `FILES_STORE_TOKEN_KEY` | **yes** | owner only | Base64 of 32 random bytes. Encrypts the server's cached Turso tokens. Required by the switch. Generate with `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`. |
 | `TURSO_ORG` | no | owner | `frmwrkd` |
 | `TURSO_API_TOKEN` | **yes** | owner only | Platform API token: create databases, mint and rotate database tokens, read usage. |
 | `TURSO_GROUP` | no | operator | `default` on dev. |
 | `TURSO_DB_PREFIX` | no | operator | `driveos-dev` on dev. Must match `^[a-z][a-z0-9-]{2,23}$`. Use a different prefix per environment. |
 | `TURSO_MAX_DATABASES` | no | operator | Cap on registry rows (default 25). |
-| `TURSO_AGENT_TOKEN_MINUTES` | no | operator | Agent token lifetime, default 60, clamped to 15–240. |
+| `TURSO_AGENT_TOKEN_MINUTES` | no | operator | Agent token lifetime (`dual` only), default 60, clamped to 15–240. |
 | `DRIVEOS_ENABLE_SYNTHETIC_SEED` | no | operator | `1` on dev only, for `filesStoreDevSeed`. Never on prod. |
-| `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` | yes | owner | For the shared `driveos-dev` database. Not used by the code. |
 
 Missing or invalid Turso settings make the store `not_configured`: agents get
 `mode: "convex"` and nothing is created.
 
-**Never run `npx convex env list`, and never `npx convex env get` a `TURSO_*`
-secret.** Both print values. To change a secret, the owner sets it in the
-Convex dashboard (Settings → Environment Variables).
+**While any workspace is on Turso, never remove a `TURSO_*` variable or
+`FILES_STORE_TOKEN_KEY`.** Without Turso configured, the code can no longer
+reach those workspaces' rows. Changing the key only drops the cached tokens.
+
+**Never run `npx convex env list`, and never `npx convex env get` a secret.**
+Both print values. The owner sets secrets in the Convex dashboard.
 
 ## 3. Provisioning
 
-- Database name: `${TURSO_DB_PREFIX}-${tenantId}` (lowercase, at most 64
-  characters), created in `TURSO_GROUP`. The code only touches names with its
-  own prefix and has no delete function.
+- Database name: `${TURSO_DB_PREFIX}-${tenantId}`, created in `TURSO_GROUP`.
+  The code only touches names with its own prefix and has no delete function.
 - A database is created lazily, only for a workspace that already has Convex
   file rows and only while the registry has fewer than `TURSO_MAX_DATABASES`
-  rows (sign-up is open). Triggers: an agent asking for credentials in `dual`
-  mode, a backfill, or by hand:
+  rows (sign-up is open). By hand:
 
   ```
   npx convex run filesStoreActions:provisionTenant '{"tenantId":"<id>"}'
-  ```
-- Provisioning is claimed for 2 minutes per workspace. A failed attempt is
-  retried after 5 minutes; `lastError` holds a sanitized reason.
-- Check Platform API access (prints statuses only):
-
-  ```
   npx convex run filesStoreActions:checkPlatformAccess
   ```
-  A `unauthorized (HTTP 403)` result means the owner must issue a new API token
-  (group-scoped, scopes `read`, `db:create`, `db:mint-token`, `db:rotate-creds`).
 
 ## 4. Migrations
 
-- Add `packages/shared/src/filesStore/migrations/000N_name.sql`. **Every
-  statement must be safe to re-run** (`IF NOT EXISTS`, idempotent updates): a
-  pipeline keeps going after a failed statement, and the version is recorded
-  only when all statements succeeded.
-- Embed it: `node scripts/files-store-embed-migrations.mjs` (the SQL test fails
-  if the embedded file differs from the `.sql` files).
-- Deploy, then apply to every registered database:
+- Add `packages/shared/src/filesStore/migrations/000N_name.sql`. **Either every
+  statement can be re-run** (`IF NOT EXISTS`, idempotent updates; the version
+  is recorded only when all succeeded), **or the migration is marked
+  transactional**: its first line is exactly `-- driveos:transaction`, and the
+  runner applies all its statements plus its version row in one transaction.
+- Embed it: `node scripts/files-store-embed-migrations.mjs`.
+- Deploy, then right away apply to every registered database (agents and the
+  server only use databases at the latest version):
 
   ```
   npx convex run filesStoreActions:migrateAll
   ```
-- Credentials are only issued for databases at the latest schema version, so
-  agents stay on Convex for a database until its migration finished. A changed
-  checksum of an applied migration marks the database `failed` with
-  `migration checksum drift vN`; never edit an applied migration.
+- Never edit an applied migration (checksum drift marks the database `failed`).
 
-## 5. Switching the backend
+**0002 (`WITHOUT ROWID`)** rebuilds `files` as a `WITHOUT ROWID` table, drops
+the unused `files_classification` index and adds `catalog_state` (the catalog
+generation). It is transactional. On prod, apply it **before any copy**, while
+`files` is still empty. Measured cost: see the PR B description.
 
-- `convex` → `dual`: `npx convex env set FILES_BACKEND dual`. Takes effect on the
-  next function call; no deploy needed.
-  - Agents 1.2.x+ with this change ask `/api/filesStoreCredentials` at scan and
-    watch start, then write the rows Convex accepted to their workspace
-    database. Older agents keep working; their uploads mark the workspace
-    "needs backfill".
-  - Convex keeps every upload rule (sub-1 MB skip, scan-root check, project
-    matching, `observationRevision` fence) and returns the accepted rows.
-- `turso` is not available until PR B (it behaves as `dual`).
-- While in `dual`, do not run `compaction:run` or `tenants:backfillExistingData`:
-  both change Convex rows without the mirror. If you must, run a backfill after.
+## 5. Modes: `dual` and switching workspaces to Turso
 
-### What marks a workspace "needs backfill"
+- `convex` → `dual`: `npx convex env set FILES_BACKEND dual` (agents mirror
+  accepted rows; Convex keeps every rule). Unchanged from PR A.
+- `FILES_BACKEND=turso` behaves as `dual` for every workspace and allows the
+  switch command for single workspaces.
+- A switched workspace stays on Turso whatever `FILES_BACKEND` says (as long
+  as Turso is configured). Setting `FILES_BACKEND=convex` does **not** move it
+  back; only the reverse run does (section 12).
 
-`mirrorDirtySince` is set (once) by uploads from agents without the mirror
-protocol, a failed agent mirror write (`/api/filesMirrorStatus`), restore,
-quarantine, drive removal (purge), cloud metadata uploads, and the dev seed.
+### The switch (`filesStore:cutover`)
 
-**Accepted gap:** if an agent crashes after Convex accepted a batch but before
-its Turso write, nothing marks the workspace. Verify (section 7) is the gate
-that catches this; always verify before any switch.
+```
+node scripts/files-store-run.mjs cutover --tenants <id> --confirm <deployment>:<tenantId>
+```
 
-## 6. Backfill (= reconcile)
+It changes nothing unless every check passes, and lists each failing check:
+
+1. `FILES_BACKEND=turso`, Turso configured, `FILES_STORE_TOKEN_KEY` valid.
+2. The database is ready at the latest schema version (`migrateAll`).
+3. No backfill needed or running, no verify/backfill/reverse run for the
+   workspace, empty outbox.
+4. The last verify passed, ran within 30 minutes, and recorded the current
+   catalog generation (verify keeps PASS only if the generation did not change
+   while it ran).
+5. No cleanup job approved, queued or running.
+6. Every active quarantine item has a `machineId`
+   (`npx convex run cleanup:backfillQuarantineMachines '{"tenantId":"<id>"}'`
+   in `dual` mode, until `isDone`).
+7. Every drive has a machine and the current identity version.
+8. Every machine seen in the last 30 days runs agent 1.2.2 or newer.
+9. `--confirm` names this deployment (from `CONVEX_CLOUD_URL`, see
+   `filesStore:deploymentIdentity`) and the workspace.
+
+On success, in one transaction: `primary = "turso"`, the catalog generation
+moves, an analysis is queued (it stores Duplicate Center's copy details), the
+database credentials are rotated (dual-mode agent tokens stop working) and an
+audit entry is written.
+
+### What changes for a workspace on Turso
+
+- **Writers.** Only Convex server code writes to Turso. Agents get
+  `mode: "convex", reason: "backend_convex", writer: "server"` from
+  `/api/filesStoreCredentials` (agents up to 1.2.6 then do not mirror).
+- **Agent uploads** (`uploadBatch`, `getCatalogReceipts`, `reportMissingFiles`)
+  run the same rules from `convex/catalogPlanner.ts` as the Convex path, read
+  and write Turso through `convex/catalogWrites.ts` in one transaction, and
+  answer 409 to agents without receipt protocol 1 or a drive id, 503
+  (Retry-After 300) during a write freeze, 503 (Retry-After 5) when rows kept
+  changing.
+- **Cleanup** (approve, agent poll, job reports, restore) reads file rows from
+  Turso in an action first, then runs the same mutation code on that copy.
+  Rows can be a few seconds old. Safety still holds: reservations and job
+  state are transactional in Convex, pending outbox changes block approval,
+  and the agent re-hashes the file and its keep copy before moving anything.
+- **Dashboard** file lists and the cleanup preview use `filesRead.*` actions
+  and reload when `filesRead:catalogState` moves. Old tabs get empty lists
+  from the old queries, never stale rows. Duplicate Center reads the copy
+  details stored on each group.
+- **Never run on a Turso workspace:** backfill and verify (they refuse a named
+  Turso workspace and skip it otherwise; **backfill's sweep would delete every
+  row created since the switch**), `compaction:run` (skips its rows),
+  `tenants:backfillExistingData`, `seed`, `filesStoreDevSeed` (all refuse).
+
+## 6. Backfill (= reconcile, `dual` workspaces only)
 
 ```
 node scripts/files-store-run.mjs backfill --dry-run          # counts only, reads Convex, works in any mode
-node scripts/files-store-run.mjs backfill                    # copy + sweep (needs FILES_BACKEND=dual)
+node scripts/files-store-run.mjs backfill                    # copy + sweep (needs FILES_BACKEND=dual or turso)
 node scripts/files-store-run.mjs backfill --tenants a,b      # by id or slug
 node scripts/files-store-run.mjs backfill --skip qa-1,qa-2   # skip wins over allow
 node scripts/files-store-run.mjs resume --run <runId>
@@ -121,31 +166,13 @@ node scripts/files-store-run.mjs cancel --run <runId>
 node scripts/files-store-run.mjs status
 ```
 
-In PR A the script refuses every deployment except `dev:nautical-giraffe-891`
-and loopback backends. Without the script, the same functions are
-`filesStore:startBackfill`, `filesStore:runStatus`, `filesStore:resumeRun`,
-`filesStore:cancelRun`.
+Per workspace a run provisions the database, copies legacy rows without a
+`tenantId` (routed through their drive), copies the workspace's `files` and
+`cloudFiles` in pages of 500, then sweeps Turso rows Convex no longer has.
+Idempotent, resumable, 4-minute slices. Re-run until `needsBackfill: false`.
 
-Per workspace a run: provisions the database, opens a pass (clears the dirty
-mark; later marks need another pass), copies legacy rows without a `tenantId`
-(routed through their drive; rows with no known drive are `orphans`), copies
-the workspace's `files` and `cloudFiles` in pages of 500, then sweeps:
-drives that have rows in Turso but none in Convex are removed, and for drives
-where Turso has more rows than Convex, older rows Convex no longer has are
-deleted. Rows written at or after the pass started are never swept.
-
-- Idempotent: unchanged rows write nothing (a second run shows `upserted 0`).
-- Resumable: the run saves its position after every page and works in
-  4-minute slices. If it fails, fix the cause and `resume`.
-- Totals per workspace: read, upserted, rowsWritten, unchanged, conflicts,
-  invalid, healed, swept. Logs carry ids and counts only.
-- `conflicts` are two Convex rows with the same `(drive, path)`. They fail
-  verify until resolved. A stale Turso row holding the same key (deleted in
-  Convex) is removed automatically and counted as `healed`.
-- Re-run until `filesStore:status` shows `needsBackfill: false` for every
-  workspace in scope (exit code 1 means "another pass needed or issues").
-- `--write-factor f` adds `rows × f` to a dry run when index writes count
-  (from the measurement in section 10).
+A dry run reads every Convex file row once, makes no Platform API call,
+creates no registry row and writes only its own run record.
 
 ## 7. Verify
 
@@ -153,72 +180,125 @@ deleted. Rows written at or after the pass started are never swept.
 node scripts/files-store-run.mjs verify [--tenants a,b] [--skip c]
 ```
 
-For each workspace: row counts, active counts and a SHA-256 checksum over every
-copied field of every row, per drive (Convex vs Turso); a 200-row field-by-field
-sample; the duplicate groups (Convex rows grouped by the same key as
-`convex/duplicates.ts` vs `GROUP BY` SQL on Turso); and, when the published
-analysis is current, every open Duplicate Center group must exist in SQL with
-the same size.
+Counts, checksums per drive, a 200-row field sample and the duplicate groups,
+Convex vs Turso. PASS (0), FAIL (1), INCONCLUSIVE (2), error (3). A PASS is
+recorded with the catalog generation it started at, and turns INCONCLUSIVE if
+the generation changed while verify ran.
 
-| Verdict | Exit | Meaning |
-|---|---|---|
-| PASS | 0 | Everything matches. |
-| FAIL | 1 | A mismatch that activity does not explain. The report lists ids and field names, never values. |
-| INCONCLUSIVE | 2 | Mismatches only where there was activity after verify started (a later scan, a later dirty mark, rows mirrored later). Re-run in a quiet window. |
-| error | 3 | Precondition or run failure. |
+## 8. Credentials and tokens
 
-Cost: verify reads every Convex file row about twice (digests and duplicate
-groups) and every Turso row once. Run it deliberately, not on a schedule.
+- `dual`: `/api/filesStoreCredentials` mints a short-lived token for the
+  machine's own workspace database (PR A behaviour).
+- `turso`: agents get no token. The server mints one full-access 12-hour token
+  per database and caches it encrypted (`FILES_STORE_TOKEN_KEY`, bound to
+  `tenantId:dbName`). On a Turso 401 the cached token is dropped and one new
+  token is minted. Without the key every call mints a token (slow; warns).
+- Revoking or removing a machine, the switch, and the reverse run schedule
+  `filesStoreActions:rotateTenantCredentials`, which also deletes the cached
+  token. Rotation can affect the whole group outside AWS: other workspaces'
+  agents get one 401 and fetch new credentials; the server re-mints.
 
-## 8. Credentials and rotation
+## 9. The outbox (`turso` workspaces)
 
-- `POST /api/filesStoreCredentials` (machine token required): re-reads the
-  machine row (revoked, removed, re-issued or foreign tokens get 401), applies a
-  per-machine limit (12/hour, burst 6), mints a full-access token for that
-  workspace's database only, checks the machine again, and returns it. The
-  token is never stored, logged or passed between Convex functions; the agent
-  keeps it in memory only.
-- Revoking or removing a machine schedules `filesStoreActions:rotateTenantCredentials`,
-  which invalidates every token of that workspace's database (on AWS only that
-  database). Other machines in the workspace get a 401 from Turso, fetch new
-  credentials once and continue. By hand:
+Mutations cannot call Turso. Finished quarantines and restores, drive
+removals and dashboard cloud uploads queue a `catalogOutbox` row in the same
+transaction; `catalogOutbox:drain` applies them in order, one Turso
+transaction each (file changes also move `catalog_state.generation`), then
+moves `catalogVersions`.
+
+- Failures retry with backoff. After 10 attempts a change is **stuck**: an
+  audit entry (`files_store_outbox_stuck`) is written, `filesStore:status`
+  counts it under `outbox`, and later changes wait behind it (order matters).
+- After fixing the cause:
 
   ```
-  npx convex run filesStoreActions:rotateTenantCredentials '{"tenantId":"<id>"}'
+  npx convex run catalogOutbox:retryStuck '{"tenantId":"<id>"}'
   ```
-- A database token can run any SQL on its own workspace database. Convex stays
-  authoritative in PR A, and verify gates any switch.
+- Cleanup approval, every SQL analysis publish step, the reverse run and
+  PR C wait for an empty outbox. The outbox pauses during a write freeze.
 
-## 9. Rollback
+## 10. SQL analysis (`turso` workspaces)
 
-- `npx convex env set FILES_BACKEND convex` takes effect at once: Convex stops
-  returning rows to mirror and stops marking workspaces, and agents get
-  `mode: "convex"` at their next credentials request. Turso data stays in place.
-- A code rollback must keep `filesStoreDatabases` and `filesStoreRuns` in
-  `convex/schema.ts` while they hold documents, or the schema push fails.
-- Turso databases are never deleted by code. Delete test databases by hand in
-  the Turso dashboard if wanted.
+`analysisRunner.begin` starts `convex/analysisSql.ts` for a Turso workspace:
+count (file limit), exact and likely groups straight from SQL (ranked by the
+same trust score, at most 512 listed copies, the first 20 stored on the group
+for Duplicate Center), prune (user decisions kept), then recommendations
+(cache/proxies, project moves and archives, cloud backups, duplicate removal)
+with the same rules, caps and texts. Each step commits through a mutation that
+checks ownership, deadline, the catalog generation and an empty outbox; any
+change to the Turso catalog during the run stops it ("catalog changed"). On
+an exact score tie SQL keeps the lower id; recommendations may list files in a
+different order.
 
-## 10. Production checklist (not run in PR A; each step needs the owner's OK)
+## 11. Measurement
 
-1. Owner creates a separate prod group and a group-scoped API token without
+`filesStoreJobs:measureWrites` (dev only):
+
+```
+npx convex run filesStoreJobs:measureWrites '{"tenantId":"<id>","scenario":"schema-compare","rows":1000}'
+```
+
+creates `measure_v1` (0001 schema) and `measure_v2` (0002 schema) in the
+workspace database, writes the same rows to both, reports rows written per
+step (insert, unchanged re-save, hash change, soft delete) and drops both.
+
+## 12. Rollback
+
+- **Code rollback** must keep every PR A/B table (`filesStoreDatabases`,
+  `filesStoreRuns`, `filesStoreServerTokens`, `catalogOutbox`,
+  `catalogOutboxLeases`, `catalogVersions`) in `convex/schema.ts` while they
+  hold documents, or the schema push fails. It must not ship while any
+  workspace is on Turso.
+- **`dual` workspaces:** `npx convex env set FILES_BACKEND convex` (PR A
+  behaviour; Turso data stays in place).
+- **A workspace on Turso: the reverse run.** Changing `FILES_BACKEND` does not
+  switch it back.
+
+  ```
+  node scripts/files-store-run.mjs reverse --tenants <id> --confirm <deployment>:<tenantId> --dry-run   # counts only
+  node scripts/files-store-run.mjs reverse --tenants <id> --confirm <deployment>:<tenantId>
+  ```
+
+  Requires the workspace on Turso, no active cleanup jobs and an empty outbox.
+  It sets a write freeze (agent uploads get 503, cleanup approvals, restores,
+  drive removals and cloud uploads refuse, the outbox pauses), waits 2 minutes
+  for in-flight writes, deletes the workspace's Convex rows Turso no longer
+  has, patches the rest from Turso and inserts Turso-created rows with new
+  Convex ids (files and cloud files), points active quarantine items at the new
+  ids, then clears the switch and the freeze, moves the generation, queues an
+  analysis and marks the workspace as needing a copy. **Then run backfill and
+  verify.** Cancelling a reverse run lifts its freeze and leaves the workspace
+  on Turso. Legacy Convex rows without a `tenantId` are not swept.
+- After PR C deletes Convex rows, switching back needs a restore first (PR C
+  runbook).
+- Turso databases are never deleted by code.
+
+## 13. Production checklist (each step needs the owner's OK)
+
+0. **Security review** of PR B (writer model, token cache, write freeze and
+   outbox, the new public actions' limits, the confirm strings).
+1. Owner creates the prod group and a group-scoped API token without
    `db:delete`; sets `TURSO_API_TOKEN`, `TURSO_ORG`, `TURSO_GROUP`,
-   `TURSO_DB_PREFIX` (for example `driveos-prod`) on prod.
-2. Prepare the prod overlay: prod runs a composed rollout profile, so these
-   changes ship as an overlay on that profile, not as `main`.
-3. Dry run on prod (counts) and share the measured rows-written factor:
-   `node scripts/files-store-run.mjs backfill --dry-run` (after the script's
-   prod support lands in PR B).
-4. Switch prod to `dual`, backfill (optionally `--skip` the QA workspaces).
-5. Verify until PASS.
+   `TURSO_DB_PREFIX` (e.g. `driveos-prod`) and `FILES_STORE_TOKEN_KEY` on prod.
+2. Prepare the prod overlay (prod runs a composed rollout profile). PR B
+   touches many files that overlay also covers; reconcile them first.
+3. Deploy, then `migrateAll` so new databases start at schema v2 before any
+   copy.
+4. Dry run (counts only; reads every prod file row once):
+   `node scripts/files-store-run.mjs backfill --dry-run --deployment prod:<name>`.
+   On any non-dev deployment the script runs only `status` and
+   `backfill --dry-run` unless a command also passes `--allow-write prod:<name>`.
+5. `dual`, backfill (optionally `--skip` QA workspaces), verify until PASS.
+6. Switch single workspaces with `cutover` (`--allow-write prod:<name>`).
 
-## 11. Dev cleanup
+## 14. Dev cleanup
 
 ```
-npx convex run filesStoreDevSeed:clear '{"tenantId":"<id>"}'   # repeat until done is true
-npx convex env set FILES_BACKEND convex                          # optional
+npx convex run filesStoreDevSeed:clear '{"tenantId":"<id>"}'   # repeat until done is true (dual workspaces only)
+node scripts/files-store-run.mjs reverse --tenants <id> --confirm <deployment>:<tenantId>   # for any switched test workspace
+npx convex env set FILES_BACKEND dual                            # leave dev in dual
 ```
 
-Delete the `driveos-dev-<tenantId>` test databases in the Turso dashboard if
-you no longer need them. The dev-run state (synthetic logins) lives in the OS
-temp folder `driveos-turso-dev-e2e`; delete it when finished.
+Delete `driveos-dev-<tenantId>` test databases in the Turso dashboard if you no
+longer need them. The dev-run state lives in the OS temp folder
+`driveos-turso-dev-e2e`; delete it when finished.

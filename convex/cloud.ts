@@ -1,8 +1,8 @@
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import { mutation, query } from "./_generated/server";
 import { requireMember, inTenant } from "./access";
 import { markFilesMirrorDirty, tenantFilesMode } from "./filesBackend";
-import { enqueueCatalogChange } from "./catalogOutboxQueue";
+import { CATALOG_PAUSED_MESSAGE, catalogFrozen, enqueueCatalogChange } from "./catalogOutboxQueue";
 import { newCatalogId } from "../packages/shared/src/filesStore/catalog";
 
 export const listConnections = query({
@@ -113,6 +113,7 @@ export const uploadCloudFileBatch = mutation({
 
     const timestamp = Date.now();
     const turso = await tenantFilesMode(ctx, tenantId) === "turso";
+    if (turso && await catalogFrozen(ctx, tenantId)) throw new ConvexError(CATALOG_PAUSED_MESSAGE);
 
     // A workspace on Turso: the outbox upserts by (provider, providerFileId),
     // updating the same fields the Convex patch below updates. The id is used

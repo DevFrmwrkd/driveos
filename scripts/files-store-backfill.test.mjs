@@ -51,6 +51,8 @@ test("a dry run reads Convex only and reports counts per workspace", async t => 
   try { status = await s.run("backfill", { dryRun: true }); } finally { restore(); }
   assert.equal(status.status, "completed");
   assert.equal(s.turso.databases.size, 0, "no databases are created");
+  assert.deepEqual(s.turso.calls, [], "a dry run makes no Platform API or database call");
+  assert.deepEqual(s.store.rows("filesStoreRuns").map(run => run.kind), ["backfill"], "it writes only its own run record");
   assert.equal(s.store.rows("filesStoreDatabases").length, 0);
   const alpha = status.report.tenants[s.catalog.alpha.tenant._id];
   assert.deepEqual({ rows: alpha.rows, active: alpha.active, deleted: alpha.deleted, drives: alpha.drives, legacyRouted: alpha.legacyRouted },

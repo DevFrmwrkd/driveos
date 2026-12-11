@@ -24,3 +24,10 @@ export async function outboxPending(ctx: any, tenantId: string): Promise<boolean
 }
 
 export const OUTBOX_PENDING_MESSAGE = "A recent file change is still being saved. Try again in a moment.";
+export const CATALOG_PAUSED_MESSAGE = "File operations are paused for maintenance. Try again later.";
+
+/** A write freeze (e.g. the reverse run) pauses every catalog change of a Turso workspace. */
+export async function catalogFrozen(ctx: any, tenantId: string): Promise<boolean> {
+  const row = await ctx.db.query("filesStoreDatabases").withIndex("by_tenant", (q: any) => q.eq("tenantId", tenantId)).first();
+  return Boolean(row?.writeFreeze);
+}

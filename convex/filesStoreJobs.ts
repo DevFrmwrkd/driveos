@@ -75,6 +75,8 @@ interface RunContext {
   ctx: any; runId: string; lease: string; run: any; position: any; totals: any; report: any;
   deadline: number; config: FilesStoreConfig | null; secrets: string[];
   clients: Map<string, { client: PipelineClient; dbName: string }>;
+  /** Delay before the next slice when a worker yields (the reverse run's grace period). */
+  delayMs?: number;
 }
 
 async function save(rc: RunContext, release = false) {
@@ -97,7 +99,10 @@ async function tenantClient(rc: RunContext, tenantId: string) {
   return entry;
 }
 
-async function withLease(ctx: any, runId: string, worker: (rc: RunContext) => Promise<"done" | "yield">, kind: "backfill" | "verify"): Promise<any> {
+type RunKind = "backfill" | "verify" | "reverse";
+const workerRef = (kind: RunKind) => kind === "backfill" ? internal.filesStoreJobs.backfill : kind === "verify" ? internal.filesStoreJobs.verify : internal.filesStoreJobs.reverse;
+
+async function withLease(ctx: any, runId: string, worker: (rc: RunContext) => Promise<"done" | "yield">, kind: RunKind): Promise<any> {
   const claim: any = await ctx.runMutation(internal.filesStore.claimRunLease, { runId });
   if (!claim.ok) return { status: claim.reason };
   const run = claim.run;
@@ -110,7 +115,7 @@ async function withLease(ctx: any, runId: string, worker: (rc: RunContext) => Pr
     const outcome = await worker(rc);
     if (outcome === "yield") {
       await save(rc, true);
-      await ctx.scheduler.runAfter(0, kind === "backfill" ? internal.filesStoreJobs.backfill : internal.filesStoreJobs.verify, { runId });
+      await ctx.scheduler.runAfter(rc.delayMs ?? 0, workerRef(kind), { runId });
       return { status: "yielded" };
     }
     await ctx.runMutation(internal.filesStore.finishRun, { runId, lease: rc.lease, status: "completed", totals: rc.totals, report: rc.report });
@@ -755,6 +760,102 @@ async function verdictFor(rc: RunContext, tenantId: string, acc: any, startedAt:
 export const verify = internalAction({
   args: { runId: v.string() },
   handler: async (ctx, args): Promise<any> => await withLease(ctx, args.runId, verifyWorker, "verify"),
+});
+
+// ---- Reverse run (PR B, D9) -------------------------------------------------
+//
+// Copies a Turso workspace back into Convex while its catalog writes are
+// frozen: after a grace period for in-flight writes, (1) deletes the
+// workspace's Convex rows that Turso no longer has (done first, so rows this
+// run inserts are never swept), (2) patches the Convex rows that Turso has
+// and inserts Turso-created rows with new ids, for files and cloud files,
+// (3) points active quarantine items at the new ids, (4) returns the
+// workspace to dual. A dry run counts only and freezes nothing.
+
+async function reverseWorker(rc: RunContext): Promise<"done" | "yield"> {
+  const p = rc.position;
+  const tenantId: string = rc.run.tenantIds[0];
+  const dryRun: boolean = rc.run.dryRun;
+  const t = rc.totals;
+  for (const key of ["swept", "patched", "unchanged", "inserted", "cloudSwept", "cloudPatched", "cloudUnchanged", "cloudInserted", "remapped", "unmapped"]) t[key] ??= 0;
+  if (p.phase === "grace") {
+    const wait = p.graceUntil - now();
+    if (wait > 0) { rc.delayMs = wait; return "yield"; }
+    Object.assign(p, { phase: "sweep", cursor: null });
+    await save(rc);
+  }
+  const { client } = await tenantClient(rc, tenantId);
+  const tables = { sweep: ["files", "files"], cloudSweep: ["cloudFiles", "cloud_files"] } as const;
+  for (const phase of ["sweep", "cloudSweep"] as const) {
+    while (p.phase === phase) {
+      if (outOfTime(rc)) return "yield";
+      const [table, sqlTable] = tables[phase];
+      const page = await rc.ctx.runQuery(internal.filesStore.reverseConvexPage, { tenantId, table, cursor: p.cursor });
+      const present = new Set<string>();
+      for (let i = 0; i < page.ids.length; i += 200) {
+        const ids = page.ids.slice(i, i + 200);
+        const [found] = await client.execute([{ sql: `SELECT id FROM ${sqlTable} WHERE id IN (${ids.map(() => "?").join(",")})`, args: ids }]);
+        for (const row of found.rows) present.add(String(row.id));
+      }
+      const missing = page.ids.filter((id: string) => !present.has(id));
+      if (missing.length && !dryRun) {
+        const result = await rc.ctx.runMutation(internal.filesStore.reverseDeleteRows, { runId: rc.runId, lease: rc.lease, tenantId, table, ids: missing });
+        if (!result.ok) throw new LostLease();
+      }
+      t[phase === "sweep" ? "swept" : "cloudSwept"] += missing.length;
+      p.cursor = page.isDone ? null : page.continueCursor;
+      if (page.isDone) Object.assign(p, phase === "sweep" ? { phase: "cloudSweep", cursor: null } : { phase: "copy", cursor: "" });
+      await save(rc);
+    }
+  }
+  const copies = { copy: ["files", "files", fileRowFromSql, ""], cloudCopy: ["cloudFiles", "cloud_files", cloudFileRowFromSql, "cloud"] } as const;
+  for (const phase of ["copy", "cloudCopy"] as const) {
+    while (p.phase === phase) {
+      if (outOfTime(rc)) return "yield";
+      const [table, sqlTable, fromSql, prefix] = copies[phase];
+      const [page] = await client.execute([{ sql: `SELECT * FROM ${sqlTable} WHERE id > ? ORDER BY id LIMIT 500`, args: [p.cursor ?? ""] }]);
+      const rows = page.rows.map(raw => (fromSql as (raw: any) => any)(raw));
+      if (rows.length) {
+        const result = await rc.ctx.runMutation(internal.filesStore.reverseApplyRows, { runId: rc.runId, lease: rc.lease, tenantId, table, rows, dryRun });
+        if (!result.ok) throw new LostLease();
+        const key = (name: string) => prefix ? `${prefix}${name[0].toUpperCase()}${name.slice(1)}` : name;
+        t[key("patched")] += result.patched; t[key("unchanged")] += result.unchanged; t[key("inserted")] += result.inserted;
+        p.cursor = String(rows[rows.length - 1].id);
+      }
+      if (rows.length < 500) Object.assign(p, phase === "copy" ? { phase: "cloudCopy", cursor: "" } : { phase: dryRun ? "finish" : "remap", cursor: null });
+      await save(rc);
+    }
+  }
+  if (p.phase === "remap") {
+    const candidates: { itemId: string; ids: string[] }[] = await rc.ctx.runQuery(internal.filesStore.reverseRemapCandidates, { tenantId });
+    const ids = [...new Set(candidates.flatMap(candidate => candidate.ids))];
+    const keys = [];
+    for (let i = 0; i < ids.length; i += 200) {
+      const chunk = ids.slice(i, i + 200);
+      const [found] = await client.execute([{ sql: `SELECT id, drive_id, path FROM files WHERE id IN (${chunk.map(() => "?").join(",")})`, args: chunk }]);
+      for (const row of found.rows) keys.push({ id: String(row.id), driveId: row.drive_id === null ? null : String(row.drive_id), path: String(row.path) });
+    }
+    if (keys.length) {
+      const result = await rc.ctx.runMutation(internal.filesStore.reverseRemap, { runId: rc.runId, lease: rc.lease, tenantId, keys });
+      if (!result.ok) throw new LostLease();
+      t.remapped += result.remapped; t.unmapped += result.unmapped;
+    }
+    Object.assign(p, { phase: "finish" });
+    await save(rc);
+  }
+  if (p.phase === "finish") {
+    rc.report.dryRun = dryRun;
+    if (dryRun) return "done";
+    const finished = await rc.ctx.runMutation(internal.filesStore.finishReverse, { runId: rc.runId, lease: rc.lease, tenantId });
+    if (!finished.ok) throw new Error(`The reverse run cannot finish: ${finished.reason}. Resolve it, then resume the run.`);
+    rc.report.status = "returned_to_dual";
+  }
+  return "done";
+}
+
+export const reverse = internalAction({
+  args: { runId: v.string() },
+  handler: async (ctx, args): Promise<any> => await withLease(ctx, args.runId, reverseWorker, "reverse"),
 });
 
 // ---- Rows-written measurement (dev only) ----------------------------------

@@ -4,7 +4,7 @@ import { internal } from "./_generated/api";
 import { requireMember, requireRole, inTenant } from "./access";
 import { insertApprovedJob } from "./jobUtils";
 import { markFilesMirrorDirty, tenantFilesMode } from "./filesBackend";
-import { enqueueCatalogChange } from "./catalogOutboxQueue";
+import { CATALOG_PAUSED_MESSAGE, catalogFrozen, enqueueCatalogChange } from "./catalogOutboxQueue";
 import { windowsCatalogRoot, windowsVolumeRoot } from "../packages/shared/src/index";
 
 // Max file rows deleted per transaction when removing a drive's catalog. Convex
@@ -164,6 +164,7 @@ async function deleteDriveCatalog(
   label: string,
   machineId?: string
 ) {
+  if (await tenantFilesMode(ctx, tenantId) === "turso" && await catalogFrozen(ctx, tenantId)) throw new ConvexError(CATALOG_PAUSED_MESSAGE);
   // Delete the drive row first so it disappears from the dashboard at once.
   await ctx.db.delete(driveId);
 

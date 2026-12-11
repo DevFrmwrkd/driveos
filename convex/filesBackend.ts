@@ -62,7 +62,7 @@ export async function refuseTursoWorkspace(ctx: any, tenantId: string | undefine
 }
 
 export const MIRROR_DIRTY_REASONS = [
-  "legacy_agent_upload", "legacy_agent_delete", "agent_mirror_failed", "restore", "quarantine", "drive_purge", "cloud_upload", "dev_seed",
+  "legacy_agent_upload", "legacy_agent_delete", "agent_mirror_failed", "restore", "quarantine", "drive_purge", "cloud_upload", "dev_seed", "reverse",
 ] as const;
 export type MirrorDirtyReason = typeof MIRROR_DIRTY_REASONS[number];
 

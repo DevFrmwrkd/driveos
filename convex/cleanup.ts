@@ -12,7 +12,7 @@ import { analysisStateForTenant, publicationInProgress } from "./catalogAnalysis
 import { makeActivityFailureSnapshot } from "./activityFailure";
 import { markFilesMirrorDirty, tenantFilesMode } from "./filesBackend";
 import { convexFileSource, fileSnapshotValidator, snapshotFromEntries, snapshotMissId, type FileSource } from "./fileCatalog";
-import { enqueueCatalogChange, OUTBOX_PENDING_MESSAGE, outboxPending } from "./catalogOutboxQueue";
+import { CATALOG_PAUSED_MESSAGE, catalogFrozen, enqueueCatalogChange, OUTBOX_PENDING_MESSAGE, outboxPending } from "./catalogOutboxQueue";
 import { MAX_STORED_MEMBERS, storedMember } from "./duplicateMembers";
 
 export const EDITORS = ["admin", "producer", "editor", "assistant_editor"];
@@ -175,8 +175,7 @@ async function queueFiles(ctx: any, member: any, ids: string[], purgeAfter = fal
     // The snapshot is a few seconds old; pending outbox changes (a quarantine
     // or restore not yet in Turso) could make it disagree with Convex state.
     if (await outboxPending(ctx, member.tenantId)) throw new ConvexError(OUTBOX_PENDING_MESSAGE);
-    const registry = await ctx.db.query("filesStoreDatabases").withIndex("by_tenant", (q: any) => q.eq("tenantId", member.tenantId)).first();
-    if (registry?.writeFreeze) throw new ConvexError("File operations are paused for maintenance. Try again later.");
+    if (await catalogFrozen(ctx, member.tenantId)) throw new ConvexError(CATALOG_PAUSED_MESSAGE);
   }
   // A stopped build leaves its fence (partial results stay hidden) but no longer
   // blocks approval; validatedFiles rechecks every file and keep copy below.
@@ -427,6 +426,8 @@ async function queueRestoreJob(ctx: any, item: any, tenantId: string, machineId:
     throw new ConvexError("A restoration is pending but its job is unavailable. Contact your workspace administrator.");
   }
   if (item.status !== "quarantined") throw new ConvexError("This item is not available for restoration.");
+  // A restore would queue a catalog change; none may start during a write freeze.
+  if (await tenantFilesMode(ctx, tenantId) === "turso" && await catalogFrozen(ctx, tenantId)) throw new ConvexError(CATALOG_PAUSED_MESSAGE);
   const jobId = await insertApprovedJob(ctx, {
     tenantId, machineId, requestedBy, action: "restore",
     fileIds: [item.fileId], bytes: item.sizeBytes,

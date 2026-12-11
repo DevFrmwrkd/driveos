@@ -11,6 +11,10 @@
 //   node scripts/files-store-dev-e2e.mjs ttl             token lifetime (exp - iat) only
 //   node scripts/files-store-dev-e2e.mjs revoke          revoke A's machine; old Turso token and machine token must get 401
 //   node scripts/files-store-dev-e2e.mjs measure         rows written per 1,000 files on the measurement workspace
+//   node scripts/files-store-dev-e2e.mjs measure-schema  PR B: rows written per step, 0001 (rowid) vs 0002 (WITHOUT ROWID) schema
+//   node scripts/files-store-dev-e2e.mjs turso-e2e       PR B: switch B -> agent scan -> SQL analysis -> Duplicate Center ->
+//                                                        quarantine + restore -> reverse -> dual (needs FILES_BACKEND=turso
+//                                                        and FILES_STORE_TOKEN_KEY on dev, set by the owner)
 //
 // Hard allowlist: the dev deployment's .convex.cloud/.convex.site URLs only.
 // State (synthetic logins and machine tokens) lives in the OS temp directory,
@@ -256,6 +260,67 @@ const commands = {
     console.log(`index writes ${perThousand >= 3000 ? "DO" : "do NOT"} count; 810,330 files -> about ${Math.round(810_330 * perThousand / 1000).toLocaleString("en-US")} rows written`);
   },
 };
+
+// ---- PR B ---------------------------------------------------------------------
+
+const prB = {
+  async "measure-schema"() {
+    const { workspaces: { M } } = loadState();
+    const result = convexRun("filesStoreJobs:measureWrites", { tenantId: M.tenantId, scenario: "schema-compare", rows: 1000 });
+    const rows = ["insert", "resaveUnchanged", "hashChange", "softDelete"].map(step => ({ step,
+      v1: result.measure_v1[step].rowsWritten, v1PerRow: result.measure_v1[step].perRow, v2: result.measure_v2[step].rowsWritten, v2PerRow: result.measure_v2[step].perRow }));
+    console.table(rows);
+    console.log(`indexes: v1=${result.measure_v1.indexes} v2=${result.measure_v2.indexes}; rows=${result.rows}`);
+    const perFile = result.measure_v2.insert.perRow;
+    console.log(`810,330 files at ${perFile} rows written per new file -> about ${Math.round(810_330 * perFile).toLocaleString("en-US")} (v1: ${Math.round(810_330 * result.measure_v1.insert.perRow).toLocaleString("en-US")})`);
+  },
+  async "turso-e2e"(urls) {
+    const state = loadState();
+    const B = state.workspaces.B;
+    const step = (label, value) => console.log(`${label}: ${typeof value === "string" ? value : JSON.stringify(value)}`);
+    const status = convexRun("filesStore:status");
+    if (status.backend?.requested !== "turso" || status.tokenKey !== "ok") throw new Error("Dev needs FILES_BACKEND=turso and FILES_STORE_TOKEN_KEY (owner) before this run.");
+    const identity = convexRun("filesStore:deploymentIdentity");
+    step("backfill", convexRun("filesStore:startBackfill", { dryRun: false, tenants: [B.tenantId] }).runId);
+    await sleep(60_000);
+    const verify = convexRun("filesStore:startVerify", { tenants: [B.tenantId] }).runId;
+    for (let i = 0; i < 30; i++) { await sleep(10_000); if (convexRun("filesStore:runStatus", { runId: verify })?.status !== "running") break; }
+    step("verify", convexRun("filesStore:runStatus", { runId: verify })?.report?.verdict);
+    const cutover = convexRun("filesStore:cutover", { tenantId: B.tenantId, confirm: `${identity.name}:${B.tenantId}`, by: "dev-e2e" });
+    step("cutover", cutover.ok ? "ok" : cutover.failures);
+    if (!cutover.ok) return;
+    step("credentials (agent gets no token)", await credentialsFor(urls, B));
+    writeMedia(B.media, [[`dupes/turso-${Date.now()}.mov`, "bdup", MB + 23]]);
+    const scan = agent(B, ["scan", "--path", B.media, "--full-hash"], urls);
+    step("agent scan", (/\[Scan (?:Complete|Partial)\][^\r\n]*/.exec(scan) ?? ["?"])[0]);
+    const client = await login(urls, B);
+    await client.mutation(anyApi.scans.requestAnalysis, {}).catch(error => step("requestAnalysis", String(error.message).slice(0, 120)));
+    for (let i = 0; i < 30; i++) { await sleep(10_000); const a = await client.query(anyApi.scans.analysisStatus, {}); if (!["queued", "running"].includes(a.status)) { step("analysis", a.status); break; } }
+    const groups = await client.query(anyApi.duplicates.list, {});
+    step("Duplicate Center", groups.map(g => ({ type: g.type, copies: g.fileCount, locations: g.locations.length })));
+    const group = groups.find(g => g.type === "exact" && g.locations.some(l => l.role === "quarantine"));
+    if (group) {
+      const target = group.locations.find(l => l.role === "quarantine");
+      step("queue quarantine (action)", await client.action(anyApi.cleanupActions.queueQuarantine, { fileIds: [target.fileId], clusterId: group._id }));
+      agent(B, ["run-jobs"], urls);
+      const items = await client.query(anyApi.cleanup.listQuarantine, {});
+      step("quarantined", items.length);
+      if (items[0]) {
+        await client.mutation(anyApi.cleanup.requestRestore, { quarantineId: items[0]._id });
+        agent(B, ["run-jobs"], urls);
+        step("restored", (await client.query(anyApi.cleanup.listQuarantine, {})).length === items.length - 1);
+      }
+    }
+    const reverse = convexRun("filesStore:startReverse", { tenantId: B.tenantId, confirm: `${identity.name}:${B.tenantId}`, dryRun: false });
+    step("reverse", reverse.ok ? `run ${reverse.runId}, waiting for the grace period` : reverse.failures);
+    if (!reverse.ok) return;
+    for (let i = 0; i < 60; i++) { await sleep(10_000); if (convexRun("filesStore:runStatus", { runId: reverse.runId })?.status !== "running") break; }
+    const done = convexRun("filesStore:runStatus", { runId: reverse.runId });
+    step("reverse result", { status: done?.status, totals: done?.totals, report: done?.report });
+    step("mode after reverse", convexRun("filesStore:status").databases.find(db => db.tenantId === B.tenantId)?.primary ?? "dual");
+  },
+};
+Object.assign(commands, prB);
 
 const command = process.argv[2];
 if (!commands[command]) { console.error(`Usage: node scripts/files-store-dev-e2e.mjs <${Object.keys(commands).join("|")}>`); process.exit(3); }
