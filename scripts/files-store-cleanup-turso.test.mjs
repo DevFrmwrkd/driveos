@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import test from "node:test";
-import { jobRoute, setup, signIn } from "./lib/turso-fixture.mjs";
+import { agent, agentArgs, jobRoute, media, openSession, setup, signIn } from "./lib/turso-fixture.mjs";
 
 // Cleanup in "turso" mode (PR B, D4 to D6): approvals read file rows from
 // Turso through actions, agent polls and job reports carry a Turso snapshot,
@@ -9,7 +10,7 @@ import { jobRoute, setup, signIn } from "./lib/turso-fixture.mjs";
 const HASH = "a".repeat(64);
 const CLAIM = "claim-token-0123456789-abcdef";
 
-async function tursoWorkspace(t) {
+async function tursoWorkspace(t, { switchToTurso = true } = {}) {
   const s = setup();
   t.after(s.done);
   const { tenant, machine, drive } = s.catalog.alpha;
@@ -21,10 +22,12 @@ async function tursoWorkspace(t) {
   const cluster = s.store.add("duplicateClusters", { tenantId: tenant._id, hashKey: HASH, type: "exact", fileIds: [keep._id, extra._id], fileCount: 2,
     totalBytes: 10_000_000, wastedBytes: 5_000_000, recommendedKeepFileId: keep._id, projectIds: [], status: "open", createdAt: 1, updatedAt: 1 });
   await s.prepare();
-  assert.equal((await s.cutover()).ok, true);
-  // The switch queued an analysis; let it look finished so cleanup is not fenced.
-  const state = s.store.rows("analysisState").find(row => row.tenantId === tenant._id);
-  await s.store.db.patch(state._id, { scheduled: false, analysisFunctionId: undefined, resultBuildRunId: undefined });
+  if (switchToTurso) {
+    assert.equal((await s.cutover()).ok, true);
+    // The switch queued an analysis; let it look finished so cleanup is not fenced.
+    const state = s.store.rows("analysisState").find(row => row.tenantId === tenant._id);
+    await s.store.db.patch(state._id, { scheduled: false, analysisFunctionId: undefined, resultBuildRunId: undefined });
+  }
   s.scheduled.length = 0;
   const turso = sql => s.turso.query(s.dbName("alpha"), sql);
   const row = id => turso(`SELECT deleted_at, observation_revision FROM files WHERE id = '${id}'`)[0];
@@ -196,4 +199,127 @@ test("dashboard reads: filesRead serves Turso rows to members only, capped and r
   const beta = await read.list.handler(s.ctx, { limit: 10 });
   assert.ok(beta.length > 0 && beta.every(row => row.tenantId === s.tenantId("beta")));
   assert.equal((await read.catalogState.handler(s.ctx, {})).mode, "dual");
+});
+
+// ---- Server-only arguments (security review of PR #86) -----------------------
+// The agent routes copy the JSON body into internal calls. A fileSnapshot must
+// only ever come from the route's own Turso read: an agent-made copy would
+// replace the real file rows in the quarantine checks.
+
+const FORGED_PATH = "D:/forged/elsewhere.mov";
+const completion = (jobId, originalPath, extra = {}) => ({ jobId, status: "completed", claimToken: CLAIM, keepCopyProtocol: 1, result: {},
+  quarantineFiles: [{ fileId: extra.fileId, originalPath, quarantinePath: "D:/q/extra.mov", sizeBytes: 5_000_000 }] });
+
+/** A quarantine job for the extra copy, approved by an admin, plus a forged snapshot that moves that file to FORGED_PATH. */
+async function queuedQuarantine(w, forgedDoc) {
+  const { s, extra, cluster } = w;
+  signIn(s, "alpha", "admin");
+  const queue = s.m("cleanupActions").queueQuarantine;
+  assert.equal((await queue.handler(s.ctx, { fileIds: [extra._id], clusterId: cluster._id })).queued, 1);
+  const [job] = s.store.rows("cleanupJobs");
+  return { job, forged: [{ id: extra._id, doc: { ...forgedDoc, path: FORGED_PATH } }] };
+}
+
+test("scopedAgentArgs drops server-only arguments and stamps the machine's workspace; http.ts uses it for every body", async t => {
+  const s = setup();
+  t.after(s.done);
+  const forged = [{ id: "x", doc: null }];
+  const args = agentArgs(s, "alpha", { jobId: "j", fileSnapshot: forged, filesMirrorProtocol: 1, tenantId: s.tenantId("beta"), machineId: "other" });
+  assert.deepEqual(args, { jobId: "j", tenantId: s.tenantId("alpha"), machineId: s.catalog.alpha.machine._id });
+  assert.deepEqual(s.m("agentArgs").scopedAgentArgs(null, { tenantId: "t" }), { tenantId: "t" });
+  const http = fs.readFileSync(new URL("../convex/http.ts", import.meta.url), "utf8");
+  assert.match(http, /const scoped = \(body: any, machine: any\) => scopedAgentArgs\(body, machine\);/);
+  assert.doesNotMatch(http, /\.\.\.body\b/, "no route spreads the raw body into an internal call");
+});
+
+test("a fileSnapshot in the agent body is dropped on pollPendingJobs, getJob and updateJobStatus (workspace on Turso)", async t => {
+  const w = await tursoWorkspace(t);
+  const { s, extra, keep } = w;
+  const realDoc = (await s.m("fileCatalog").tursoSnapshot(s.ctx, s.tenantId("alpha"), [extra._id]))[0].doc;
+  const { job, forged } = await queuedQuarantine(w, realDoc);
+  const frozenConvex = w.convexFiles();
+
+  const poll = await jobRoute(s, "pollPendingJobs", "alpha", { leaseProtocol: 1, keepCopyProtocol: 1, fileSnapshot: forged });
+  assert.deepEqual(poll.neededFiles, [extra._id], "the server still asked Turso for the rows");
+  assert.equal(poll.result[0].files[0].path, "D:/alpha/dup/extra.mov");
+  const fetched = await jobRoute(s, "getJob", "alpha", { jobId: job._id, keepCopyProtocol: 1, fileSnapshot: forged });
+  assert.deepEqual(fetched.neededFiles, [extra._id]);
+  assert.equal(fetched.result.files[0].path, "D:/alpha/dup/extra.mov");
+  const claim = await jobRoute(s, "updateJobStatus", "alpha", { jobId: job._id, status: "running", claimToken: CLAIM, keepCopyProtocol: 1, fileSnapshot: forged });
+  assert.deepEqual([claim.result.claimed, claim.neededFiles], [true, [extra._id]]);
+
+  // The report names the forged path; without the forged rows it must not match.
+  await assert.rejects(jobRoute(s, "updateJobStatus", "alpha", { ...completion(job._id, FORGED_PATH, { fileId: extra._id }), fileSnapshot: forged }),
+    /does not match the requested file/);
+  assert.equal(s.store.rows("quarantineItems").length, 0);
+  assert.equal(w.outbox().length, 0, "nothing is queued for Turso");
+  assert.deepEqual(s.store.rows("duplicateClusters")[0].fileIds, [keep._id, extra._id]);
+  assert.equal(w.convexFiles(), frozenConvex);
+  // The real report still completes.
+  const done = await jobRoute(s, "updateJobStatus", "alpha", { ...completion(job._id, "D:/alpha/dup/extra.mov", { fileId: extra._id }), fileSnapshot: forged });
+  assert.equal(done.result.claimed, true, JSON.stringify(done.result));
+  assert.deepEqual(s.store.rows("quarantineItems").map(item => item.originalPath), ["D:/alpha/dup/extra.mov"]);
+});
+
+test("internal cleanup calls ignore a fileSnapshot for a workspace that is not on Turso", async t => {
+  const w = await tursoWorkspace(t, { switchToTurso: false });
+  const { s, extra, keep } = w;
+  assert.equal(await s.m("filesBackend").tenantFilesMode(s.ctx, s.tenantId("alpha")), "dual");
+  signIn(s, "alpha", "admin");
+  assert.equal((await s.m("cleanup").queueQuarantine.handler(s.ctx, { fileIds: [extra._id], clusterId: w.cluster._id })).queued, 1);
+  const [job] = s.store.rows("cleanupJobs");
+  // Called directly, as if a route had passed the body through unchanged.
+  const forged = [{ id: extra._id, doc: { ...s.store.raw(extra._id), path: FORGED_PATH } }];
+  const cleanup = s.m("cleanup");
+  const scope = { tenantId: s.tenantId("alpha"), machineId: s.catalog.alpha.machine._id };
+
+  const polled = await cleanup.pollPendingJobs.handler(s.ctx, { ...scope, leaseProtocol: 1, keepCopyProtocol: 1, fileSnapshot: forged });
+  assert.equal(polled[0].files[0].path, "D:/alpha/dup/extra.mov");
+  const fetched = await cleanup.getJob.handler(s.ctx, { ...scope, jobId: job._id, keepCopyProtocol: 1, fileSnapshot: forged });
+  assert.equal(fetched.files[0].path, "D:/alpha/dup/extra.mov");
+  const claim = await cleanup.updateJobStatus.handler(s.ctx, { ...scope, jobId: job._id, status: "running", claimToken: CLAIM, keepCopyProtocol: 1, fileSnapshot: forged });
+  assert.equal(claim.claimed, true, JSON.stringify(claim));
+  await assert.rejects(cleanup.updateJobStatus.handler(s.ctx, { ...scope, ...completion(job._id, FORGED_PATH, { fileId: extra._id }), fileSnapshot: forged }),
+    /does not match the requested file/);
+  assert.equal(s.store.rows("quarantineItems").length, 0);
+
+  // The real report completes on the Convex rows: the row is soft-deleted in
+  // Convex and nothing goes to the Turso outbox.
+  const deletedSnapshot = [{ id: extra._id, doc: { ...s.store.raw(extra._id), deletedAt: 1 } }];
+  const done = await cleanup.updateJobStatus.handler(s.ctx, { ...scope, ...completion(job._id, "D:/alpha/dup/extra.mov", { fileId: extra._id }), fileSnapshot: deletedSnapshot });
+  assert.equal(done.claimed, true, JSON.stringify(done));
+  assert.equal(s.store.rows("quarantineItems").length, 1, "the forged 'already deleted' row was not used");
+  assert.equal(typeof s.store.raw(extra._id).deletedAt, "number");
+  assert.equal(s.store.raw(keep._id).deletedAt, undefined, "the keep copy is untouched");
+  assert.equal(w.outbox().length, 0);
+});
+
+test("a Turso snapshot row filed under another file's id is refused", async t => {
+  const w = await tursoWorkspace(t);
+  const { s, extra, keep } = w;
+  const snapshot = await s.m("fileCatalog").tursoSnapshot(s.ctx, s.tenantId("alpha"), [extra._id, keep._id]);
+  const keepDoc = snapshot.find(entry => entry.id === keep._id).doc;
+  const { job } = await queuedQuarantine(w, keepDoc);
+  const scope = { tenantId: s.tenantId("alpha"), machineId: s.catalog.alpha.machine._id };
+  const misfiled = [{ id: extra._id, doc: keepDoc }];
+  await assert.rejects(s.m("cleanup").getJob.handler(s.ctx, { ...scope, jobId: job._id, keepCopyProtocol: 1, fileSnapshot: misfiled }),
+    /does not match the requested file/);
+  await assert.rejects(s.m("cleanup").pollPendingJobs.handler(s.ctx, { ...scope, leaseProtocol: 1, keepCopyProtocol: 1, fileSnapshot: misfiled }),
+    /does not match the requested file/);
+  const { snapshotFileSource, snapshotMissId } = s.m("fileCatalog");
+  const source = snapshotFileSource({ a: { _id: "b" }, gone: null });
+  await assert.rejects(source.get("a"), /does not match the requested file/);
+  assert.equal(await source.get("gone"), null);
+  await assert.rejects(source.get("unread"), error => snapshotMissId(error) === "unread");
+});
+
+test("filesMirrorProtocol in the upload body is ignored; only the header turns mirroring on", async t => {
+  const s = setup();
+  t.after(s.done);
+  const sessionId = openSession(s, "alpha");
+  const result = await agent(s, "uploadBatch", "alpha", { scanSessionId: sessionId, driveId: s.catalog.alpha.drive._id, catalogReceiptProtocol: 1,
+    files: [media(1)], filesMirrorProtocol: 1 });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(result.body.newFiles, 1);
+  assert.equal("mirror" in result.body, false, "the body cannot claim the agent mirrors to Turso");
 });

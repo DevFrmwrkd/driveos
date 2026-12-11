@@ -59,10 +59,16 @@ export function setup({ env = TURSO_MODE_ENV, filesPerDrive = 4, stubs = {} } = 
 
 // ---- Agent writes in "turso" mode (catalogWrites) ---------------------------
 
+/** The internal-call arguments http.ts builds from an agent body (convex/agentArgs.ts, as http.ts's scoped()). */
+export function agentArgs(s, slug, body) {
+  const { tenant, machine } = s.catalog[slug];
+  return { ...s.m("agentArgs").scopedAgentArgs(body, { tenantId: tenant._id }), machineId: machine._id };
+}
+
 /** What http.ts does for the three catalog routes, without the router. */
 export async function agent(s, route, slug, body) {
   const { tenant, machine } = s.catalog[slug];
-  const args = { ...body, tenantId: tenant._id, machineId: machine._id };
+  const args = agentArgs(s, slug, body);
   const files = s.m("files"), writes = s.m("catalogWrites");
   let result;
   if (route === "uploadBatch") {
@@ -95,8 +101,8 @@ export function openSession(s, slug = "alpha") {
 
 /** What http.ts does for pollPendingJobs / getJob / updateJobStatus: answer needFiles with a Turso read. */
 export async function jobRoute(s, name, slug, body) {
-  const { tenant, machine } = s.catalog[slug];
-  const args = { ...body, tenantId: tenant._id, machineId: machine._id };
+  const { tenant } = s.catalog[slug];
+  const args = agentArgs(s, slug, body);
   const cleanup = s.m("cleanup"), files = s.m("fileCatalog");
   const call = name === "getJob" ? a => cleanup.getJob.handler(s.ctx, a) : a => cleanup[name].handler(s.ctx, a);
   let result = await call(args);

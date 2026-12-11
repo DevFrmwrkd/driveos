@@ -13,6 +13,7 @@ import type * as access from "../access.js";
 import type * as activityFailure from "../activityFailure.js";
 import type * as activityMessage from "../activityMessage.js";
 import type * as admin from "../admin.js";
+import type * as agentArgs from "../agentArgs.js";
 import type * as agentAuth from "../agentAuth.js";
 import type * as analysisRunner from "../analysisRunner.js";
 import type * as analysisSql from "../analysisSql.js";
@@ -76,6 +77,7 @@ declare const fullApi: ApiFromModules<{
   activityFailure: typeof activityFailure;
   activityMessage: typeof activityMessage;
   admin: typeof admin;
+  agentArgs: typeof agentArgs;
   agentAuth: typeof agentAuth;
   analysisRunner: typeof analysisRunner;
   analysisSql: typeof analysisSql;

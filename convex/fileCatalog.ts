@@ -126,12 +126,18 @@ export function convexFileSource(ctx: any): FileSource {
   };
 }
 
-/** Rows an action read from Turso: id -> row, or null when it read the id and found nothing. */
+/**
+ * Rows an action read from Turso: id -> row, or null when it read the id and
+ * found nothing. A row filed under another id is refused, never served.
+ */
 export function snapshotFileSource(entries: Record<string, CatalogDoc | null>): FileSource {
   return {
     async get(fileId: string) {
       if (!Object.prototype.hasOwnProperty.call(entries, fileId)) throw snapshotMiss(fileId);
-      return entries[fileId] ? { ...entries[fileId] } : null;
+      const doc = entries[fileId];
+      if (!doc) return null;
+      if (doc._id !== fileId) throw new ConvexError("A file row does not match the requested file.");
+      return { ...doc };
     },
   };
 }

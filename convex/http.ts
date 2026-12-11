@@ -3,6 +3,7 @@ import { httpAction } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { auth } from "./auth";
 import { hashToken } from "./agentAuth";
+import { scopedAgentArgs } from "./agentArgs";
 import { MAX_CATALOG_RECEIPTS } from "./catalogObservations";
 import { filesMirrorProtocol, filesMirrorStatus, filesStoreCredentials } from "./filesStoreHttp";
 import { tursoCatalogReceipts, tursoReportMissingFiles, tursoUploadBatch } from "./catalogWrites";
@@ -84,7 +85,9 @@ function post(path: string, handler: (ctx: any, body: any, machine: any, request
 
 // Every agent write/read is stamped/scoped with the authenticated machine's
 // tenantId, so a token for one workspace can never touch another's data.
-const scoped = (body: any, machine: any) => ({ ...body, tenantId: machine.tenantId });
+// Server-only arguments (Turso file snapshots, the mirror protocol) are
+// dropped from the body; routes add them from their own reads and headers.
+const scoped = (body: any, machine: any) => scopedAgentArgs(body, machine);
 
 // Read-only identity for a local desktop handoff. Ignore caller-supplied IDs:
 // the bearer token is the only authority for this machine and workspace.

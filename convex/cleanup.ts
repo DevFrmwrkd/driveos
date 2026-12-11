@@ -513,9 +513,12 @@ export const getJob = internalQuery({ args: { jobId: v.string(), tenantId: v.opt
   const job = id ? inTenant(await ctx.db.get(id), args.tenantId || "") : null;
   if (!job || (args.machineId && job.machineId !== args.machineId)) return null;
   let source: FileSource = convexFileSource(ctx);
-  if (args.fileSnapshot) source = snapshotFromEntries(args.fileSnapshot as any);
-  else if (jobReadsFiles(job) && job.affectedFileIds.length && await tenantFilesMode(ctx, args.tenantId || "") === "turso")
-    return { needFiles: [...new Set<string>(job.affectedFileIds)] };
+  // A snapshot is used only for a workspace on Turso; any other workspace's
+  // file rows are the Convex ones, whatever the caller passed.
+  if (jobReadsFiles(job) && job.affectedFileIds.length && await tenantFilesMode(ctx, args.tenantId || "") === "turso") {
+    if (!args.fileSnapshot) return { needFiles: [...new Set<string>(job.affectedFileIds)] };
+    source = snapshotFromEntries(args.fileSnapshot as any);
+  }
   const safety = await jobKeepSafety(ctx, job, args.tenantId || "", source);
   if (safety.needed && args.keepCopyProtocol !== KEEP_COPY_PROTOCOL) return null;
   if (safety.missing && ["approved", "queued", "pending_approval", "draft"].includes(job.status)) return null;
@@ -610,8 +613,10 @@ export const pollPendingJobs = internalMutation({ args: { machineId: v.string(),
   fileSnapshot: v.optional(fileSnapshotValidator) }, handler: async (ctx, args): Promise<any> => {
   const tenantId = args.tenantId || "";
   const now = Date.now();
-  const snapshot = args.fileSnapshot ? snapshotFromEntries(args.fileSnapshot as any) : null;
-  if (!snapshot && await tenantFilesMode(ctx, tenantId) === "turso") {
+  // A snapshot is used only for a workspace on Turso (see getJob).
+  const turso = await tenantFilesMode(ctx, tenantId) === "turso";
+  const snapshot = turso && args.fileSnapshot ? snapshotFromEntries(args.fileSnapshot as any) : null;
+  if (turso && !snapshot) {
     // "turso" mode: name the files the candidate jobs need, before any write.
     // The HTTP action reads them from Turso and polls again with that copy;
     // a job queued in between is skipped for that poll.
@@ -741,16 +746,19 @@ export const updateJobStatus = internalMutation({ args: {
   const checksSafety = args.status === "running" && !["completed", "failed", "cancelled"].includes(job.status) && ["quarantine", "purge"].includes(job.action);
   const terminalStatus = args.status === "completed" || args.status === "failed";
   let access: CatalogAccess = convexAccess(ctx);
-  if (args.fileSnapshot) access = { source: snapshotFromEntries(args.fileSnapshot as any), turso: true };
-  else if (await tenantFilesMode(ctx, tenantId) === "turso") {
-    // Name every file row this call will read, before anything is written;
-    // the HTTP action reads them from Turso and calls again.
-    const needed = new Set<string>();
-    if (checksSafety && !upgradedOwner && job.action === "quarantine") for (const fileId of job.affectedFileIds) needed.add(fileId);
-    if (job.action === "quarantine" && terminalStatus) for (const qf of args.quarantineFiles ?? []) needed.add(qf.fileId);
-    if (job.action === "restore" && args.status === "completed") for (const fileId of job.affectedFileIds) needed.add(fileId);
-    if (needed.size && !["completed", "failed", "cancelled"].includes(job.status)) return { needFiles: [...needed] };
-    access = { source: snapshotFromEntries([]), turso: true };
+  // A snapshot is used only for a workspace on Turso (see getJob).
+  if (await tenantFilesMode(ctx, tenantId) === "turso") {
+    if (args.fileSnapshot) access = { source: snapshotFromEntries(args.fileSnapshot as any), turso: true };
+    else {
+      // Name every file row this call will read, before anything is written;
+      // the HTTP action reads them from Turso and calls again.
+      const needed = new Set<string>();
+      if (checksSafety && !upgradedOwner && job.action === "quarantine") for (const fileId of job.affectedFileIds) needed.add(fileId);
+      if (job.action === "quarantine" && terminalStatus) for (const qf of args.quarantineFiles ?? []) needed.add(qf.fileId);
+      if (job.action === "restore" && args.status === "completed") for (const fileId of job.affectedFileIds) needed.add(fileId);
+      if (needed.size && !["completed", "failed", "cancelled"].includes(job.status)) return { needFiles: [...needed] };
+      access = { source: snapshotFromEntries([]), turso: true };
+    }
   }
   let safety: Awaited<ReturnType<typeof jobKeepSafety>> | undefined;
   if (checksSafety) {
