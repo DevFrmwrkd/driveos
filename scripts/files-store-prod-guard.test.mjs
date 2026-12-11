@@ -8,9 +8,9 @@ import { DEPLOYMENT, setup, TURSO_MODE_ENV } from "./lib/turso-fixture.mjs";
 // synthetic dev seed and measureWrites are relaxed only on the dev deployment
 // and loopback backends. Any other deployment, or no readable URL, is production.
 const PROD_LIKE = [
-  ["production", "https://determined-anaconda-827.convex.cloud"],
-  ["another convex.cloud deployment", "https://happy-otter-123.convex.cloud"],
   ["a custom domain", "https://api.driveos.example"],
+  ["another convex.cloud deployment", "https://happy-otter-123.convex.cloud"],
+  ["production", "https://determined-anaconda-827.convex.cloud"],
   ["the dev name under another domain", `https://${DEPLOYMENT}.convex.cloud.driveos.example`],
   ["the dev name as a subdomain", `https://x.${DEPLOYMENT}.convex.cloud`],
   ["the dev name on another port", `https://${DEPLOYMENT}.convex.cloud:8443`],
