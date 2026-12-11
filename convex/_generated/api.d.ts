@@ -49,6 +49,7 @@ import type * as filesStoreDevSeed from "../filesStoreDevSeed.js";
 import type * as filesStoreHttp from "../filesStoreHttp.js";
 import type * as filesStoreJobs from "../filesStoreJobs.js";
 import type * as filesStoreProvision from "../filesStoreProvision.js";
+import type * as filesStorePurge from "../filesStorePurge.js";
 import type * as filesStoreRows from "../filesStoreRows.js";
 import type * as filesStoreTokens from "../filesStoreTokens.js";
 import type * as http from "../http.js";
@@ -113,6 +114,7 @@ declare const fullApi: ApiFromModules<{
   filesStoreHttp: typeof filesStoreHttp;
   filesStoreJobs: typeof filesStoreJobs;
   filesStoreProvision: typeof filesStoreProvision;
+  filesStorePurge: typeof filesStorePurge;
   filesStoreRows: typeof filesStoreRows;
   filesStoreTokens: typeof filesStoreTokens;
   http: typeof http;

@@ -3,7 +3,7 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import test from "node:test";
 import { root, withEnv } from "./lib/convex-harness.mjs";
-import { agent, DEPLOYMENT, jobRoute, media, openSession, setup, signIn } from "./lib/turso-fixture.mjs";
+import { agent, DEPLOYMENT, jobRoute, media, openSession, setup, signIn, TURSO_MODE_ENV } from "./lib/turso-fixture.mjs";
 import { planDeployment } from "./files-store-run.mjs";
 
 // The reverse run (PR B, D9) and the run script's production guard (§2.12).
@@ -167,5 +167,133 @@ test("the run script guard: dev and local run everything; other deployments only
   assert.match(planDeployment("status", { deployment: "dev:other-deployment" }, dev, nowhere).error, /does not match/);
   assert.match(planDeployment("status", { deployment: "PROD" }, dev, nowhere).error, /<type>:<name>/);
   assert.match(planDeployment("status", {}, {}, nowhere).error, /No deployment configured/);
+  // PR C: purge is never read-only (even a dry run mints a Turso token); a real purge outside dev and local also needs --backup-ref.
+  const allow = { ...prod, "allow-write": "prod:determined-anaconda-827" };
+  assert.equal(planDeployment("purge", {}, dev, nowhere).ok, true);
+  assert.equal(planDeployment("purge", {}, { CONVEX_SELF_HOSTED_URL: "http://127.0.0.1:3210" }, nowhere).ok, true);
+  assert.match(planDeployment("purge", { ...prod, dryRun: true }, prodEnv, nowhere).error, /only status and backfill --dry-run/);
+  assert.equal(planDeployment("purge", { ...allow, dryRun: true }, prodEnv, nowhere).ok, true);
+  assert.match(planDeployment("purge", allow, prodEnv, nowhere).error, /without --backup-ref/);
+  assert.equal(planDeployment("purge", { ...allow, "backup-ref": "convex-export-2026-12-11" }, prodEnv, nowhere).ok, true);
   void withEnv;
+});
+
+// ---- PR C: the reverse run after a purge, legacy rows, retried pages ---------
+
+const PURGE_ENV = { ...TURSO_MODE_ENV, FILES_STORE_PURGE_MIN_DAYS: "0" };
+
+/** Convex rows of a workspace per (drive, path); every count must be 1. */
+function rowsPerKey(s, slug) {
+  const counts = new Map();
+  for (const f of s.store.rows("files").filter(f => f.tenantId === s.tenantId(slug))) counts.set(`${f.driveId}|${f.path}`, (counts.get(`${f.driveId}|${f.path}`) ?? 0) + 1);
+  return counts;
+}
+
+test("reverse after a purge: every row comes back once under a new id, quarantine items and keep proofs are remapped, backfill heals every row and verify passes", async t => {
+  const s = setup({ env: PURGE_ENV });
+  t.after(s.done);
+  const { tenant, machine, drive } = s.catalog.alpha;
+  const dup = name => s.store.add("files", { tenantId: tenant._id, driveId: drive._id, machineId: machine._id, source: "local", path: `D:/alpha/dup/${name}.mov`,
+    name: `${name}.mov`, extension: "mov", sizeBytes: 5_000_000, createdAtFile: 1, modifiedAtFile: 2, lastSeenAt: 3, observationRevision: 1,
+    quickHash: "dq", fullHash: HASH, classification: "UNKNOWN", riskLevel: "green", storageTier: "hot", isGenerated: false, isRaw: false, isFinal: false, isProjectFile: false });
+  const keep = dup("keep"), extra = dup("extra");
+  const connection = s.store.add("cloudConnections", { tenantId: tenant._id, provider: "google_drive", accountEmail: "c@driveos.test", status: "connected",
+    quotaBytesTotal: 1, quotaBytesUsed: 0, lastSyncAt: 0, createdAt: 1 });
+  const cloud = s.store.add("cloudFiles", { tenantId: tenant._id, provider: "google_drive", providerFileId: "p1", cloudConnectionId: connection._id, name: "c.mov",
+    path: "/c.mov", parentId: "root", sizeBytes: 1, mimeType: "video/mp4", modifiedTime: 1.5, trashed: false, classification: "RAW" });
+  const cluster = s.store.add("duplicateClusters", { tenantId: tenant._id, hashKey: HASH, type: "exact", fileIds: [keep._id, extra._id], fileCount: 2, totalBytes: 1,
+    wastedBytes: 1, recommendedKeepFileId: keep._id, projectIds: [], riskLevel: "green", explanation: "x", status: "open", createdAt: 1, updatedAt: 1 });
+  await s.prepare();
+  assert.equal((await s.cutover()).ok, true);
+  const state = s.store.rows("analysisState").find(row => row.tenantId === tenant._id);
+  await s.store.db.patch(state._id, { scheduled: false, analysisFunctionId: undefined, resultBuildRunId: undefined });
+  // Quarantine a copy from before the switch: the item and its keep proof name original Convex ids.
+  signIn(s, "alpha", "admin");
+  await s.m("cleanupActions").queueQuarantine.handler(s.ctx, { fileIds: [extra._id], clusterId: cluster._id });
+  const job = s.store.rows("cleanupJobs").at(-1);
+  await jobRoute(s, "updateJobStatus", "alpha", { jobId: job._id, status: "running", claimToken: CLAIM, keepCopyProtocol: 1 });
+  await jobRoute(s, "updateJobStatus", "alpha", { jobId: job._id, status: "completed", claimToken: CLAIM, keepCopyProtocol: 1, result: {},
+    quarantineFiles: [{ fileId: extra._id, originalPath: "D:/alpha/dup/extra.mov", quarantinePath: "D:/q/extra.mov", sizeBytes: 5_000_000 }] });
+  await s.drain({ only: ["catalogOutbox.drain"] });
+  const quarantined = s.store.rows("quarantineItems").at(-1);
+  assert.deepEqual([quarantined.fileId, quarantined.keepCopyProof.fileId, quarantined.keepCopyProof.keepFileId], [extra._id, extra._id, keep._id]);
+  // A Turso-period upload (a Turso id).
+  const sessionId = openSession(s);
+  assert.equal((await agent(s, "uploadBatch", "alpha", { scanSessionId: sessionId, driveId: drive._id, catalogReceiptProtocol: 1, files: [media(3)] })).status, 200);
+
+  const purge = await s.m("filesStorePurge").startPurge.handler(s.ctx, { tenantId: tenant._id, confirm: s.confirm("alpha"), dryRun: false });
+  assert.equal(purge.ok, true, JSON.stringify(purge));
+  await s.drain({ only: ["filesStoreJobs.purge"] });
+  assert.equal((await s.m("filesStore").runStatus.handler(s.ctx, { runId: purge.runId })).report.status, "purged");
+  assert.deepEqual(await s.m("filesStore").tenantFileCounts.handler(s.ctx, { tenantId: tenant._id }), { hasFiles: false, hasCloudFiles: false });
+  assert.equal(typeof s.registry("alpha").convexPurge.completedAt, "number");
+  assert.equal(typeof s.store.raw(drive._id).tursoCatalogAt, "number");
+
+  const tursoFiles = s.turso.query(s.dbName("alpha"), "SELECT COUNT(*) AS n FROM files")[0].n;
+  const started = await runReverse(s);
+  const status = await finishReverseRun(s, started.runId);
+  assert.equal(status.status, "completed", JSON.stringify(status.error));
+  assert.equal(status.report.status, "returned_to_dual");
+  assert.deepEqual([status.totals.inserted, status.totals.patched, status.totals.cloudInserted, status.totals.remapped, status.totals.unmapped], [tursoFiles, 0, 1, 1, 0]);
+  const counts = rowsPerKey(s, "alpha");
+  assert.equal(counts.size, tursoFiles);
+  assert.ok([...counts.values()].every(n => n === 1), "each drive and path has exactly one Convex row");
+  assert.equal(s.store.rows("files").some(f => f._id === extra._id || f._id === keep._id), false, "Convex never reuses the original ids");
+  const item = s.store.rows("quarantineItems").find(row => row._id === quarantined._id);
+  const byId = id => s.store.rows("files").find(f => f._id === id);
+  assert.equal(byId(item.fileId)?.path, "D:/alpha/dup/extra.mov", "the quarantine item points at the live row with the same path");
+  assert.equal(item.keepCopyProof.fileId, item.fileId);
+  assert.equal(byId(item.keepCopyProof.keepFileId)?.path, "D:/alpha/dup/keep.mov");
+  assert.equal(s.store.rows("cloudFiles").filter(c => c.tenantId === tenant._id && c.providerFileId === "p1").length, 1);
+  assert.equal(s.store.rows("cloudFiles").some(c => c._id === cloud._id), false);
+  assert.deepEqual([s.registry("alpha").convexPurge, s.store.raw(drive._id).tursoCatalogAt], [undefined, undefined], "the purge marker and drive markers are cleared");
+
+  const backfill = await s.run("backfill", { tenants: [tenant._id] });
+  assert.equal(backfill.status, "completed", JSON.stringify(backfill.error));
+  const totals = backfill.totals.tenants[tenant._id];
+  assert.deepEqual([totals.conflicts, totals.healed], [0, tursoFiles], "every row is healed (its Turso row holds the old id)");
+  const verify = await s.run("verify", { tenants: [tenant._id] });
+  assert.equal(verify.report.verdict, "PASS", JSON.stringify(verify.report.tenants[tenant._id]));
+  const runs = await s.m("filesStore").status.handler(s.ctx, {});
+  assert.equal(runs.databases.find(db => db.tenantId === tenant._id).convexPurge, null, "status no longer shows the purge marker");
+});
+
+test("a reverse with legacy rows (no tenantId) and no purge stamps them instead of inserting duplicates; backfill and verify pass", async t => {
+  const s = setup();
+  t.after(s.done);
+  const legacy = s.store.add("files", { ...s.catalog.alpha.files[1], tenantId: undefined, path: "D:/alpha/legacy.mov" });
+  await s.prepare();
+  assert.equal((await s.cutover()).ok, true);
+  const status = await finishReverseRun(s, (await runReverse(s)).runId);
+  assert.equal(status.status, "completed", JSON.stringify(status.error));
+  assert.equal(status.totals.inserted, 0, "no Turso row is copied in as a new Convex row");
+  const atPath = s.store.rows("files").filter(f => f.path === "D:/alpha/legacy.mov");
+  assert.deepEqual(atPath.map(f => [f._id, f.tenantId]), [[legacy._id, s.tenantId("alpha")]], "the legacy row is stamped in place");
+  assert.ok([...rowsPerKey(s, "alpha").values()].every(n => n === 1));
+  const backfill = await s.run("backfill", { tenants: [s.tenantId("alpha")] });
+  assert.equal(backfill.totals.tenants[s.tenantId("alpha")].conflicts, 0);
+  const verify = await s.run("verify", { tenants: [s.tenantId("alpha")] });
+  assert.equal(verify.report.verdict, "PASS", JSON.stringify(verify.report.tenants[s.tenantId("alpha")]));
+});
+
+test("reverseApplyRows applied twice to the same page creates no duplicates", async t => {
+  const s = setup();
+  t.after(s.done);
+  const { drive } = s.catalog.alpha;
+  await s.prepare();
+  assert.equal((await s.cutover()).ok, true);
+  const sessionId = openSession(s);
+  assert.equal((await agent(s, "uploadBatch", "alpha", { scanSessionId: sessionId, driveId: drive._id, catalogReceiptProtocol: 1, files: [media(1), media(2)] })).status, 200);
+  const fs = s.m("filesStore");
+  const started = await runReverse(s);
+  const { lease } = await fs.claimRunLease.handler(s.ctx, { runId: started.runId });
+  const rows = s.turso.query(s.dbName("alpha"), "SELECT * FROM files ORDER BY id").map(raw => fileRowFromSql({ ...raw }));
+  const apply = () => fs.reverseApplyRows.handler(s.ctx, { runId: started.runId, lease, tenantId: s.tenantId("alpha"), table: "files", rows, dryRun: false });
+  const first = await apply();
+  assert.deepEqual([first.ok, first.inserted, first.patched, first.unchanged], [true, 2, 0, rows.length - 2]);
+  const second = await apply();
+  assert.deepEqual([second.ok, second.inserted, second.patched, second.unchanged], [true, 0, 0, rows.length], "a retried page finds the rows it inserted by drive and path");
+  assert.equal(rowsPerKey(s, "alpha").size, rows.length);
+  assert.ok([...rowsPerKey(s, "alpha").values()].every(n => n === 1));
+  await fs.cancelRun.handler(s.ctx, { runId: started.runId });
 });

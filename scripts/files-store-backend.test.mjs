@@ -80,22 +80,19 @@ test("convex mode (unset, convex, or an unknown value) writes exactly what main'
     } finally { s.done(); }
   };
   const main = await runWith({ FILES_BACKEND: undefined }, new Map([["convex/files.ts", mainSource]]));
-  // PR B amendment: this scenario has Turso configured, where convex mode
-  // does one indexed registry read per catalog call (a workspace switched to
-  // Turso stays there whatever FILES_BACKEND says). Every other read and
-  // write must still equal main's, in order. With Turso unconfigured there
-  // are no registry reads at all.
+  // PR B/PR C amendment: convex mode does one indexed registry read per
+  // catalog call, with Turso configured or not (a workspace switched to Turso
+  // stays there whatever FILES_BACKEND or the Turso settings say; PR C fails
+  // closed). Every other read and write must still equal main's, in order.
   const registryReads = log => log.filter(entry => entry[1] === "filesStoreDatabases");
   const withoutRegistryQueries = log => log.filter(entry => !(entry[0] === "query" && entry[1] === "filesStoreDatabases"));
   for (const env of [{ FILES_BACKEND: undefined }, { FILES_BACKEND: "convex" }, { FILES_BACKEND: "Dual " }, { FILES_BACKEND: "sqlite" },
     { FILES_BACKEND: undefined, TURSO_ORG: undefined }, { FILES_BACKEND: "convex", TURSO_API_TOKEN: undefined }]) {
     const current = await runWith(env);
-    const configured = env.TURSO_ORG !== undefined || !("TURSO_ORG" in env);
-    const turso = configured && !("TURSO_API_TOKEN" in env);
     assert.deepEqual(withoutRegistryQueries(current.log), main.log, JSON.stringify(env));
     assert.deepEqual(current.results, main.results, JSON.stringify(env));
     assert.ok(current.results.every(result => !("mirror" in result)));
-    assert.deepEqual(registryReads(current.log).map(entry => entry[0]), turso ? ["query", "query", "query", "query"] : [],
+    assert.deepEqual(registryReads(current.log).map(entry => entry[0]), ["query", "query", "query", "query"],
       `registry access in convex mode: ${JSON.stringify(env)}`);
   }
 });
@@ -285,22 +282,17 @@ test("databases that are not ready keep agents on Convex; provisioning is schedu
   const response = await s.m("filesStoreHttp").filesStoreCredentials(s.ctx, { machineId: bareMachine._id, tenantId: bare._id }, credentialsRequest("bare-token"));
   assert.equal(response.mode, "convex");
   assert.equal(s.scheduled.length, 0);
-  // Convex mode with Turso not configured: no registry access at all.
-  const restore = withEnv({ FILES_BACKEND: undefined, TURSO_ORG: undefined });
-  try {
-    s.store.log.length = 0;
-    assert.deepEqual((await credentials(s, token)).body, { success: true, mode: "convex", reason: "backend_convex" });
-    assert.equal(s.store.log.some(entry => entry[1] === "filesStoreDatabases"), false);
-  } finally { restore(); }
-  // PR B amendment: with Turso still configured, convex mode does exactly one
-  // indexed registry read, because a workspace switched to Turso stays there
-  // whatever FILES_BACKEND says (filesBackend.tenantFilesMode).
-  const restoreConfigured = withEnv({ FILES_BACKEND: undefined });
-  try {
-    s.store.log.length = 0;
-    assert.deepEqual((await credentials(s, token)).body, { success: true, mode: "convex", reason: "backend_convex" });
-    assert.deepEqual(s.store.log.filter(entry => entry[1] === "filesStoreDatabases").map(entry => entry[0]), ["query"]);
-  } finally { restoreConfigured(); }
+  // PR C (fail closed): convex mode does exactly one indexed registry read,
+  // with Turso configured or not, because a workspace switched to Turso stays
+  // there whatever FILES_BACKEND or the Turso settings say (filesBackend.tenantFilesMode).
+  for (const env of [{ FILES_BACKEND: undefined, TURSO_ORG: undefined }, { FILES_BACKEND: undefined }]) {
+    const restore = withEnv(env);
+    try {
+      s.store.log.length = 0;
+      assert.deepEqual((await credentials(s, token)).body, { success: true, mode: "convex", reason: "backend_convex" });
+      assert.deepEqual(s.store.log.filter(entry => entry[1] === "filesStoreDatabases").map(entry => entry[0]), ["query"], JSON.stringify(env));
+    } finally { restore(); }
+  }
   // A rate limit answers 429.
   limitResult = { ok: false, retryAfter: 120_000 };
   assert.equal((await credentials(s, token)).status, 429);

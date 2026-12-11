@@ -1,6 +1,7 @@
 import { ConvexError, v } from "convex/values";
 import { internalMutation } from "./_generated/server";
 import { markFilesMirrorDirty, refuseTursoWorkspace } from "./filesBackend";
+import { PROD_DEPLOYMENT } from "./filesStoreConfig";
 
 // Synthetic catalog rows for the dev-only Turso run (RUNBOOK.md, PR A). Every
 // row lives under /driveos-synthetic/ and carries metadata.synthetic = true.
@@ -8,7 +9,6 @@ import { markFilesMirrorDirty, refuseTursoWorkspace } from "./filesBackend";
 
 const ROOT = "/driveos-synthetic";
 const CONFLICT_PATH = `${ROOT}/conflict/pair.mov`;
-const PROD_DEPLOYMENT = "determined-anaconda-827";
 
 function assertDevSeedAllowed() {
   if (process.env.DRIVEOS_ENABLE_SYNTHETIC_SEED !== "1") throw new ConvexError("Synthetic seeding is disabled on this deployment.");

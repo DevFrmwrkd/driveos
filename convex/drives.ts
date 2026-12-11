@@ -28,7 +28,11 @@ async function driveIdentity(ctx: any, tenantId: string, machineId: string | und
 
 // Check both sides of each ownership key with indexed point/range reads. A
 // sample of the first file cannot prove a legacy multi-million-row catalog safe.
-async function catalogOwnership(ctx: any, driveId: any, tenantId: string, machineId: string) {
+// PR C: a drive whose rows live in Turso (tursoCatalogAt, set by the purge gate
+// or the first Turso upload with receipts) has a catalog without Convex rows;
+// the safety checks still read Convex and still fail closed.
+async function catalogOwnership(ctx: any, drive: any, tenantId: string, machineId: string) {
+  const driveId = drive._id;
   for (const operator of ["lt", "gt"]) {
     const foreignTenant = await ctx.db.query("files").withIndex("by_drive_catalog_owner", (q: any) =>
       q.eq("driveId", driveId)[operator]("tenantId", tenantId)).first();
@@ -39,7 +43,7 @@ async function catalogOwnership(ctx: any, driveId: any, tenantId: string, machin
   }
   const own = await ctx.db.query("files").withIndex("by_drive_catalog_owner", (q: any) =>
     q.eq("driveId", driveId).eq("tenantId", tenantId).eq("machineId", machineId)).first();
-  return { safe: true, hasCatalog: Boolean(own) };
+  return { safe: true, hasCatalog: Boolean(own) || (drive.tursoCatalogAt !== undefined && drive.machineId === machineId) };
 }
 
 async function ownedDrive(ctx: any, tenantId: string, machineId: string, volumeId: string, allowEmptyUnassigned: boolean) {
@@ -58,7 +62,7 @@ async function ownedDrive(ctx: any, tenantId: string, machineId: string, volumeI
         if ((candidate.identityVersion !== undefined && candidate.identityVersion !== DRIVE_IDENTITY_VERSION) ||
           windowsCatalogRoot(candidate.mountPath) !== windowsRoot)
           return { drive: null, safe: false, hasCatalog: false, canonicalConflict: true };
-        const ownership = await catalogOwnership(ctx, candidate._id, tenantId, machineId);
+        const ownership = await catalogOwnership(ctx, candidate, tenantId, machineId);
         if (!ownership.safe || (!candidate.machineId && !ownership.hasCatalog && !allowEmptyUnassigned))
           return { drive: null, safe: false, hasCatalog: ownership.hasCatalog, canonicalConflict: true };
         matches.push({ drive: candidate, ...ownership, canonicalConflict: false });
@@ -70,7 +74,7 @@ async function ownedDrive(ctx: any, tenantId: string, machineId: string, volumeI
   }
   const canonical = await driveIdentity(ctx, tenantId, machineId, volumeId, DRIVE_IDENTITY_VERSION);
   if (canonical) {
-    const ownership = await catalogOwnership(ctx, canonical._id, tenantId, machineId);
+    const ownership = await catalogOwnership(ctx, canonical, tenantId, machineId);
     return { drive: ownership.safe ? canonical : null, ...ownership, canonicalConflict: !ownership.safe };
   }
   const candidates = [
@@ -80,7 +84,7 @@ async function ownedDrive(ctx: any, tenantId: string, machineId: string, volumeI
   let ambiguous = false;
   for (const candidate of candidates) {
     if (!candidate) continue;
-    const ownership = await catalogOwnership(ctx, candidate._id, tenantId, machineId);
+    const ownership = await catalogOwnership(ctx, candidate, tenantId, machineId);
     if (ownership.safe && (candidate.machineId || ownership.hasCatalog || allowEmptyUnassigned))
       return { drive: candidate, ...ownership, canonicalConflict: false };
     ambiguous = true;

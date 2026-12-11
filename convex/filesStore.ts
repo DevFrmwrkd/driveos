@@ -34,7 +34,7 @@ export function needsBackfill(row: any) {
   return !row?.lastBackfillCompletedAt || row.mirrorDirtySince !== undefined || row.backfillInProgressRunId !== undefined;
 }
 
-function isReady(row: any) {
+export function isReady(row: any) {
   return Boolean(row && row.status === "ready" && row.schemaVersion === LATEST_SCHEMA_VERSION && row.hostname);
 }
 
@@ -184,7 +184,7 @@ export const status = internalQuery({
     const config = filesStoreConfig();
     const rows = await ctx.db.query("filesStoreDatabases").collect();
     const runs = [];
-    for (const kind of ["backfill", "verify", "reverse"] as const) for (const status of ["running", "completed", "failed"] as const) {
+    for (const kind of ["backfill", "verify", "reverse", "purge"] as const) for (const status of ["running", "completed", "failed"] as const) {
       const run = await ctx.db.query("filesStoreRuns").withIndex("by_kind_status", q => q.eq("kind", kind).eq("status", status)).order("desc").first();
       if (run) runs.push({ runId: run._id, kind, status, dryRun: run.dryRun, startedAt: run.startedAt, completedAt: run.completedAt ?? null });
     }
@@ -202,6 +202,7 @@ export const status = internalQuery({
         needsBackfill: needsBackfill(row), mirrorDirtySince: row.mirrorDirtySince ?? null, mirrorDirtyReason: row.mirrorDirtyReason ?? null,
         lastBackfillCompletedAt: row.lastBackfillCompletedAt ?? null, lastVerify: row.lastVerify ?? null, lastError: row.lastError ?? null,
         primary: row.primary ?? null, cutoverAt: row.cutoverAt ?? null, writeFreeze: row.writeFreeze ?? null,
+        convexPurge: row.convexPurge ?? null,
       })),
       outbox,
       runs,
@@ -244,7 +245,9 @@ export function agentVersionAtLeast(version: unknown, minimum: string): boolean 
   return true;
 }
 
-export async function runningRunFor(ctx: any, tenantId: string, kinds: ("backfill" | "verify" | "reverse")[]) {
+export type RunKind = "backfill" | "verify" | "reverse" | "purge";
+
+export async function runningRunFor(ctx: any, tenantId: string, kinds: RunKind[]) {
   for (const kind of kinds) {
     const runs = await ctx.db.query("filesStoreRuns").withIndex("by_kind_status", (q: any) => q.eq("kind", kind).eq("status", "running")).take(20);
     const run = runs.find((candidate: any) => candidate.tenantIds.includes(tenantId));
@@ -268,7 +271,7 @@ export async function cutoverFailures(ctx: any, tenantId: string, confirm: strin
   if (!isReady(row)) failures.push(`2: the database is not ready at schema v${LATEST_SCHEMA_VERSION} (run filesStoreActions:migrateAll).`);
   // 3. Copy state.
   if (row && needsBackfill(row)) failures.push("3: the workspace needs a backfill (marked dirty, never copied, or a backfill is in progress).");
-  const running = await runningRunFor(ctx, tenantId, ["backfill", "verify", "reverse"]);
+  const running = await runningRunFor(ctx, tenantId, ["backfill", "verify", "reverse", "purge"]);
   if (running) failures.push(`3: ${running.kind} run ${running._id} is still running for this workspace.`);
   if (await ctx.db.query("catalogOutbox").withIndex("by_tenant_created", (q: any) => q.eq("tenantId", tenantId)).first())
     failures.push("3: catalog changes from an earlier Turso period are still waiting in the outbox.");
@@ -403,7 +406,8 @@ export const resumeRun = internalMutation({
     if (run.status === "running" && run.leaseExpiresAt > Date.now()) return { resumed: false, reason: "a worker holds the lease" };
     await ctx.db.patch(run._id, { status: "running", error: undefined, leaseExpiresAt: 0, updatedAt: Date.now() });
     await ctx.scheduler.runAfter(0, run.kind === "backfill" ? internal.filesStoreJobs.backfill
-      : run.kind === "reverse" ? internal.filesStoreJobs.reverse : internal.filesStoreJobs.verify, { runId: run._id });
+      : run.kind === "reverse" ? internal.filesStoreJobs.reverse
+        : run.kind === "purge" ? internal.filesStoreJobs.purge : internal.filesStoreJobs.verify, { runId: run._id });
     return { resumed: true };
   },
 });
@@ -426,6 +430,8 @@ export const cancelRun = internalMutation({
       const row = await registryRow(ctx, tenantId);
       if (row?.writeFreeze?.runId === String(run._id)) await ctx.db.patch(row._id, { writeFreeze: undefined, updatedAt: Date.now() });
     }
+    // A cancelled purge freezes nothing: the workspace stays on Turso, partly
+    // purged and still reversible; a new purge run finishes the job.
     return { cancelled: true };
   },
 });
@@ -667,7 +673,7 @@ export const publishedClusters = internalQuery({
 export const REVERSE_GRACE_MS = 2 * 60_000;
 const ACTIVE_JOB_STATUSES = ["approved", "queued", "running"];
 
-async function activeJob(ctx: any, tenantId: string) {
+export async function activeJob(ctx: any, tenantId: string) {
   for (const status of ACTIVE_JOB_STATUSES) {
     const job = await ctx.db.query("cleanupJobs").withIndex("by_tenant_status", (q: any) => q.eq("tenantId", tenantId).eq("status", status)).first();
     if (job) return job;
@@ -675,7 +681,7 @@ async function activeJob(ctx: any, tenantId: string) {
   return null;
 }
 
-async function outboxHasRows(ctx: any, tenantId: string) {
+export async function outboxHasRows(ctx: any, tenantId: string) {
   return Boolean(await ctx.db.query("catalogOutbox").withIndex("by_tenant_created", (q: any) => q.eq("tenantId", tenantId)).first());
 }
 
@@ -690,7 +696,7 @@ export const startReverse = internalMutation({
     const job = await activeJob(ctx, args.tenantId);
     if (job) failures.push(`cleanup job ${job._id} is ${job.status}; wait for it to finish.`);
     if (await outboxHasRows(ctx, args.tenantId)) failures.push("catalog changes are still waiting in the outbox.");
-    const running = await runningRunFor(ctx, args.tenantId, ["backfill", "verify", "reverse"]);
+    const running = await runningRunFor(ctx, args.tenantId, ["backfill", "verify", "reverse", "purge"]);
     if (running) failures.push(`${running.kind} run ${running._id} is still running for this workspace.`);
     if (!args.dryRun && row?.writeFreeze) failures.push("the workspace's catalog is already paused.");
     if (failures.length) return { ok: false as const, failures };
@@ -711,10 +717,31 @@ export const startReverse = internalMutation({
   },
 });
 
-async function holdsRunLease(ctx: any, runId: string, lease: string) {
+/** The run, if it is a running `kind` run whose lease is `lease`; otherwise null. */
+export async function leasedRun(ctx: any, runId: string, lease: string, kind: RunKind) {
   const id = ctx.db.normalizeId("filesStoreRuns", runId);
   const run = id ? await ctx.db.get(id) : null;
-  return Boolean(run && run.kind === "reverse" && run.status === "running" && run.position?.lease === lease);
+  return run && run.kind === kind && run.status === "running" && run.position?.lease === lease ? run : null;
+}
+
+export async function holdsRunLease(ctx: any, runId: string, lease: string, kind: RunKind) {
+  return Boolean(await leasedRun(ctx, runId, lease, kind));
+}
+
+/**
+ * Who owns a Convex file or cloud-file row, from workspace T's side:
+ * "stamped" when the row names T, "legacy" when it has no tenantId and its
+ * drive (files) or connection (cloud files) belongs to T, otherwise null.
+ * The purge, the reverse copy and the remap all decide with this.
+ */
+export async function catalogDocOwner(ctx: any, table: "files" | "cloudFiles", doc: any, tenantId: string): Promise<"stamped" | "legacy" | null> {
+  if (!doc || !tenantId) return null;
+  if (doc.tenantId !== undefined && doc.tenantId !== null) return doc.tenantId === tenantId ? "stamped" : null;
+  const parentTable = table === "files" ? "drives" : "cloudConnections";
+  const parentId = table === "files" ? doc.driveId : doc.cloudConnectionId;
+  const id = typeof parentId === "string" ? ctx.db.normalizeId(parentTable, parentId) : null;
+  const parent = id ? await ctx.db.get(id) : null;
+  return parent?.tenantId === tenantId ? "legacy" : null;
 }
 
 /** Ids of this workspace's Convex rows (files or cloud files), one page. */
@@ -732,7 +759,7 @@ export const reverseConvexPage = internalQuery({
 export const reverseDeleteRows = internalMutation({
   args: { runId: v.string(), lease: v.string(), tenantId: v.string(), table: v.union(v.literal("files"), v.literal("cloudFiles")), ids: v.array(v.string()) },
   handler: async (ctx, args) => {
-    if (!(await holdsRunLease(ctx, args.runId, args.lease))) return { ok: false, deleted: 0 };
+    if (!(await holdsRunLease(ctx, args.runId, args.lease, "reverse"))) return { ok: false, deleted: 0 };
     let deleted = 0;
     for (const raw of args.ids.slice(0, 500)) {
       const id = ctx.db.normalizeId(args.table, raw);
@@ -768,25 +795,49 @@ function convexCloudFields(row: CloudFileRow, tenantId: string) {
 
 const withoutUndefined = (fields: Record<string, unknown>) => Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
 
-/** Patches matching Convex rows from Turso rows, inserts the rest (new ids). Writes nothing for an unchanged row. */
+/** This workspace's Convex row with the same natural key: (drive, path) for files with a drive, (provider, providerFileId) for cloud files. */
+async function ownedByNaturalKey(ctx: any, table: "files" | "cloudFiles", row: any, tenantId: string) {
+  const candidates = table === "files"
+    ? row.driveId === null ? [] : await ctx.db.query("files").withIndex("by_drive_path", (q: any) => q.eq("driveId", row.driveId).eq("path", row.path)).take(10)
+    : (await ctx.db.query("cloudFiles").withIndex("by_providerFileId", (q: any) => q.eq("providerFileId", row.providerFileId)).take(10))
+      .filter((doc: any) => doc.provider === row.provider);
+  for (const doc of candidates) {
+    const owner = await catalogDocOwner(ctx, table, doc, tenantId);
+    if (owner) return { existing: doc, owner };
+  }
+  return { existing: null, owner: null };
+}
+
+/**
+ * Patches matching Convex rows from Turso rows and inserts the rest (new ids).
+ * A row matches by id when this workspace owns it, stamped or legacy (the
+ * patch stamps tenantId); otherwise by its natural key, so a retried page or a
+ * workspace whose rows PR C purged gets exactly one Convex row per key. Writes
+ * nothing for an unchanged stamped row. File rows without a drive have no
+ * natural key and are inserted.
+ */
 export const reverseApplyRows = internalMutation({
   args: { runId: v.string(), lease: v.string(), tenantId: v.string(), table: v.union(v.literal("files"), v.literal("cloudFiles")), rows: v.array(v.any()), dryRun: v.boolean() },
   handler: async (ctx, args) => {
-    if (!(await holdsRunLease(ctx, args.runId, args.lease))) return { ok: false };
+    if (!(await holdsRunLease(ctx, args.runId, args.lease, "reverse"))) return { ok: false };
     const counts = { patched: 0, unchanged: 0, inserted: 0 };
+    const files = args.table === "files";
     for (const input of args.rows.slice(0, 500)) {
-      const files = args.table === "files";
       const row: any = files ? validateFileRow(input) : validateCloudFileRow(input);
       const id = ctx.db.normalizeId(args.table, row.id);
-      const existing: any = id ? await ctx.db.get(id) : null;
-      if (existing && existing.tenantId === args.tenantId) {
+      const byId: any = id ? await ctx.db.get(id) : null;
+      const idOwner = await catalogDocOwner(ctx, args.table, byId, args.tenantId);
+      const { existing, owner } = idOwner ? { existing: byId, owner: idOwner } : await ownedByNaturalKey(ctx, args.table, row, args.tenantId);
+      const fields = files ? convexFileFields(row, args.tenantId) : convexCloudFields(row, args.tenantId);
+      if (existing) {
         const current: any = files ? toFileRow(existing, row.syncedAt) : toCloudFileRow(existing, row.syncedAt);
-        if (!differingFields(current, row).length) { counts.unchanged++; continue; }
+        const unchanged = !differingFields({ ...current, id: row.id }, row).length;
+        if (unchanged && owner === "stamped") { counts.unchanged++; continue; }
         counts.patched++;
-        if (!args.dryRun) await ctx.db.patch(existing._id, files ? convexFileFields(row, args.tenantId) : convexCloudFields(row, args.tenantId));
+        if (!args.dryRun) await ctx.db.patch(existing._id, unchanged ? { tenantId: args.tenantId } : fields);
       } else {
         counts.inserted++;
-        if (!args.dryRun) await ctx.db.insert(args.table, withoutUndefined(files ? convexFileFields(row, args.tenantId) : convexCloudFields(row, args.tenantId)) as any);
+        if (!args.dryRun) await ctx.db.insert(args.table, withoutUndefined(fields) as any);
       }
     }
     return { ok: true, ...counts };
@@ -794,44 +845,62 @@ export const reverseApplyRows = internalMutation({
 });
 
 const ACTIVE_ITEM_STATUSES = new Set(["quarantined", "pending_restore", "pending_purge"]);
+const MAX_MARKED_DRIVES_CLEARED = 8000;
 
-/** Active quarantine items that still name a Turso-created file id. */
+/**
+ * One page (500) of this workspace's quarantine items. An active item is a
+ * candidate when any file id it names (fileId, keep proof fileId/keepFileId)
+ * is a Turso-created id or no longer resolves to a Convex row this workspace
+ * owns (after a PR C purge, the copy recreated every row under a new id).
+ */
 export const reverseRemapCandidates = internalQuery({
-  args: { tenantId: v.string() },
+  args: { tenantId: v.string(), cursor: v.union(v.string(), v.null()) },
   handler: async (ctx, args) => {
-    const items = await ctx.db.query("quarantineItems").withIndex("by_tenant", q => q.eq("tenantId", args.tenantId)).take(MAX_CUTOVER_SCAN);
-    return items.filter(item => ACTIVE_ITEM_STATUSES.has(item.status)).flatMap(item => {
-      const ids = [item.fileId, item.keepCopyProof?.fileId, item.keepCopyProof?.keepFileId].filter((id): id is string => typeof id === "string" && isCatalogId(id));
-      return ids.length ? [{ itemId: String(item._id), ids: [...new Set(ids)] }] : [];
-    });
+    const page = await ctx.db.query("quarantineItems").withIndex("by_tenant", q => q.eq("tenantId", args.tenantId)).paginate({ cursor: args.cursor, numItems: 500 });
+    const items: { itemId: string; ids: string[] }[] = [];
+    for (const item of page.page) {
+      if (!ACTIVE_ITEM_STATUSES.has(item.status)) continue;
+      const named = [...new Set([item.fileId, item.keepCopyProof?.fileId, item.keepCopyProof?.keepFileId]
+        .filter((id): id is string => typeof id === "string" && id.length > 0))];
+      const ids: string[] = [];
+      for (const fileId of named) {
+        if (isCatalogId(fileId)) { ids.push(fileId); continue; }
+        const id = ctx.db.normalizeId("files", fileId);
+        if (!(await catalogDocOwner(ctx, "files", id ? await ctx.db.get(id) : null, args.tenantId))) ids.push(fileId);
+      }
+      if (ids.length) items.push({ itemId: String(item._id), ids });
+    }
+    return { items, continueCursor: page.continueCursor, isDone: page.isDone };
   },
 });
 
-/** Points those items at the Convex rows the copy created for the same drive and path. */
+/** Points the listed items at the Convex rows the copy wrote for the same drive and path. */
 export const reverseRemap = internalMutation({
-  args: { runId: v.string(), lease: v.string(), tenantId: v.string(), keys: v.array(v.object({ id: v.string(), driveId: v.union(v.string(), v.null()), path: v.string() })) },
+  args: { runId: v.string(), lease: v.string(), tenantId: v.string(),
+    items: v.array(v.object({ itemId: v.string(), keys: v.array(v.object({ id: v.string(), driveId: v.union(v.string(), v.null()), path: v.string() })) })) },
   handler: async (ctx, args) => {
-    if (!(await holdsRunLease(ctx, args.runId, args.lease))) return { ok: false, remapped: 0 };
-    const mapped = new Map<string, string>();
-    for (const key of args.keys) {
-      if (!key.driveId) continue;
-      const doc = await ctx.db.query("files").withIndex("by_drive_path", q => q.eq("driveId", key.driveId!).eq("path", key.path))
-        .filter(q => q.eq(q.field("tenantId"), args.tenantId)).first();
-      if (doc) mapped.set(key.id, String(doc._id));
-    }
-    let remapped = 0;
-    const items = await ctx.db.query("quarantineItems").withIndex("by_tenant", q => q.eq("tenantId", args.tenantId)).take(MAX_CUTOVER_SCAN);
-    for (const item of items) {
-      if (!ACTIVE_ITEM_STATUSES.has(item.status)) continue;
-      const map = (id: string | undefined) => id && mapped.get(id) ? mapped.get(id)! : id;
-      const fileId = map(item.fileId)!;
-      const proof = item.keepCopyProof ? { ...item.keepCopyProof, fileId: map(item.keepCopyProof.fileId)!, keepFileId: map(item.keepCopyProof.keepFileId)! } : undefined;
+    if (!(await holdsRunLease(ctx, args.runId, args.lease, "reverse"))) return { ok: false, remapped: 0, unmapped: 0 };
+    let remapped = 0, unmapped = 0;
+    for (const entry of args.items.slice(0, 500)) {
+      const itemId = ctx.db.normalizeId("quarantineItems", entry.itemId);
+      const item = itemId ? await ctx.db.get(itemId) : null;
+      if (!item || item.tenantId !== args.tenantId || !ACTIVE_ITEM_STATUSES.has(item.status)) continue;
+      const mapped = new Map<string, string>();
+      for (const key of entry.keys.slice(0, 3)) {
+        let found: any = null;
+        if (key.driveId) for (const doc of await ctx.db.query("files").withIndex("by_drive_path", q => q.eq("driveId", key.driveId!).eq("path", key.path)).take(10))
+          if (await catalogDocOwner(ctx, "files", doc, args.tenantId)) { found = doc; break; }
+        if (found) mapped.set(key.id, String(found._id)); else unmapped++;
+      }
+      const map = (id: string) => mapped.get(id) ?? id;
+      const fileId = map(item.fileId);
+      const proof = item.keepCopyProof ? { ...item.keepCopyProof, fileId: map(item.keepCopyProof.fileId), keepFileId: map(item.keepCopyProof.keepFileId) } : undefined;
       if (fileId !== item.fileId || (proof && (proof.fileId !== item.keepCopyProof!.fileId || proof.keepFileId !== item.keepCopyProof!.keepFileId))) {
         await ctx.db.patch(item._id, { fileId, ...(proof ? { keepCopyProof: proof } : {}) });
         remapped++;
       }
     }
-    return { ok: true, remapped, unmapped: args.keys.length - mapped.size };
+    return { ok: true, remapped, unmapped };
   },
 });
 
@@ -839,14 +908,17 @@ export const reverseRemap = internalMutation({
 export const finishReverse = internalMutation({
   args: { runId: v.string(), lease: v.string(), tenantId: v.string() },
   handler: async (ctx, args) => {
-    if (!(await holdsRunLease(ctx, args.runId, args.lease))) return { ok: false as const, reason: "lost the run lease" };
+    if (!(await holdsRunLease(ctx, args.runId, args.lease, "reverse"))) return { ok: false as const, reason: "lost the run lease" };
     const job = await activeJob(ctx, args.tenantId);
     if (job) return { ok: false as const, reason: `cleanup job ${job._id} became active during the reverse run` };
     if (await outboxHasRows(ctx, args.tenantId)) return { ok: false as const, reason: "catalog changes arrived in the outbox during the reverse run" };
     const row = (await registryRow(ctx, args.tenantId))!;
     const now = Date.now();
-    await ctx.db.patch(row._id, { primary: undefined, cutoverAt: undefined, cutoverBy: undefined, writeFreeze: undefined,
+    await ctx.db.patch(row._id, { primary: undefined, cutoverAt: undefined, cutoverBy: undefined, writeFreeze: undefined, convexPurge: undefined,
       mirrorDirtySince: now, mirrorDirtyReason: "reverse", updatedAt: now });
+    // Convex holds this workspace's rows again: drive registration reads them, not the PR C marker.
+    for (const drive of await ctx.db.query("drives").withIndex("by_tenant", q => q.eq("tenantId", args.tenantId)).take(MAX_MARKED_DRIVES_CLEARED))
+      if (drive.tursoCatalogAt !== undefined) await ctx.db.patch(drive._id, { tursoCatalogAt: undefined });
     await requestCatalogEngineAnalysis(ctx, args.tenantId);
     await deleteTenantTokens(ctx, args.tenantId);
     await ctx.scheduler.runAfter(0, internal.filesStoreActions.rotateTenantCredentials, { tenantId: args.tenantId, attempt: 0 });

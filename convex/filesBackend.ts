@@ -8,11 +8,13 @@
 //   anything else    -> convex, with a warning (a typo never creates databases)
 //
 // A workspace that was switched (filesStoreDatabases.primary === "turso") is
-// in "turso" mode whatever FILES_BACKEND says, as long as Turso is configured:
-// its Convex file rows stopped changing at the switch, so falling back to them
-// would silently serve stale data. The only way back is the reverse run.
+// in "turso" mode whatever FILES_BACKEND or the Turso settings say: its Convex
+// file rows stopped changing at the switch (and PR C may have deleted them),
+// so falling back to them would serve stale data, write new files into an
+// empty Convex catalog, and let the Convex analysis delete duplicate groups.
+// Without Turso configured, such a workspace's catalog calls fail with "not
+// configured" instead (fail closed). The only way back is the reverse run.
 import { ConvexError } from "convex/values";
-import { filesStoreConfig } from "./filesStoreConfig";
 
 export type FilesBackendMode = "convex" | "dual";
 export type TenantFilesMode = "convex" | "dual" | "turso";
@@ -32,14 +34,14 @@ export function isTursoPrimary(row: any): boolean {
 }
 
 /**
- * The mode one workspace runs in. With FILES_BACKEND unset/convex and Turso
- * not configured this reads nothing (PR A's convex-mode guarantee); otherwise
- * it does one indexed registry read.
+ * The mode one workspace runs in: one indexed registry read in every mode
+ * (PR C, fail closed). A switched workspace is "turso" even when FILES_BACKEND
+ * is convex and Turso is not configured; until a workspace has a registry row
+ * the read finds nothing and the env decides.
  */
 export async function tenantFilesMode(ctx: any, tenantId: string | undefined): Promise<TenantFilesMode> {
   const backend = filesBackend();
   if (!tenantId) return backend.effective;
-  if (backend.effective === "convex" && !filesStoreConfig().ok) return "convex";
   const row = await ctx.db.query("filesStoreDatabases").withIndex("by_tenant", (q: any) => q.eq("tenantId", tenantId)).first();
   return isTursoPrimary(row) ? "turso" : backend.effective;
 }

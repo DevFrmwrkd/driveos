@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { decodeFakeJwt } from "./lib/fake-turso.mjs";
 import { withEnv } from "./lib/convex-harness.mjs";
-import { agent, DEPLOYMENT, media, openSession, setup, TOKEN_KEY, TURSO_MODE_ENV } from "./lib/turso-fixture.mjs";
+import { agent, DEPLOYMENT, media, openSession, setup, signIn, TOKEN_KEY, TURSO_MODE_ENV } from "./lib/turso-fixture.mjs";
 
 // PR B "turso" mode: the gated switch, its guards, the credentials answer, the
 // server token cache and agent catalog writes.
@@ -112,12 +112,13 @@ test("a workspace on Turso gets no agent token (writer: server) and stays on Tur
       assert.deepEqual(await s.m("filesStoreHttp").filesStoreCredentials(s.ctx, scope, request()), body);
     } finally { restore(); }
   }
-  // Only with Turso no longer configured does the env decide (the runbook forbids removing it).
+  // PR C: not even with Turso no longer configured (fail closed; see the next test).
   const restore = withEnv({ FILES_BACKEND: undefined, TURSO_API_TOKEN: undefined });
   try {
     s.store.log.length = 0;
-    assert.equal(await backend.tenantFilesMode(s.ctx, s.tenantId("alpha")), "convex");
-    assert.equal(s.store.log.length, 0, "convex mode without Turso reads nothing");
+    assert.equal(await backend.tenantFilesMode(s.ctx, s.tenantId("alpha")), "turso");
+    assert.deepEqual(s.store.log.map(entry => entry.slice(0, 2)), [["query", "filesStoreDatabases"]], "one indexed registry read");
+    assert.equal(await backend.tenantFilesMode(s.ctx, s.tenantId("beta")), "convex", "a workspace that was never switched follows the env");
   } finally { restore(); }
 
   // Mirror bookkeeping does nothing for a Turso workspace.
@@ -413,4 +414,60 @@ test("turso mode deletion receipts: reserved files defer, stale revisions confli
   const again = await agent(s, "reportMissingFiles", "alpha", { scanSessionId: sessionId, driveId: drive._id, files: [receiptFor(f1, { catalogVersion: 9 })] });
   assert.deepEqual(again.body.receipts.map(r => r.status), ["conflict"]);
   assert.equal(versionOf(), v0 + 1);
+});
+
+test("fail closed: with the Turso API token removed and FILES_BACKEND unset, a switched workspace stays on Turso and its catalog calls fail without touching Convex rows", async t => {
+  const s = setup();
+  t.after(s.done);
+  await s.prepare();
+  assert.equal((await s.cutover()).ok, true);
+  const { drive } = s.catalog.alpha;
+  const sessionId = openSession(s);
+  const convexFiles = JSON.stringify(s.store.rows("files"));
+  const restore = withEnv({ FILES_BACKEND: undefined, TURSO_API_TOKEN: undefined });
+  try {
+    assert.equal(await s.m("filesBackend").tenantFilesMode(s.ctx, s.tenantId("alpha")), "turso");
+    await assert.rejects(agent(s, "uploadBatch", "alpha", { scanSessionId: sessionId, driveId: drive._id, catalogReceiptProtocol: 1, files: [media(1)] }), /not configured/);
+    signIn(s, "alpha");
+    await assert.rejects(s.m("filesRead").list.handler(s.ctx, { limit: 10 }), /not configured/);
+    assert.deepEqual(await s.m("files").list.handler(s.ctx, { limit: 10 }), [], "the old query still serves no Convex rows");
+  } finally { restore(); }
+  assert.equal(JSON.stringify(s.store.rows("files")), convexFiles, "no Convex file row was written or changed");
+});
+
+test("drive marker: a drive added after the switch reports hasCatalog after its first Turso upload, also when that upload only finds unchanged files", async t => {
+  const s = setup();
+  t.after(s.done);
+  await s.prepare();
+  assert.equal((await s.cutover()).ok, true);
+  const { tenant, machine } = s.catalog.alpha;
+  const drives = s.m("drives");
+  const register = () => drives.register.handler(s.ctx, { label: "new", volumeId: "vol-new-drive", machineId: machine._id, ownerId: "o", capacityBytes: 1,
+    freeBytes: 1, usedBytes: 0, mountPath: "E:/new", tier: "hot", tenantId: tenant._id });
+  const first = await register();
+  assert.deepEqual([first.isNew, first.hasCatalog], [true, false]);
+  const session = s.store.add("scanSessions", { tenantId: tenant._id, machineId: machine._id, driveId: first.driveId, rootPath: "E:/new", startedAt: 1,
+    status: "running", filesScanned: 0, bytesScanned: 0, errorsCount: 0, agentVersion: "1.2.6" })._id;
+  const files = [media(1, { path: "E:/new/a.mov", name: "a.mov" }), media(2, { path: "E:/new/b.mov", name: "b.mov" })];
+  const up = () => agent(s, "uploadBatch", "alpha", { scanSessionId: session, driveId: first.driveId, catalogReceiptProtocol: 1, files });
+  assert.equal((await up()).body.newFiles, 2);
+  assert.equal(typeof s.store.raw(first.driveId).tursoCatalogAt, "number", "the first upload with receipts marks the drive");
+  assert.equal(s.store.rows("files").some(f => f.driveId === first.driveId), false, "no Convex rows exist for the drive");
+  const again = await register();
+  assert.deepEqual([again.isNew, again.hasCatalog], [false, true]);
+  // A drive whose rows are in Turso but which has no marker yet (e.g. uploaded
+  // before PR C): an upload that only finds unchanged files marks it.
+  await s.store.db.patch(first.driveId, { tursoCatalogAt: undefined });
+  assert.equal((await register()).hasCatalog, false);
+  const unchanged = await up();
+  assert.deepEqual([unchanged.body.newFiles, unchanged.body.changedFiles, unchanged.body.receipts.length], [0, 0, 2]);
+  assert.equal((await register()).hasCatalog, true);
+  const marked = s.store.raw(first.driveId).tursoCatalogAt;
+  s.store.log.length = 0;
+  await up();
+  assert.equal(s.store.log.some(entry => entry[0] === "patch" && entry[2] === first.driveId && "tursoCatalogAt" in entry[3]), false, "at most one marker write per drive");
+  assert.equal(s.store.raw(first.driveId).tursoCatalogAt, marked);
+  // The marker never applies to another machine, and a dual workspace never gets one.
+  const markResult = await s.m("catalogWrites").markDriveCatalog.handler(s.ctx, { tenantId: s.tenantId("beta"), driveId: s.catalog.beta.drive._id });
+  assert.deepEqual(markResult, { marked: false });
 });

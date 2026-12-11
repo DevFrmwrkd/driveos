@@ -17,11 +17,11 @@ export const TOKEN_KEY = Buffer.alloc(32, 7).toString("base64");
 export const DEPLOYMENT = "nautical-giraffe-891";
 export const TURSO_MODE_ENV = { ...TURSO_ENV, FILES_BACKEND: "turso", FILES_STORE_TOKEN_KEY: TOKEN_KEY, CONVEX_CLOUD_URL: `https://${DEPLOYMENT}.convex.cloud` };
 
-export function setup({ env = TURSO_MODE_ENV, filesPerDrive = 4, stubs = {} } = {}) {
+export function setup({ env = TURSO_MODE_ENV, filesPerDrive = 4, stubs = {}, tenants } = {}) {
   const restore = withEnv(env);
   const loader = createLoader({ stubs: { "./rateLimits": rateLimitsStub, ...stubs } });
   const store = createDb();
-  const catalog = seedCatalog(store, { filesPerDrive });
+  const catalog = seedCatalog(store, { filesPerDrive, ...(tenants ? { tenants } : {}) });
   for (const slug of Object.keys(catalog)) {
     store.raw(catalog[slug].drive._id).identityVersion = 1;
     catalog[slug].drive.identityVersion = 1;

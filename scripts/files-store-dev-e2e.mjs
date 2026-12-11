@@ -15,6 +15,10 @@
 //   node scripts/files-store-dev-e2e.mjs turso-e2e       PR B: switch B -> agent scan -> SQL analysis -> Duplicate Center ->
 //                                                        quarantine + restore -> reverse -> dual (needs FILES_BACKEND=turso
 //                                                        and FILES_STORE_TOKEN_KEY on dev, set by the owner)
+//   node scripts/files-store-dev-e2e.mjs turso-purge-e2e PR C: switch B -> scan + analysis -> quarantine a pre-switch copy ->
+//                                                        snapshots -> purge --dry-run, purge -> same snapshots, rescan ->
+//                                                        A and M untouched -> reverse (item remapped) -> backfill + verify
+//                                                        (also needs FILES_STORE_PURGE_MIN_DAYS=0 on dev; remove it after)
 //
 // Hard allowlist: the dev deployment's .convex.cloud/.convex.site URLs only.
 // State (synthetic logins and machine tokens) lives in the OS temp directory,
@@ -321,6 +325,140 @@ const prB = {
   },
 };
 Object.assign(commands, prB);
+
+// ---- PR C ---------------------------------------------------------------------
+
+const isTursoId = id => /^t[a-z2-7]{31}$/.test(String(id));
+const scanCounts = output => {
+  const match = /\[Scan (?:Complete|Partial)\][^\n]*?(\d+) file\(s\) seen \((\d+) uploaded/.exec(output) ?? [];
+  return { seen: match[1] ?? "?", uploaded: match[2] ?? "?" };
+};
+async function waitRun(runId, minutes = 15) {
+  for (let i = 0; i < minutes * 6; i++) {
+    const run = convexRun("filesStore:runStatus", { runId });
+    if (run?.status !== "running") return run;
+    await sleep(10_000);
+  }
+  throw new Error(`Run ${runId} is still running after ${minutes} minutes.`);
+}
+
+const prC = {
+  async "turso-purge-e2e"(urls) {
+    const { workspaces: { A, B, M } } = loadState();
+    const step = (label, value) => console.log(`${label}: ${typeof value === "string" ? value : JSON.stringify(value)}`);
+    const status = convexRun("filesStore:status");
+    if (status.backend?.requested !== "turso" || status.tokenKey !== "ok") throw new Error("Dev needs FILES_BACKEND=turso and FILES_STORE_TOKEN_KEY before this run.");
+    const identity = convexRun("filesStore:deploymentIdentity");
+    const confirm = `${identity.name}:${B.tenantId}`;
+    const outboxEmpty = async () => {
+      for (let i = 0; i < 36; i++) {
+        const entry = convexRun("filesStore:status").outbox.find(row => row.tenantId === B.tenantId);
+        if (!entry || entry.pending === 0) return true;
+        await sleep(5000);
+      }
+      return false;
+    };
+    // Convex row counts of the other two workspaces (a backfill dry run reads Convex only).
+    const otherCounts = async () => {
+      const run = await waitRun(convexRun("filesStore:startBackfill", { dryRun: true, tenants: [A.tenantId, M.tenantId] }).runId);
+      return Object.fromEntries(Object.entries(run?.report?.tenants ?? {}).map(([id, t]) => [id, { rows: t.rows, active: t.active, cloudFiles: t.cloudFiles }]));
+    };
+
+    // 1. Backfill, verify (PASS), switch B to Turso.
+    if (status.databases.find(db => db.tenantId === B.tenantId)?.primary !== "turso") {
+      const backfill = await waitRun(convexRun("filesStore:startBackfill", { dryRun: false, tenants: [B.tenantId] }).runId);
+      step("1 backfill", backfill?.status);
+      const verify = await waitRun(convexRun("filesStore:startVerify", { tenants: [B.tenantId] }).runId);
+      step("1 verify", verify?.report?.verdict);
+      if (verify?.report?.verdict !== "PASS") return;
+      const cutover = convexRun("filesStore:cutover", { tenantId: B.tenantId, confirm, by: "dev-e2e-purge" });
+      step("1 cutover", cutover.ok ? "ok" : cutover.failures);
+      if (!cutover.ok) return;
+    } else step("1 cutover", "B is already on Turso");
+
+    // 2. Agent scan, then analysis.
+    step("2 agent scan", scanCounts(agent(B, ["scan", "--path", B.media, "--full-hash"], urls)));
+    const client = await login(urls, B);
+    await client.mutation(anyApi.scans.requestAnalysis, {}).catch(error => step("2 requestAnalysis", String(error.message).slice(0, 120)));
+    for (let i = 0; i < 60; i++) {
+      await sleep(10_000);
+      const analysis = await client.query(anyApi.scans.analysisStatus, {});
+      if (!["queued", "running"].includes(analysis.status)) { step("2 analysis", analysis.status); break; }
+    }
+
+    // 3. Quarantine one copy that existed before the switch, and keep it quarantined.
+    const groups = await client.query(anyApi.duplicates.list, {});
+    const group = groups.find(g => g.type === "exact" && g.locations.some(l => l.role === "quarantine" && !isTursoId(l.fileId)));
+    if (!group) throw new Error("No duplicate group has a pre-switch copy to quarantine.");
+    const target = group.locations.find(l => l.role === "quarantine" && !isTursoId(l.fileId));
+    const [targetRow] = convexRun("filesStore:fileRowsByIds", { ids: [target.fileId] });
+    const pathBefore = targetRow?.row?.path; // kept in memory only
+    step("3 queue quarantine", await client.action(anyApi.cleanupActions.queueQuarantine, { fileIds: [target.fileId], clusterId: group._id }));
+    agent(B, ["run-jobs"], urls);
+    const item = (await client.query(anyApi.cleanup.listQuarantine, {})).find(row => row.fileId === target.fileId);
+    step("3 quarantined", { item: item ? String(item._id) : null, fileId: target.fileId, originalConvexId: !isTursoId(target.fileId) });
+    if (!item) return;
+    step("3 outbox drained", await outboxEmpty());
+
+    // 4. Snapshots.
+    const snapshot = async () => {
+      const files = await client.action(anyApi.filesRead.list, { limit: 500 });
+      const duplicates = await client.query(anyApi.duplicates.list, {});
+      const recommendations = await client.query(anyApi.recommendations.list, {});
+      return { files: files.length, groups: duplicates.map(g => `${g.type}:${g.fileCount}:${g.status}`).sort(), recommendations: recommendations.length };
+    };
+    const before = await snapshot();
+    step("4 snapshot", before);
+    const othersBefore = await otherCounts();
+    step("4 A and M Convex rows", othersBefore);
+
+    // 5. Purge: dry run (PASS expected), then the real run.
+    const purge = async dryRun => {
+      const label = `5 purge${dryRun ? " --dry-run" : ""}`;
+      const started = convexRun("filesStorePurge:startPurge", { tenantId: B.tenantId, confirm, dryRun, by: "dev-e2e-purge" });
+      if (!started.ok) { step(`${label} refused`, started.failures); return null; }
+      const run = await waitRun(started.runId, 30);
+      step(label, { runId: started.runId, status: run?.status, verdict: run?.report?.verdict ?? null, result: run?.report?.status ?? null, error: run?.error ?? null,
+        totals: run?.totals, unexplainedIds: run?.report?.unexplainedIds, mismatchIds: run?.report?.mismatchIds });
+      return run;
+    };
+    if ((await purge(true))?.report?.verdict !== "PASS") return;
+    if ((await purge(false))?.report?.status !== "purged") return;
+
+    // 6. No Convex rows left for B; the same snapshots.
+    step("6 Convex rows left for B", convexRun("filesStore:tenantFileCounts", { tenantId: B.tenantId }));
+    const after = await snapshot();
+    step("6 snapshots unchanged", JSON.stringify(after) === JSON.stringify(before) ? "yes" : after);
+
+    // 7. A rescan keeps the agent's upload stamps.
+    const rescan = agent(B, ["scan", "--path", B.media, "--full-hash"], urls);
+    step("7 rescan", { ...scanCounts(rescan), backendHasNoCatalog: rescan.includes("Backend has no catalog") });
+
+    // 8. The other workspaces are untouched.
+    const othersAfter = await otherCounts();
+    step("8 A and M unchanged", JSON.stringify(othersAfter) === JSON.stringify(othersBefore) ? "yes" : othersAfter);
+
+    // 9. Reverse: the quarantine item points at a live row with the same path.
+    step("9 outbox drained", await outboxEmpty());
+    const reverse = convexRun("filesStore:startReverse", { tenantId: B.tenantId, confirm, dryRun: false });
+    step("9 reverse", reverse.ok ? `run ${reverse.runId}, waiting for the grace period` : reverse.failures);
+    if (!reverse.ok) return;
+    const reversed = await waitRun(reverse.runId, 20);
+    step("9 reverse result", { status: reversed?.status, totals: reversed?.totals, report: reversed?.report, error: reversed?.error ?? null });
+    const moved = (await client.query(anyApi.cleanup.listQuarantine, {})).find(row => String(row._id) === String(item._id));
+    const [live] = moved ? convexRun("filesStore:fileRowsByIds", { ids: [moved.fileId] }) : [];
+    step("9 quarantine item", { remapped: moved ? moved.fileId !== item.fileId : null, newFileId: moved?.fileId ?? null, live: Boolean(live), samePath: Boolean(pathBefore) && live?.row?.path === pathBefore });
+
+    // 10. Backfill, verify, and the purge marker is gone.
+    const backfill = await waitRun(convexRun("filesStore:startBackfill", { dryRun: false, tenants: [B.tenantId] }).runId, 20);
+    const t = backfill?.totals?.tenants?.[B.tenantId] ?? {};
+    step("10 backfill", { status: backfill?.status, read: t.read, healed: t.healed, conflicts: t.conflicts, swept: t.swept });
+    const verify = await waitRun(convexRun("filesStore:startVerify", { tenants: [B.tenantId] }).runId, 20);
+    step("10 verify", verify?.report?.verdict === "PASS" ? "PASS" : { verdict: verify?.report?.verdict, details: verify?.report?.tenants?.[B.tenantId] });
+    step("10 purge marker", convexRun("filesStore:status").databases.find(db => db.tenantId === B.tenantId)?.convexPurge ?? "cleared");
+  },
+};
+Object.assign(commands, prC);
 
 const command = process.argv[2];
 if (!commands[command]) { console.error(`Usage: node scripts/files-store-dev-e2e.mjs <${Object.keys(commands).join("|")}>`); process.exit(3); }
