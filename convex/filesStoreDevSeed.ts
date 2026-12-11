@@ -41,8 +41,15 @@ export const seed = internalMutation({
     const ids: Record<string, string[]> = { deleted: [], legacy: [], fractional: [], metadata: [], conflict: [], cloud: [] };
     for (let i = 0; i < 3; i++)
       ids.deleted.push(String(await ctx.db.insert("files", base(`${ROOT}/deleted/${i}.mov`, 100 + i, { deletedAt: now - 1000 * i, observationRevision: 2 }))));
+    // Legacy rows (no tenantId) live on their own synthetic drive: a scanned
+    // drive with rows of another owner is refused by drives.register.
+    const legacyDrive = await ctx.db.insert("drives", {
+      tenantId: args.tenantId, label: "driveos-synthetic-legacy", volumeId: `synthetic:${ROOT}/legacy-drive`, machineId: drive.machineId,
+      ownerId: drive.ownerId, capacityBytes: 0, freeBytes: 0, usedBytes: 0, mountPath: `${ROOT}/legacy-drive`, tier: "hot", status: "offline",
+      lastSeenAt: now, firstSeenAt: now, notes: "synthetic",
+    });
     for (let i = 0; i < 2; i++) {
-      const { tenantId: _omit, ...legacy } = base(`${ROOT}/legacy/${i}.mov`, 200 + i);
+      const { tenantId: _omit, ...legacy } = base(`${ROOT}/legacy-drive/${i}.mov`, 200 + i, { driveId: String(legacyDrive) });
       ids.legacy.push(String(await ctx.db.insert("files", legacy as any)));
     }
     for (let i = 0; i < 2; i++)
@@ -102,7 +109,13 @@ export const clear = internalMutation({
     const connections = (await ctx.db.query("cloudConnections").withIndex("by_tenant", q => q.eq("tenantId", args.tenantId)).collect())
       .filter(row => row.accountEmail === "synthetic-cloud@driveos.test");
     for (const row of connections) await ctx.db.delete(row._id);
+    const done = deleted < 500;
+    if (done) {
+      const drives = (await ctx.db.query("drives").withIndex("by_tenant", q => q.eq("tenantId", args.tenantId)).collect())
+        .filter(row => row.notes === "synthetic" && row.mountPath === `${ROOT}/legacy-drive`);
+      for (const row of drives) await ctx.db.delete(row._id);
+    }
     if (deleted) await markFilesMirrorDirty(ctx, args.tenantId, "dev_seed");
-    return { deleted, done: deleted < 500 };
+    return { deleted, done };
   },
 });

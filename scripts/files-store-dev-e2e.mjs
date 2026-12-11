@@ -260,4 +260,4 @@ const commands = {
 const command = process.argv[2];
 if (!commands[command]) { console.error(`Usage: node scripts/files-store-dev-e2e.mjs <${Object.keys(commands).join("|")}>`); process.exit(3); }
 fs.mkdirSync(stateDir, { recursive: true });
-commands[command](devUrls()).catch(error => { console.error(String(error?.message ?? error).slice(0, 400)); process.exit(1); });
+Promise.resolve().then(() => commands[command](devUrls())).catch(error => { console.error(String(error?.message ?? error).slice(0, 400)); process.exitCode = 1; });
