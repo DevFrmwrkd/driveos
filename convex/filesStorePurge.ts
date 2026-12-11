@@ -2,7 +2,7 @@ import { v } from "convex/values";
 import { internalMutation, internalQuery } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { isTursoPrimary } from "./filesBackend";
-import { filesStoreConfig, PROD_DEPLOYMENT, purgeMinDays } from "./filesStoreConfig";
+import { filesStoreConfig, isNonProdDeployment, purgeMinDays } from "./filesStoreConfig";
 import { tokenKeyStatus } from "./filesStoreTokens";
 import { activeJob, catalogDocOwner, deploymentName, isReady, leasedRun, outboxHasRows, registryRow, runningRunFor } from "./filesStore";
 import { LATEST_SCHEMA_VERSION } from "../packages/shared/src/filesStore/migrations.generated";
@@ -36,7 +36,7 @@ interface PurgeCheckOptions {
 
 /**
  * Every failed purge check, numbered as in RUNBOOK.md §15. Empty means the
- * purge may start (stage "start", checks 1-8) or delete (stage "gate", 1-6).
+ * purge may start (stage "start", checks 1-9) or delete (stage "gate", 1-7).
  */
 export async function purgeFailures(ctx: any, tenantId: string, options: PurgeCheckOptions): Promise<string[]> {
   const failures: string[] = [];
@@ -62,18 +62,24 @@ export async function purgeFailures(ctx: any, tenantId: string, options: PurgeCh
   const job = await activeJob(ctx, tenantId);
   if (job) failures.push(`5: cleanup job ${job._id} is ${job.status}; wait for it to finish.`);
   // 6. Time on Turso.
-  const days = purgeMinDays(process.env, deploymentName());
+  const days = purgeMinDays(process.env);
   if (typeof row.cutoverAt !== "number") failures.push("6: the time of the switch is unknown.");
   else if (now - row.cutoverAt < days * DAY_MS) failures.push(`6: the workspace has been on Turso for less than ${days} day(s).`);
+  // 7. The database tokens were reset after the switch, so no token from
+  // dual mode still works (filesStoreActions:rotateTenantCredentials).
+  const reset = row.lastRotationSuccess;
+  if (typeof row.cutoverAt !== "number" || !reset || reset.startedAt < row.cutoverAt)
+    failures.push(`7: no database token reset that started after the switch has succeeded${row.lastRotation?.status === "failed" ? " (the last attempt failed)" : ""}; run files-store-run.mjs rotate.`);
   if (options.stage === "gate") return failures;
-  // 7. Confirmation names this deployment and workspace.
+  // 8. Confirmation names this deployment and workspace.
   const name = deploymentName();
-  if (!name || options.confirm !== `${name}:${tenantId}`) failures.push("7: --confirm must be <deployment>:<tenantId> for this deployment.");
-  // 8. A backup reference: well-formed when given, required for a real run on production.
+  if (!name || options.confirm !== `${name}:${tenantId}`) failures.push("8: --confirm must be <deployment>:<tenantId> for this deployment.");
+  // 9. A backup reference: well-formed when given, required for a real run
+  // anywhere but the dev deployment and loopback backends.
   if (options.backupRef !== undefined && !BACKUP_REF.test(options.backupRef))
-    failures.push("8: --backup-ref must be 3-120 letters, digits, spaces or : . _ / - (the Convex backup export's name).");
-  else if (name === PROD_DEPLOYMENT && !options.dryRun && options.backupRef === undefined)
-    failures.push("8: a real purge on production needs --backup-ref naming the Convex backup export taken first.");
+    failures.push("9: --backup-ref must be 3-120 letters, digits, spaces or : . _ / - (the Convex backup export's name).");
+  else if (!isNonProdDeployment() && !options.dryRun && options.backupRef === undefined)
+    failures.push("9: a real purge outside the dev deployment and loopback backends needs --backup-ref naming the Convex backup export taken first.");
   return failures;
 }
 
@@ -191,7 +197,7 @@ export const purgePage = internalQuery({
   },
 });
 
-// The point of no return. Re-checks 1-6, then in one transaction records the
+// The point of no return. Re-checks 1-7, then in one transaction records the
 // purge on the registry row, marks every drive of this workspace that still
 // has its own Convex rows as having a Turso catalog (drive registration keeps
 // reporting hasCatalog after the rows are gone), and records gateAt on the run.

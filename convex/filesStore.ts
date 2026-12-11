@@ -2,7 +2,7 @@ import { ConvexError, v } from "convex/values";
 import { internalMutation, internalQuery } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { filesBackend, isTursoPrimary, markFilesMirrorDirty, tenantFilesMode } from "./filesBackend";
-import { filesStoreConfig } from "./filesStoreConfig";
+import { filesStoreConfig, LOOPBACK_HOSTS } from "./filesStoreConfig";
 import { toCloudFileRow, toFileRow } from "./filesStoreRows";
 import { analysisStateForTenant, catalogAnalysisIsCurrent, catalogGeneration } from "./catalogAnalysis";
 import { deleteTenantTokens, tokenKeyStatus } from "./filesStoreTokens";
@@ -172,6 +172,27 @@ export async function scheduleTenantCredentialRotation(ctx: any, tenantId: strin
   await ctx.scheduler.runAfter(0, internal.filesStoreActions.rotateTenantCredentials, { tenantId, attempt: 0 });
 }
 
+/**
+ * Records one database token reset that reached the Turso call. The most
+ * recently started attempt and the most recently started success are kept
+ * separately, so an older attempt that finishes late never replaces a newer
+ * one. Nothing is recorded if the workspace's database changed meanwhile.
+ */
+export const recordRotation = internalMutation({
+  args: { tenantId: v.string(), dbName: v.string(), startedAt: v.number(), finishedAt: v.number(), attempt: v.number(), error: v.optional(v.string()) },
+  handler: async (ctx, args) => {
+    const row = await registryRow(ctx, args.tenantId);
+    if (!row || row.dbName !== args.dbName) return { recorded: false };
+    const attempt = { startedAt: args.startedAt, finishedAt: args.finishedAt, attempt: args.attempt };
+    const patch: Record<string, unknown> = {};
+    if (!row.lastRotation || args.startedAt >= row.lastRotation.startedAt)
+      patch.lastRotation = args.error === undefined ? { ...attempt, status: "rotated" } : { ...attempt, status: "failed", error: args.error.slice(0, 200) };
+    if (args.error === undefined && (!row.lastRotationSuccess || args.startedAt >= row.lastRotationSuccess.startedAt)) patch.lastRotationSuccess = attempt;
+    if (Object.keys(patch).length) await ctx.db.patch(row._id, { ...patch, updatedAt: Date.now() });
+    return { recorded: true };
+  },
+});
+
 export const markMirrorFailed = internalMutation({
   args: { tenantId: v.string() },
   handler: async (ctx, args) => { await markFilesMirrorDirty(ctx, args.tenantId, "agent_mirror_failed"); },
@@ -202,7 +223,7 @@ export const status = internalQuery({
         needsBackfill: needsBackfill(row), mirrorDirtySince: row.mirrorDirtySince ?? null, mirrorDirtyReason: row.mirrorDirtyReason ?? null,
         lastBackfillCompletedAt: row.lastBackfillCompletedAt ?? null, lastVerify: row.lastVerify ?? null, lastError: row.lastError ?? null,
         primary: row.primary ?? null, cutoverAt: row.cutoverAt ?? null, writeFreeze: row.writeFreeze ?? null,
-        convexPurge: row.convexPurge ?? null,
+        convexPurge: row.convexPurge ?? null, lastRotation: row.lastRotation ?? null, lastRotationSuccess: row.lastRotationSuccess ?? null,
       })),
       outbox,
       runs,
@@ -233,7 +254,7 @@ export const deploymentIdentity = internalQuery({
     const name = deploymentName();
     let host = "";
     try { host = new URL(process.env.CONVEX_CLOUD_URL ?? "").hostname; } catch { /* missing */ }
-    return { name, kind: host.endsWith(".convex.cloud") ? "cloud" : ["127.0.0.1", "localhost", "[::1]", "::1"].includes(host) ? "local" : "other" };
+    return { name, kind: host.endsWith(".convex.cloud") ? "cloud" : LOOPBACK_HOSTS.includes(host) ? "local" : "other" };
   },
 });
 
@@ -809,7 +830,24 @@ async function ownedByNaturalKey(ctx: any, table: "files" | "cloudFiles", row: a
 }
 
 /**
+ * Whether a Turso row names a drive (files) or cloud connection (cloud files)
+ * that exists in Convex and is not this workspace's. A row without one, or
+ * whose drive or connection is gone or unreadable, is not: those keep the
+ * copy's earlier behaviour.
+ */
+async function namesOtherWorkspaceParent(ctx: any, table: "files" | "cloudFiles", row: any, tenantId: string): Promise<boolean> {
+  const parentTable = table === "files" ? "drives" : "cloudConnections";
+  const parentId = table === "files" ? row.driveId : row.cloudConnectionId;
+  const id = typeof parentId === "string" ? ctx.db.normalizeId(parentTable, parentId) : null;
+  const parent = id ? await ctx.db.get(id) : null;
+  return Boolean(parent) && parent.tenantId !== tenantId;
+}
+
+/**
  * Patches matching Convex rows from Turso rows and inserts the rest (new ids).
+ * A row on another workspace's drive (or cloud connection) is skipped and
+ * counted first, dry runs included, so the copy neither inserts it nor moves
+ * one of this workspace's rows onto that drive.
  * A row matches by id when this workspace owns it, stamped or legacy (the
  * patch stamps tenantId); otherwise by its natural key, so a retried page or a
  * workspace whose rows PR C purged gets exactly one Convex row per key. Writes
@@ -820,10 +858,11 @@ export const reverseApplyRows = internalMutation({
   args: { runId: v.string(), lease: v.string(), tenantId: v.string(), table: v.union(v.literal("files"), v.literal("cloudFiles")), rows: v.array(v.any()), dryRun: v.boolean() },
   handler: async (ctx, args) => {
     if (!(await holdsRunLease(ctx, args.runId, args.lease, "reverse"))) return { ok: false };
-    const counts = { patched: 0, unchanged: 0, inserted: 0 };
+    const counts = { patched: 0, unchanged: 0, inserted: 0, skippedForeign: 0 };
     const files = args.table === "files";
     for (const input of args.rows.slice(0, 500)) {
       const row: any = files ? validateFileRow(input) : validateCloudFileRow(input);
+      if (await namesOtherWorkspaceParent(ctx, args.table, row, args.tenantId)) { counts.skippedForeign++; continue; }
       const id = ctx.db.normalizeId(args.table, row.id);
       const byId: any = id ? await ctx.db.get(id) : null;
       const idOwner = await catalogDocOwner(ctx, args.table, byId, args.tenantId);

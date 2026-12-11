@@ -264,6 +264,14 @@ export default defineSchema({
     convexPurge: v.optional(v.object({
       runId: v.string(), startedAt: v.number(), completedAt: v.optional(v.number()), backupRef: v.optional(v.string()),
     })),
+    // Database token resets (filesStoreActions:rotateTenantCredentials).
+    // startedAt is taken just before the Turso call; the purge needs a
+    // success that started at or after cutoverAt. error: sanitized, <= 200 characters.
+    lastRotation: v.optional(v.object({
+      startedAt: v.number(), finishedAt: v.number(), status: v.union(v.literal("rotated"), v.literal("failed")),
+      attempt: v.number(), error: v.optional(v.string()),
+    })),
+    lastRotationSuccess: v.optional(v.object({ startedAt: v.number(), finishedAt: v.number(), attempt: v.number() })),
     createdAt: v.number(), updatedAt: v.number(),
   }).index("by_tenant", ["tenantId"]),
 

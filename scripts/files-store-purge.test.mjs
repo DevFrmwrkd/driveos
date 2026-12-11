@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { withEnv } from "./lib/convex-harness.mjs";
+import { TURSO_ENV, withEnv } from "./lib/convex-harness.mjs";
 import { agent, DEPLOYMENT, jobRoute, media, openSession, setup, signIn, TURSO_MODE_ENV } from "./lib/turso-fixture.mjs";
 
 // PR C: the gated purge of a switched workspace's old Convex file rows
@@ -13,9 +13,12 @@ const HASH = "d".repeat(64);
 const CLAIM = "claim-token-0123456789-abcdef";
 const numbers = result => [...new Set((result.failures ?? []).map(text => text.split(":")[0]))].sort();
 
+/** Switches workspaces and runs the token reset each switch schedules (purge check 7 needs it). */
 async function switchToTurso(s, slugs = ["alpha"]) {
   await s.prepare();
   for (const slug of slugs) assert.equal((await s.cutover(slug)).ok, true, slug);
+  const resets = await s.drain({ only: ["filesStoreActions.rotateTenantCredentials"] });
+  assert.ok(resets.length >= slugs.length && resets.every(reset => reset.result.status === "rotated"), JSON.stringify(resets));
 }
 
 const purgeArgs = (s, slug = "alpha", extra = {}) => ({ tenantId: s.tenantId(slug), confirm: s.confirm(slug), dryRun: false, ...extra });
@@ -93,22 +96,22 @@ test("every purge check refuses and is listed; a refused purge writes nothing", 
     action: "quarantine", status: "approved", affectedFileIds: [], affectedBytes: 0, createdAt: 1, updatedAt: 1 });
   assert.deepEqual(numbers(await start()), ["5"]);
   await s.store.db.patch(job._id, { status: "completed" });
-  // 7: the confirm string names this deployment and this workspace.
-  assert.deepEqual(numbers(await start({ confirm: `${DEPLOYMENT}:${beta}` })), ["7"]);
-  assert.deepEqual(numbers(await start({ confirm: `${PROD}:${alpha}` })), ["7"]);
-  // 8: a malformed backup reference, on any deployment.
-  for (const backupRef of ["x", "bad;ref", " leading-space", "a".repeat(121)]) assert.deepEqual(numbers(await start({ backupRef })), ["8"], backupRef);
+  // 8: the confirm string names this deployment and this workspace.
+  assert.deepEqual(numbers(await start({ confirm: `${DEPLOYMENT}:${beta}` })), ["8"]);
+  assert.deepEqual(numbers(await start({ confirm: `${PROD}:${alpha}` })), ["8"]);
+  // 9: a malformed backup reference, on any deployment.
+  for (const backupRef of ["x", "bad;ref", " leading-space", "a".repeat(121)]) assert.deepEqual(numbers(await start({ backupRef })), ["9"], backupRef);
   // Production: 7 days whatever the setting, and a real run needs a backup reference.
   const restore = withEnv({ CONVEX_CLOUD_URL: `https://${PROD}.convex.cloud`, FILES_STORE_PURGE_MIN_DAYS: "0" });
   try {
     const prod = { confirm: `${PROD}:${alpha}` };
     await s.store.db.patch(row._id, { cutoverAt: Date.now() - 2 * DAY });
-    assert.deepEqual(numbers(await start(prod)), ["6", "8"]);
+    assert.deepEqual(numbers(await start(prod)), ["6", "9"]);
     assert.deepEqual(numbers(await start({ ...prod, dryRun: true })), ["6"]);
     await s.store.db.patch(row._id, { cutoverAt: Date.now() - 8 * DAY });
-    assert.deepEqual(numbers(await start(prod)), ["8"]);
+    assert.deepEqual(numbers(await start(prod)), ["9"]);
     assert.deepEqual(await purge.purgeFailures(s.ctx, alpha, { stage: "start", ...prod, dryRun: false, backupRef: "convex-export 2026-12-11T10:00Z" }), []);
-    assert.deepEqual(numbers(await start()), ["7", "8"]);
+    assert.deepEqual(numbers(await start()), ["8", "9"]);
   } finally { restore(); }
   // Dev may lower the minimum; an invalid setting means 7 days.
   await s.store.db.patch(row._id, { cutoverAt: Date.now() - 1000 });
@@ -120,8 +123,9 @@ test("every purge check refuses and is listed; a refused purge writes nothing", 
     } finally { restoreDays(); }
   }
   const config = s.m("filesStoreConfig");
-  assert.deepEqual([config.purgeMinDays({ FILES_STORE_PURGE_MIN_DAYS: "3" }, DEPLOYMENT), config.purgeMinDays({}, DEPLOYMENT),
-    config.purgeMinDays({ FILES_STORE_PURGE_MIN_DAYS: "0" }, PROD), config.purgeMinDays({ FILES_STORE_PURGE_MIN_DAYS: "30" }, PROD)], [3, 7, 7, 30]);
+  const devUrl = { CONVEX_CLOUD_URL: `https://${DEPLOYMENT}.convex.cloud` }, prodUrl = { CONVEX_CLOUD_URL: `https://${PROD}.convex.cloud` };
+  assert.deepEqual([config.purgeMinDays({ ...devUrl, FILES_STORE_PURGE_MIN_DAYS: "3" }), config.purgeMinDays(devUrl),
+    config.purgeMinDays({ ...prodUrl, FILES_STORE_PURGE_MIN_DAYS: "0" }), config.purgeMinDays({ ...prodUrl, FILES_STORE_PURGE_MIN_DAYS: "30" })], [3, 7, 7, 30]);
   // Nothing was written by any refusal.
   assert.equal(s.store.rows("filesStoreRuns").filter(r => r.kind === "purge" && r.tenantIds[0] === alpha).length, 0);
   assert.equal(s.store.rows("auditLogs").filter(e => e.action.startsWith("files_store_purge")).length, 0);
@@ -454,6 +458,7 @@ test("a failed purge resumed after its workspace was reversed (and switched agai
   assert.equal(s.registry("alpha").convexPurge, undefined, "the reverse run cleared the purge marker");
   await s.prepare();
   assert.equal((await s.cutover()).ok, true);
+  await s.drain({ only: ["filesStoreActions.rotateTenantCredentials"] });
   const before = JSON.stringify(s.store.rows("files"));
   assert.deepEqual(await s.m("filesStore").resumeRun.handler(s.ctx, { runId }), { resumed: true });
   await s.drain({ only: ["filesStoreJobs.purge"] });
@@ -462,4 +467,126 @@ test("a failed purge resumed after its workspace was reversed (and switched agai
   assert.match(resumed.error, /purge gate is no longer current/);
   assert.equal(JSON.stringify(s.store.rows("files")), before, "nothing was deleted");
   assert.ok(s.store.raw(victim._id));
+});
+
+// ---- Token resets: the record and purge check 7 ------------------------------
+
+const isRotate = url => url.origin === "https://api.turso.tech" && url.pathname.endsWith("/auth/rotate");
+
+test("each token reset records its start (taken before the Turso call), result, attempt and sanitized error; the last success is kept separately; status shows both", async t => {
+  const s = setup({ env: PURGE_ENV });
+  t.after(s.done);
+  await s.prepare();
+  const alpha = s.tenantId("alpha");
+  const actions = s.m("filesStoreActions"), fs = s.m("filesStore");
+  // The fake Turso answers the rotation 40 ms after it receives it.
+  const rotateCalls = [];
+  const inner = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    if (isRotate(new URL(String(input)))) { rotateCalls.push(Date.now()); await new Promise(resolve => setTimeout(resolve, 40)); }
+    return await inner(input, init);
+  };
+  const ok = await actions.rotateTenantCredentials.handler(s.ctx, { tenantId: alpha });
+  assert.deepEqual([ok.status, ok.attempt], ["rotated", 0]);
+  let row = s.registry("alpha");
+  const success = row.lastRotationSuccess;
+  assert.deepEqual(row.lastRotation, { ...success, status: "rotated" });
+  assert.equal(rotateCalls.length, 1);
+  assert.ok(success.startedAt <= rotateCalls[0], "startedAt is taken before the Turso call");
+  assert.ok(success.finishedAt >= rotateCalls[0] + 40, "finishedAt is taken after Turso answered");
+  assert.equal(ok.startedAt, success.startedAt);
+
+  // A failure is recorded with its sanitized text and a retry; the success stays.
+  s.turso.fault(isRotate, () => { throw new Error(`upstream reset ${TURSO_ENV.TURSO_API_TOKEN}`); });
+  const failed = await actions.rotateTenantCredentials.handler(s.ctx, { tenantId: alpha, attempt: 1 });
+  assert.deepEqual([failed.status, failed.attempt, failed.retryScheduled], ["failed", 1, true]);
+  row = s.registry("alpha");
+  assert.deepEqual([row.lastRotation.status, row.lastRotation.attempt], ["failed", 1]);
+  assert.ok(row.lastRotation.startedAt >= success.startedAt && row.lastRotation.finishedAt >= row.lastRotation.startedAt);
+  assert.match(row.lastRotation.error, /^PlatformError: Turso Platform API .+ failed to connect\.$/);
+  assert.equal(row.lastRotation.error.includes(TURSO_ENV.TURSO_API_TOKEN), false, "no API token in the record");
+  assert.equal(failed.error, row.lastRotation.error);
+  assert.deepEqual(row.lastRotationSuccess, success, "the last success is kept separately");
+  assert.ok(s.scheduled.some(call => call.name === "filesStoreActions.rotateTenantCredentials" && call.args.attempt === 2));
+  const lastFailure = row.lastRotation;
+
+  // The last retry schedules nothing more.
+  s.turso.fault(isRotate, () => { throw new Error("still down"); });
+  const scheduledBefore = s.scheduled.length;
+  assert.equal((await actions.rotateTenantCredentials.handler(s.ctx, { tenantId: alpha, attempt: 3 })).retryScheduled, false);
+  assert.equal(s.scheduled.length, scheduledBefore);
+  await s.store.db.patch(s.registry("alpha")._id, { lastRotation: lastFailure });
+
+  // An older attempt that finishes late replaces neither record; another database's name records nothing.
+  const record = args => fs.recordRotation.handler(s.ctx, { tenantId: alpha, dbName: s.dbName("alpha"), finishedAt: Date.now(), attempt: 0, ...args });
+  assert.deepEqual(await record({ startedAt: success.startedAt - 1000 }), { recorded: true });
+  assert.deepEqual(await record({ startedAt: success.startedAt - 1000, error: "late failure" }), { recorded: true });
+  assert.deepEqual([s.registry("alpha").lastRotation, s.registry("alpha").lastRotationSuccess], [lastFailure, success]);
+  assert.deepEqual(await record({ dbName: s.dbName("beta"), startedAt: Date.now() + 1000 }), { recorded: false });
+  assert.deepEqual([s.registry("alpha").lastRotation, s.registry("alpha").lastRotationSuccess], [lastFailure, success]);
+
+  // files-store-run.mjs status prints filesStore:status: both records per database.
+  const entry = (await fs.status.handler(s.ctx, {})).databases.find(db => db.tenantId === alpha);
+  assert.deepEqual([entry.lastRotation, entry.lastRotationSuccess], [lastFailure, success]);
+  assert.deepEqual((await fs.status.handler(s.ctx, {})).databases.find(db => db.tenantId === s.tenantId("beta")).lastRotation, null);
+
+  // Without Turso configured, or without a database, nothing reaches Turso and nothing is recorded.
+  const calls = rotateCalls.length;
+  const unconfigured = withEnv({ TURSO_API_TOKEN: undefined });
+  try { assert.deepEqual(await actions.rotateTenantCredentials.handler(s.ctx, { tenantId: alpha }), { status: "not_configured" }); } finally { unconfigured(); }
+  assert.deepEqual(await actions.rotateTenantCredentials.handler(s.ctx, { tenantId: "no-such-workspace" }), { status: "no_database" });
+  assert.equal(rotateCalls.length, calls);
+  assert.deepEqual(s.registry("alpha").lastRotation, lastFailure);
+});
+
+test("purge check 7: refuses with no recorded reset, with only failed resets, and with a success that started before the switch; a success after the switch passes; the gate re-checks it", async t => {
+  const s = setup({ env: PURGE_ENV });
+  t.after(s.done);
+  await s.prepare();
+  assert.equal((await s.cutover()).ok, true); // its reset is scheduled but has not run
+  const alpha = s.tenantId("alpha");
+  const purge = s.m("filesStorePurge");
+  const failures = (stage = "start") => purge.purgeFailures(s.ctx, alpha, { stage, confirm: s.confirm("alpha"), dryRun: false });
+  // No reset recorded (as for a workspace switched before resets were recorded).
+  assert.deepEqual(numbers({ failures: await failures() }), ["7"]);
+  assert.deepEqual(numbers({ failures: await failures("gate") }), ["7"]);
+  assert.match((await failures())[0], /^7: no database token reset that started after the switch has succeeded; run files-store-run\.mjs rotate\.$/);
+  assert.deepEqual(numbers(await purge.startPurge.handler(s.ctx, purgeArgs(s))), ["7"]);
+  assert.deepEqual(numbers(await purge.startPurge.handler(s.ctx, purgeArgs(s, "alpha", { dryRun: true }))), ["7"]);
+  // Only failed resets: the switch's attempt and its 3 retries.
+  s.turso.fault(isRotate, () => s.turso.response(503, { error: "unavailable" }), { once: false });
+  const attempts = await s.drain({ only: ["filesStoreActions.rotateTenantCredentials"] });
+  assert.deepEqual(attempts.map(run => [run.result.status, run.result.attempt]), [["failed", 0], ["failed", 1], ["failed", 2], ["failed", 3]]);
+  const refused = await failures();
+  assert.deepEqual(numbers({ failures: refused }), ["7"]);
+  assert.match(refused[0], /\(the last attempt failed\)/);
+  assert.equal(s.registry("alpha").lastRotationSuccess, undefined);
+  // A success that started before the switch does not count.
+  s.turso.clearFaults();
+  assert.equal((await s.m("filesStoreActions").rotateTenantCredentials.handler(s.ctx, { tenantId: alpha })).status, "rotated");
+  const row = s.registry("alpha");
+  const success = row.lastRotationSuccess;
+  assert.ok(success.startedAt >= row.cutoverAt);
+  const startingAt = startedAt => s.store.db.patch(row._id, { lastRotationSuccess: { ...success, startedAt } });
+  await startingAt(row.cutoverAt - 1);
+  assert.deepEqual(numbers({ failures: await failures() }), ["7"]);
+  assert.deepEqual(numbers({ failures: await failures("gate") }), ["7"]);
+  // A success that started at (or after) the switch passes, at the start and at the gate.
+  await startingAt(row.cutoverAt);
+  assert.deepEqual([await failures(), await failures("gate")], [[], []]);
+  // The gate re-checks it: a real purge whose reset stops counting before the gate fails there and deletes nothing.
+  const before = JSON.stringify([s.store.rows("files"), s.store.rows("cloudFiles")]);
+  const started = await purge.startPurge.handler(s.ctx, purgeArgs(s));
+  assert.equal(started.ok, true, JSON.stringify(started));
+  await startingAt(row.cutoverAt - 1);
+  await s.drain({ only: ["filesStoreJobs.purge"] });
+  const status = await s.m("filesStore").runStatus.handler(s.ctx, { runId: started.runId });
+  assert.equal(status.status, "failed");
+  assert.match(status.error, /The purge gate refused: 7: /);
+  assert.equal(JSON.stringify([s.store.rows("files"), s.store.rows("cloudFiles")]), before, "nothing was deleted");
+  assert.equal(s.registry("alpha").convexPurge, undefined);
+  // A newer success (the manual rotate) lets a new purge through.
+  assert.equal((await s.m("filesStoreActions").rotateTenantCredentials.handler(s.ctx, { tenantId: alpha })).status, "rotated");
+  const { status: purged } = await runPurge(s);
+  assert.equal(purged.report.status, "purged", JSON.stringify(purged.report));
 });

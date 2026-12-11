@@ -8,9 +8,24 @@ export interface FilesStoreConfig {
   maxDatabases: number; agentTokenMinutes: number;
 }
 
-/** The production deployment's name (from its CONVEX_CLOUD_URL). Nothing secret. */
-export const PROD_DEPLOYMENT = "determined-anaconda-827";
+/** The dev deployment's name (from its CONVEX_CLOUD_URL). Nothing secret. */
+export const DEV_DEPLOYMENT = "nautical-giraffe-891";
+/** Hostnames of a self-hosted backend on this machine (as URL.hostname reports them). */
+export const LOOPBACK_HOSTS = ["127.0.0.1", "localhost", "[::1]", "::1"];
 export const DEFAULT_PURGE_MIN_DAYS = 7;
+
+/**
+ * Whether production safeguards may be relaxed here: only on the dev
+ * deployment (CONVEX_CLOUD_URL host exactly nautical-giraffe-891.convex.cloud)
+ * or a loopback backend. Every other deployment counts as production: the
+ * production deployment, any other *.convex.cloud name, a custom domain, and
+ * a missing or unreadable URL.
+ */
+export function isNonProdDeployment(env: Record<string, string | undefined> = process.env): boolean {
+  let url: URL;
+  try { url = new URL(env.CONVEX_CLOUD_URL ?? ""); } catch { return false; }
+  return url.host === `${DEV_DEPLOYMENT}.convex.cloud` || LOOPBACK_HOSTS.includes(url.hostname);
+}
 
 export function filesStoreConfig(env: Record<string, string | undefined> = process.env):
   { ok: true; config: FilesStoreConfig } | { ok: false; reason: "not_configured"; problems: string[] } {
@@ -34,17 +49,17 @@ export function filesStoreConfig(env: Record<string, string | undefined> = proce
 /**
  * PR C: how many days a workspace must have been on Turso before its old
  * Convex file rows may be purged. FILES_STORE_PURGE_MIN_DAYS is an integer
- * 0-365 (default 7; an invalid value means 7). On production it is never
- * below 7, whatever the setting says.
+ * 0-365 (default 7; an invalid value means 7). It is never below 7 outside
+ * the dev deployment and loopback backends, whatever the setting says.
  */
-export function purgeMinDays(env: Record<string, string | undefined> = process.env, deployment = ""): number {
+export function purgeMinDays(env: Record<string, string | undefined> = process.env): number {
   const raw = env.FILES_STORE_PURGE_MIN_DAYS;
   let days = DEFAULT_PURGE_MIN_DAYS;
   if (raw !== undefined && raw.trim() !== "") {
     const parsed = Number(raw);
     if (Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= 365) days = parsed;
   }
-  return deployment === PROD_DEPLOYMENT ? Math.max(DEFAULT_PURGE_MIN_DAYS, days) : days;
+  return isNonProdDeployment(env) ? days : Math.max(DEFAULT_PURGE_MIN_DAYS, days);
 }
 
 /** Sanitized, bounded error text for registry rows and run reports. */
