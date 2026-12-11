@@ -8,6 +8,10 @@ export interface FilesStoreConfig {
   maxDatabases: number; agentTokenMinutes: number;
 }
 
+/** The production deployment's name (from its CONVEX_CLOUD_URL). Nothing secret. */
+export const PROD_DEPLOYMENT = "determined-anaconda-827";
+export const DEFAULT_PURGE_MIN_DAYS = 7;
+
 export function filesStoreConfig(env: Record<string, string | undefined> = process.env):
   { ok: true; config: FilesStoreConfig } | { ok: false; reason: "not_configured"; problems: string[] } {
   const problems: string[] = [];
@@ -25,6 +29,22 @@ export function filesStoreConfig(env: Record<string, string | undefined> = proce
     ok: true,
     config: { org, apiToken, group, dbPrefix, maxDatabases: maxRaw, agentTokenMinutes: Math.min(240, Math.max(15, Math.round(minutesRaw))) },
   };
+}
+
+/**
+ * PR C: how many days a workspace must have been on Turso before its old
+ * Convex file rows may be purged. FILES_STORE_PURGE_MIN_DAYS is an integer
+ * 0-365 (default 7; an invalid value means 7). On production it is never
+ * below 7, whatever the setting says.
+ */
+export function purgeMinDays(env: Record<string, string | undefined> = process.env, deployment = ""): number {
+  const raw = env.FILES_STORE_PURGE_MIN_DAYS;
+  let days = DEFAULT_PURGE_MIN_DAYS;
+  if (raw !== undefined && raw.trim() !== "") {
+    const parsed = Number(raw);
+    if (Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= 365) days = parsed;
+  }
+  return deployment === PROD_DEPLOYMENT ? Math.max(DEFAULT_PURGE_MIN_DAYS, days) : days;
 }
 
 /** Sanitized, bounded error text for registry rows and run reports. */

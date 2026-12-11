@@ -96,6 +96,10 @@ export default defineSchema({
     dupTB: v.optional(v.number()),
     cleanTB: v.optional(v.number()),
     scans: v.optional(v.number()),
+    // PR C: set when this drive's file rows are known to be in Turso (the
+    // purge gate, or the first Turso upload with receipts). Drive registration
+    // then reports hasCatalog without old Convex rows. The reverse run clears it.
+    tursoCatalogAt: v.optional(v.number()),
   })
     .index("by_owner", ["ownerId"])
     .index("by_tenant", ["tenantId"])
@@ -254,6 +258,12 @@ export default defineSchema({
     // Pauses every catalog write for the workspace (agent uploads get 503,
     // cleanup actions refuse, the outbox waits), e.g. during a reverse run.
     writeFreeze: v.optional(v.object({ at: v.number(), reason: v.string(), runId: v.optional(v.string()) })),
+    // PR C: the purge of this workspace's old Convex file rows. The purge gate
+    // sets it, the purge's finish step completes it, the reverse run clears it.
+    // backupRef names the Convex backup export taken first (text, never a secret).
+    convexPurge: v.optional(v.object({
+      runId: v.string(), startedAt: v.number(), completedAt: v.optional(v.number()), backupRef: v.optional(v.string()),
+    })),
     createdAt: v.number(), updatedAt: v.number(),
   }).index("by_tenant", ["tenantId"]),
 
@@ -292,7 +302,7 @@ export default defineSchema({
   }).index("by_tenant", ["tenantId"]),
 
   filesStoreRuns: defineTable({
-    kind: v.union(v.literal("backfill"), v.literal("verify"), v.literal("reverse")),
+    kind: v.union(v.literal("backfill"), v.literal("verify"), v.literal("reverse"), v.literal("purge")),
     status: v.union(v.literal("running"), v.literal("completed"), v.literal("failed"), v.literal("cancelled")),
     dryRun: v.boolean(), tenantIds: v.array(v.string()), skippedTenantIds: v.array(v.string()),
     position: v.any(),

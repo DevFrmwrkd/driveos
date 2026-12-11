@@ -8,6 +8,7 @@
 //   node scripts/files-store-run.mjs cancel --run <runId>
 //   node scripts/files-store-run.mjs cutover --tenants <id> --confirm <deployment>:<tenantId>
 //   node scripts/files-store-run.mjs reverse --tenants <id> --confirm <deployment>:<tenantId> [--dry-run]
+//   node scripts/files-store-run.mjs purge --tenants <id> --confirm <deployment>:<tenantId> [--dry-run] [--backup-ref <text>]
 //
 // Every command also takes --deployment <type:name> (e.g. prod:determined-anaconda-827;
 // "prod" adds --prod to every convex run) and refuses when the backend's own
@@ -18,9 +19,13 @@
 // the command also passes --allow-write <type:name> naming that deployment.
 // A dry run reads Convex only: no Platform API call, no registry row, only its
 // own run record. It reads every Convex file row once.
+// `purge` (PR C) is never read-only (even its dry run mints a Turso token), so
+// outside dev and local it needs --allow-write, and a real purge there also
+// needs --backup-ref naming the Convex backup export taken first.
 //
-// Exit codes: 0 PASS / completed, 1 FAIL / completed with issues / refused,
-// 2 INCONCLUSIVE, 3 precondition or error.
+// Exit codes: 0 PASS / completed / purged, 1 FAIL / completed with issues /
+// refused (a purge whose checks or backup check refused), 2 INCONCLUSIVE,
+// 3 precondition or error.
 //
 // Prints ids and counts only, never file paths, tokens or environment values.
 import fs from "node:fs";
@@ -55,7 +60,7 @@ function parseArgs(argv) {
   for (let i = 0; i < rest.length; i++) {
     const key = rest[i];
     if (key === "--dry-run") options.dryRun = true;
-    else if (["--tenants", "--skip", "--run", "--page-size", "--write-factor", "--env-file", "--confirm", "--deployment", "--allow-write"].includes(key)) options[key.slice(2)] = rest[++i];
+    else if (["--tenants", "--skip", "--run", "--page-size", "--write-factor", "--env-file", "--confirm", "--deployment", "--allow-write", "--backup-ref"].includes(key)) options[key.slice(2)] = rest[++i];
     else throw new Error(`Unknown option ${key}`);
   }
   return { command, options };
@@ -117,10 +122,21 @@ async function follow(runId, options) {
   }
 }
 
+function printPurge(status) {
+  const segments = ["files", "legacyFiles", "cloud", "legacyCloud"];
+  console.table(segments.map(segment => ({ segment, ...(status.totals?.[segment] ?? {}) })));
+  const report = status.report ?? {};
+  console.log("Purge:", JSON.stringify({ dryRun: status.dryRun, verdict: report.verdict ?? null, status: report.status ?? null,
+    drainCalls: status.totals?.drainCalls ?? 0, markedDrives: status.totals?.markedDrives ?? 0, ...(report.leftovers ? { analysisLeftovers: report.leftovers } : {}) }));
+  if (report.unexplainedIds?.length || report.mismatchIds?.length || report.removedDriveIds?.length)
+    console.log("Ids:", JSON.stringify({ unexplained: report.unexplainedIds, mismatch: report.mismatchIds, removedDrive: report.removedDriveIds }));
+}
+
 function exitFor(status) {
   if (status.status !== "completed") { console.log(`Run ${status.status}: ${status.error ?? ""}`); return 3; }
   if (status.kind === "verify") return { PASS: 0, FAIL: 1, INCONCLUSIVE: 2 }[status.report?.verdict] ?? 3;
   if (status.kind === "reverse") return 0;
+  if (status.kind === "purge") return status.report?.verdict === "PASS" ? 0 : status.report?.verdict === "REFUSED" ? 1 : 3;
   const reports = Object.values(status.report?.tenants ?? {});
   return reports.some(r => r.status === "failed" || r.status === "completed_with_issues" || r.needsAnotherPass) ? 1 : 0;
 }
@@ -152,6 +168,8 @@ export function planDeployment(command, options, env = process.env, cwd = root) 
   const unrestricted = target.type === "local" || target.type === "dev";
   if (!unrestricted && !READ_ONLY(command, options) && options["allow-write"] !== target.label)
     return { ok: false, error: `Refusing ${command} on ${target.label}: only status and backfill --dry-run run there without --allow-write ${target.label}.` };
+  if (command === "purge" && !unrestricted && !options.dryRun && !options["backup-ref"])
+    return { ok: false, error: `Refusing purge on ${target.label} without --backup-ref: take a Convex backup export first and name it there.` };
   return { ok: true, target, prod: target.type === "prod" };
 }
 
@@ -215,14 +233,31 @@ async function main() {
     }
     runId = started.runId;
     if (!options.dryRun) console.log(`Catalog writes for ${tenants[0]} are paused; copying starts in ${Math.round(started.graceMs / 1000)} s.`);
+  } else if (command === "purge") {
+    // PR C: deletes ONE switched workspace's old Convex file rows after proving
+    // Turso holds every one of them (RUNBOOK.md section 15).
+    const tenants = list(options.tenants) ?? [];
+    if (tenants.length !== 1 || !options.confirm) {
+      console.error("Usage: node scripts/files-store-run.mjs purge --tenants <id> --confirm <deployment>:<tenantId> [--dry-run] [--backup-ref <text>]");
+      return 3;
+    }
+    const started = convexRun("filesStorePurge:startPurge", { tenantId: tenants[0], confirm: options.confirm, dryRun: Boolean(options.dryRun),
+      ...(options["backup-ref"] ? { backupRef: options["backup-ref"] } : {}), by: "files-store-run" }, options);
+    if (!started?.ok) {
+      console.log("Purge refused:");
+      for (const failure of started?.failures ?? ["unknown"]) console.log(`  check ${failure}`);
+      return 1;
+    }
+    runId = started.runId;
   } else {
-    console.error("Usage: node scripts/files-store-run.mjs <status|backfill|verify|resume|cancel|cutover|reverse> [options]");
+    console.error("Usage: node scripts/files-store-run.mjs <status|backfill|verify|resume|cancel|cutover|reverse|purge> [options]");
     return 3;
   }
   console.log(`Run ${runId} started.`);
   const status = await follow(runId, options);
   if (status.kind === "backfill") printBackfill(status);
   else if (status.kind === "reverse") console.log("Reverse:", JSON.stringify({ dryRun: status.dryRun, ...status.totals, status: status.report?.status ?? null }));
+  else if (status.kind === "purge") printPurge(status);
   else printVerify(status);
   return exitFor(status);
 }

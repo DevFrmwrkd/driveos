@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { v } from "convex/values";
 import { internalAction } from "./_generated/server";
 import { internal } from "./_generated/api";
-import { filesStoreConfig, safeError, type FilesStoreConfig } from "./filesStoreConfig";
+import { filesStoreConfig, PROD_DEPLOYMENT, safeError, type FilesStoreConfig } from "./filesStoreConfig";
 import { databaseClient, platformFor, provisionTenantDatabase } from "./filesStoreProvision";
 import { FilesStoreError, type PipelineClient, type StmtResult } from "../packages/shared/src/filesStore/pipeline";
 import {
@@ -11,6 +11,7 @@ import {
   upsertCloudFileRowsStatements, upsertFileRowsStatements, validateCloudFileRow, validateFileRow, type CloudFileRow, type DuplicateGroup, type FileRow,
 } from "../packages/shared/src/filesStore/rows";
 import { MIGRATIONS } from "../packages/shared/src/filesStore/migrations.generated";
+import { MAX_IDS_PER_SELECT } from "../packages/shared/src/filesStore/catalog";
 
 // Backfill (= reconcile) and verify workers for the per-workspace Turso file
 // store, plus the rows-written measurement. Every worker holds a run lease,
@@ -99,8 +100,9 @@ async function tenantClient(rc: RunContext, tenantId: string) {
   return entry;
 }
 
-type RunKind = "backfill" | "verify" | "reverse";
-const workerRef = (kind: RunKind) => kind === "backfill" ? internal.filesStoreJobs.backfill : kind === "verify" ? internal.filesStoreJobs.verify : internal.filesStoreJobs.reverse;
+type RunKind = "backfill" | "verify" | "reverse" | "purge";
+const workerRef = (kind: RunKind) => kind === "backfill" ? internal.filesStoreJobs.backfill : kind === "verify" ? internal.filesStoreJobs.verify
+  : kind === "reverse" ? internal.filesStoreJobs.reverse : internal.filesStoreJobs.purge;
 
 async function withLease(ctx: any, runId: string, worker: (rc: RunContext) => Promise<"done" | "yield">, kind: RunKind): Promise<any> {
   const claim: any = await ctx.runMutation(internal.filesStore.claimRunLease, { runId });
@@ -139,6 +141,42 @@ function emptyTenantTotals() {
     cloudRead: 0, cloudUpserted: 0, cloudSwept: 0, legacyRouted: 0, driveTenantMismatch: 0 };
 }
 
+const placeholders = (n: number) => Array.from({ length: n }, () => "?").join(",");
+
+// The Turso rows holding the unique keys of a chunk ((drive, path) for files,
+// (provider, providerFileId) for cloud files) under another id that Convex no
+// longer has: left over when Convex re-created a row under a new id (a reverse
+// run after a PR C purge re-creates every row). One Turso lookup and one
+// Convex existence check for up to 100 rows.
+async function staleHolders(rc: RunContext, client: PipelineClient, kind: "files" | "cloud", rows: any[]): Promise<{ ids: string[]; rows: number }> {
+  const keyOf = kind === "files" ? (a: unknown, b: unknown) => `${a ?? ""}\u0000${String(b)}` : (a: unknown, b: unknown) => `${String(a)}\u0000${String(b)}`;
+  const rowKey = (row: any) => kind === "files" ? keyOf(row.driveId, row.path) : keyOf(row.provider, row.providerFileId);
+  const groups = new Map<string | null, Set<string>>();
+  for (const row of rows) {
+    const group = kind === "files" ? row.driveId : row.provider;
+    (groups.get(group) ?? groups.set(group, new Set()).get(group)!).add(kind === "files" ? row.path : row.providerFileId);
+  }
+  const statements = [...groups].map(([group, values]) => {
+    const list = [...values];
+    if (kind === "cloud") return { sql: `SELECT id, provider, provider_file_id FROM cloud_files WHERE provider = ? AND provider_file_id IN (${placeholders(list.length)})`, args: [group, ...list] };
+    return group === null
+      ? { sql: `SELECT id, drive_id, path FROM files WHERE drive_id IS NULL AND path IN (${placeholders(list.length)})`, args: list }
+      : { sql: `SELECT id, drive_id, path FROM files WHERE drive_id = ? AND path IN (${placeholders(list.length)})`, args: [group, ...list] };
+  });
+  const ownId = new Map(rows.map(row => [rowKey(row), String(row.id)]));
+  const holders = new Map<string, string>();
+  for (const result of await client.execute(statements)) for (const raw of result.rows) {
+    const key = kind === "files" ? keyOf(raw.drive_id, raw.path) : keyOf(raw.provider, raw.provider_file_id);
+    if (ownId.get(key) !== String(raw.id)) holders.set(String(raw.id), key);
+  }
+  if (!holders.size) return { ids: [], rows: 0 };
+  const candidates = [...holders.keys()].slice(0, 1000);
+  const present = new Set<string>(await rc.ctx.runQuery(internal.filesStore.existingIds, { table: kind === "files" ? "files" : "cloudFiles", ids: candidates }));
+  const ids = candidates.filter(id => !present.has(id));
+  const healedKeys = new Set(ids.map(id => holders.get(id)));
+  return { ids, rows: rows.filter(row => healedKeys.has(rowKey(row))).length };
+}
+
 async function upsertRows(rc: RunContext, client: PipelineClient, batch: Upsertable, report: any): Promise<UpsertTotals> {
   const out: UpsertTotals = { upserted: 0, rowsWritten: 0, unchanged: 0, conflicts: 0, healed: 0 };
   if (!batch.rows.length) return out;
@@ -146,12 +184,31 @@ async function upsertRows(rc: RunContext, client: PipelineClient, batch: Upserta
   const statements = build(batch.rows);
   const settled = await client.executeSettled(statements);
   const add = (result: StmtResult) => { out.upserted += result.affectedRowCount; out.rowsWritten += result.rowsWritten ?? 0; };
-  const retry: any[] = [];
+  const failed: any[][] = [];
   settled.forEach((result, index) => {
     if (!(result instanceof FilesStoreError)) return add(result);
     if (result.kind !== "constraint") throw result;
-    retry.push(...batch.rows.slice(index * 100, index * 100 + 100));
+    failed.push(batch.rows.slice(index * 100, index * 100 + 100));
   });
+  const retry: any[] = [];
+  for (const chunk of failed) {
+    // Batched heal: remove the chunk's stale holders (deleted in Convex), retry
+    // the chunk once; only if that still fails, go row by row.
+    const stale = await staleHolders(rc, client, batch.kind, chunk);
+    if (stale.ids.length) {
+      const table = batch.kind === "files" ? "files" : "cloud_files";
+      const deletes = [];
+      for (let i = 0; i < stale.ids.length; i += 500) {
+        const ids = stale.ids.slice(i, i + 500);
+        deletes.push({ sql: `DELETE FROM ${table} WHERE id IN (${placeholders(ids.length)})`, args: ids });
+      }
+      await client.execute(deletes);
+      const again = (await client.executeSettled(build(chunk)))[0];
+      if (!(again instanceof FilesStoreError)) { add(again); out.healed += stale.rows; continue; }
+      if (again.kind !== "constraint") throw again;
+    }
+    retry.push(...chunk);
+  }
   for (const row of retry) {
     const single = await client.executeSettled(build([row]));
     const result = single[0];
@@ -826,21 +883,31 @@ async function reverseWorker(rc: RunContext): Promise<"done" | "yield"> {
       await save(rc);
     }
   }
-  if (p.phase === "remap") {
-    const candidates: { itemId: string; ids: string[] }[] = await rc.ctx.runQuery(internal.filesStore.reverseRemapCandidates, { tenantId });
-    const ids = [...new Set(candidates.flatMap(candidate => candidate.ids))];
-    const keys = [];
-    for (let i = 0; i < ids.length; i += 200) {
-      const chunk = ids.slice(i, i + 200);
-      const [found] = await client.execute([{ sql: `SELECT id, drive_id, path FROM files WHERE id IN (${chunk.map(() => "?").join(",")})`, args: chunk }]);
-      for (const row of found.rows) keys.push({ id: String(row.id), driveId: row.drive_id === null ? null : String(row.drive_id), path: String(row.path) });
+  // (3) Quarantine items, 500 per page: ids that are Turso-created or no
+  // longer resolve (after a PR C purge every row has a new Convex id) are
+  // looked up in Turso by id and remapped by (drive, path).
+  while (p.phase === "remap") {
+    if (outOfTime(rc)) return "yield";
+    const page: { items: { itemId: string; ids: string[] }[]; continueCursor: string; isDone: boolean } =
+      await rc.ctx.runQuery(internal.filesStore.reverseRemapCandidates, { tenantId, cursor: p.cursor ?? null });
+    const ids = [...new Set(page.items.flatMap(item => item.ids))];
+    const keys = new Map<string, { id: string; driveId: string | null; path: string }>();
+    const statements = [];
+    for (let i = 0; i < ids.length; i += MAX_IDS_PER_SELECT) {
+      const chunk = ids.slice(i, i + MAX_IDS_PER_SELECT);
+      statements.push({ sql: `SELECT id, drive_id, path FROM files WHERE id IN (${chunk.map(() => "?").join(",")})`, args: chunk });
     }
-    if (keys.length) {
-      const result = await rc.ctx.runMutation(internal.filesStore.reverseRemap, { runId: rc.runId, lease: rc.lease, tenantId, keys });
+    for (const found of statements.length ? await client.execute(statements) : [])
+      for (const row of found.rows) keys.set(String(row.id), { id: String(row.id), driveId: row.drive_id === null ? null : String(row.drive_id), path: String(row.path) });
+    const items = page.items.map(item => ({ itemId: item.itemId, keys: item.ids.flatMap(id => keys.has(id) ? [keys.get(id)!] : []) }));
+    t.unmapped += page.items.reduce((n, item) => n + item.ids.filter(id => !keys.has(id)).length, 0);
+    const withKeys = items.filter(item => item.keys.length);
+    if (withKeys.length) {
+      const result = await rc.ctx.runMutation(internal.filesStore.reverseRemap, { runId: rc.runId, lease: rc.lease, tenantId, items: withKeys });
       if (!result.ok) throw new LostLease();
       t.remapped += result.remapped; t.unmapped += result.unmapped;
     }
-    Object.assign(p, { phase: "finish" });
+    if (page.isDone) Object.assign(p, { phase: "finish", cursor: null }); else p.cursor = page.continueCursor;
     await save(rc);
   }
   if (p.phase === "finish") {
@@ -856,6 +923,180 @@ async function reverseWorker(rc: RunContext): Promise<"done" | "yield"> {
 export const reverse = internalAction({
   args: { runId: v.string() },
   handler: async (ctx, args): Promise<any> => await withLease(ctx, args.runId, reverseWorker, "reverse"),
+});
+
+// ---- Purge (PR C) -------------------------------------------------------------
+//
+// Deletes one switched workspace's old Convex file and cloud-file rows
+// (filesStorePurge.ts has the checks and the mutations): (1) drain the
+// workspace's analysis scratch rows, (2) check every row against Turso without
+// deleting anything (REFUSED unless Turso holds each one with the same
+// identity, or a removed drive explains its absence), (3) the gate re-checks
+// and marks the drives, (4) delete page by page, re-checking each page first,
+// (5) finish once nothing is left. A dry run does (2) only. Paths stay in this
+// action's memory; position, totals and report hold ids and counts.
+
+type PurgeSegment = "files" | "legacyFiles" | "cloud" | "legacyCloud";
+const PURGE_SEGMENTS: PurgeSegment[] = ["files", "legacyFiles", "cloud", "legacyCloud"];
+interface PurgeRow { id: string; driveId?: string | null; path?: string; provider?: string; providerFileId?: string }
+interface PurgePage { rows: PurgeRow[]; drives: Record<string, "owned" | "gone" | "foreign">; isDone: boolean; cursor: string | null; driveAfter: number | null; driveId: string | null }
+
+/** Why each Convex row of a page may (present, removedDrive) or may not (unexplained, mismatch) be deleted. */
+async function classifyPurgePage(client: PipelineClient, segment: PurgeSegment, page: PurgePage) {
+  const cloud = segment === "cloud" || segment === "legacyCloud";
+  const out = { present: [] as string[], removedDrive: [] as string[], unexplained: [] as string[], mismatch: [] as string[] };
+  if (!page.rows.length) return out;
+  const ids = page.rows.map(row => row.id);
+  const statements = [];
+  for (let i = 0; i < ids.length; i += MAX_IDS_PER_SELECT) {
+    const chunk = ids.slice(i, i + MAX_IDS_PER_SELECT);
+    statements.push({ sql: cloud ? `SELECT id, provider, provider_file_id FROM cloud_files WHERE id IN (${placeholders(chunk.length)})`
+      : `SELECT id, drive_id, path FROM files WHERE id IN (${placeholders(chunk.length)})`, args: chunk });
+  }
+  const found = new Map<string, any>();
+  for (const result of await client.execute(statements)) for (const raw of result.rows) found.set(String(raw.id), raw);
+  // A row missing in Turso is explained only by its drive having been removed:
+  // the drive row is gone in Convex and Turso holds no row for that drive.
+  const goneDrives = [...new Set(page.rows.filter(row => !cloud && !found.has(row.id) && row.driveId && page.drives[row.driveId] === "gone").map(row => row.driveId!))];
+  const tursoHasDrive = new Map<string, boolean>();
+  if (goneDrives.length) {
+    const results = await client.execute(goneDrives.map(driveId => ({ sql: "SELECT 1 AS n FROM files WHERE drive_id = ? LIMIT 1", args: [driveId] })));
+    goneDrives.forEach((driveId, i) => tursoHasDrive.set(driveId, results[i].rows.length > 0));
+  }
+  for (const row of page.rows) {
+    const raw = found.get(row.id);
+    if (raw) {
+      const same = cloud ? raw.provider === row.provider && raw.provider_file_id === row.providerFileId
+        : (raw.drive_id ?? null) === (row.driveId ?? null) && raw.path === row.path;
+      (same ? out.present : out.mismatch).push(row.id);
+    } else if (!cloud && row.driveId && tursoHasDrive.get(row.driveId) === false) out.removedDrive.push(row.id);
+    else out.unexplained.push(row.id);
+  }
+  return out;
+}
+
+function advancePurgeWalk(p: any, page: PurgePage) {
+  if (page.isDone) Object.assign(p, { segment: PURGE_SEGMENTS[PURGE_SEGMENTS.indexOf(p.segment) + 1] ?? null, cursor: null, driveAfter: null, driveId: null });
+  else Object.assign(p, { cursor: page.cursor, driveAfter: page.driveAfter, driveId: page.driveId });
+}
+
+async function purgeWorker(rc: RunContext): Promise<"done" | "yield"> {
+  const p = rc.position;
+  const tenantId: string = rc.run.tenantIds[0];
+  const dryRun: boolean = rc.run.dryRun;
+  const t = rc.totals, r = rc.report;
+  for (const segment of PURGE_SEGMENTS) t[segment] ??= { checked: 0, present: 0, removedDrive: 0, unexplained: 0, mismatch: 0, deleted: 0, skipped: 0 };
+  t.drainCalls ??= 0;
+  r.dryRun = dryRun;
+  r.unexplainedIds ??= []; r.mismatchIds ??= []; r.removedDriveIds ??= [];
+  const restartWalk = (phase: string) => Object.assign(p, { phase, segment: "files", cursor: null, driveAfter: null, driveId: null });
+  const nextPage = async (): Promise<PurgePage> => await rc.ctx.runQuery(internal.filesStorePurge.purgePage,
+    { tenantId, segment: p.segment, cursor: p.cursor ?? null, driveAfter: p.driveAfter ?? null, driveId: p.driveId ?? null });
+
+  // 1. Drain: the analysis scratch tables stay (convex/dual workspaces use them); this workspace's leftovers go.
+  if (p.phase === "drain") {
+    for (;;) {
+      if (outOfTime(rc)) return "yield";
+      const drained = await rc.ctx.runMutation(internal.analysisWorkspace.drainTenant, { tenantId });
+      t.drainCalls++;
+      if (drained.done) {
+        if (drained.activeKept > 0) { await save(rc); throw new Error(`${drained.activeKept} analysis workspace(s) still active; resume after they expire.`); }
+        restartWalk("check");
+        await save(rc);
+        break;
+      }
+      if (t.drainCalls % 25 === 0) await save(rc);
+    }
+  }
+
+  // 2. Check every row; nothing is deleted.
+  if (p.phase === "check") {
+    if (dryRun && !r.leftovers) r.leftovers = await rc.ctx.runQuery(internal.filesStorePurge.purgeLeftovers, { tenantId });
+    const { client } = await tenantClient(rc, tenantId);
+    while (p.segment) {
+      if (outOfTime(rc)) return "yield";
+      const page = await nextPage();
+      const result = await classifyPurgePage(client, p.segment, page);
+      const st = t[p.segment];
+      st.checked += page.rows.length; st.present += result.present.length; st.removedDrive += result.removedDrive.length;
+      st.unexplained += result.unexplained.length; st.mismatch += result.mismatch.length;
+      for (const id of result.unexplained) keep(r.unexplainedIds, id);
+      for (const id of result.mismatch) keep(r.mismatchIds, id);
+      for (const id of result.removedDrive) keep(r.removedDriveIds, id);
+      advancePurgeWalk(p, page);
+      await save(rc);
+    }
+    const unexplained = PURGE_SEGMENTS.reduce((n, segment) => n + t[segment].unexplained, 0);
+    const mismatch = PURGE_SEGMENTS.reduce((n, segment) => n + t[segment].mismatch, 0);
+    r.verdict = unexplained || mismatch ? "REFUSED" : "PASS";
+    if (r.verdict === "REFUSED") {
+      r.status = "refused";
+      if (!dryRun) {
+        const audited = await rc.ctx.runMutation(internal.filesStorePurge.recordPurgeRefused, { runId: rc.runId, lease: rc.lease, tenantId, unexplained, mismatch });
+        if (!audited.ok) throw new LostLease();
+      }
+      return "done";
+    }
+    if (dryRun) { r.status = "checked"; return "done"; }
+    p.phase = "gate";
+    await save(rc);
+  }
+
+  // 3. Gate: re-check, record the purge, mark the drives.
+  if (p.phase === "gate") {
+    const gate = await rc.ctx.runMutation(internal.filesStorePurge.purgeGate, { runId: rc.runId, lease: rc.lease, tenantId });
+    if (!gate.ok) {
+      if (gate.lostLease) throw new LostLease();
+      throw new Error(`The purge gate refused: ${gate.failures.join(" ")}`);
+    }
+    p.gateAt = gate.gateAt;
+    t.markedDrives = gate.marked;
+    restartWalk("delete");
+    await save(rc);
+  }
+
+  // 4. Delete, re-checking each page against Turso first.
+  if (p.phase === "delete") {
+    const { client } = await tenantClient(rc, tenantId);
+    while (p.segment) {
+      if (outOfTime(rc)) return "yield";
+      const page = await nextPage();
+      if (page.rows.length) {
+        const result = await classifyPurgePage(client, p.segment, page);
+        const changed = [...result.unexplained, ...result.mismatch];
+        if (changed.length)
+          throw new Error(`${changed.length} row(s) changed in Turso since the check (first: ${changed[0]}); nothing on this page was deleted. Cancel and run the purge again to re-check.`);
+        const deleted = await rc.ctx.runMutation(internal.filesStorePurge.purgeDeleteRows,
+          { runId: rc.runId, lease: rc.lease, tenantId, segment: p.segment, ids: [...result.present, ...result.removedDrive] });
+        if (!deleted.ok) {
+          if (deleted.lostLease) throw new LostLease();
+          throw new Error(`The purge stopped: ${deleted.reason}.`);
+        }
+        t[p.segment].deleted += deleted.deleted; t[p.segment].skipped += deleted.skipped;
+      }
+      advancePurgeWalk(p, page);
+      await save(rc);
+    }
+    p.phase = "finish";
+    await save(rc);
+  }
+
+  // 5. Finish once nothing of this workspace is left in Convex.
+  if (p.phase === "finish") {
+    const deleted = PURGE_SEGMENTS.reduce((n, segment) => n + t[segment].deleted, 0);
+    const finished = await rc.ctx.runMutation(internal.filesStorePurge.finishPurge, { runId: rc.runId, lease: rc.lease, tenantId, deleted });
+    if (!finished.ok) {
+      if (finished.lostLease) throw new LostLease();
+      throw new Error(`The purge cannot finish: ${finished.reason}. Resolve it, then resume the run.`);
+    }
+    Object.assign(r, { verdict: "PASS", status: "purged" });
+  }
+  return "done";
+}
+
+export const purge = internalAction({
+  args: { runId: v.string() },
+  handler: async (ctx, args): Promise<any> => await withLease(ctx, args.runId, purgeWorker, "purge"),
 });
 
 // ---- Rows-written measurement (dev only) ----------------------------------
@@ -942,7 +1183,7 @@ export const measureWrites = internalAction({
     rows: v.optional(v.number()) },
   handler: async (ctx, args): Promise<any> => {
     const config = requireConfig();
-    if ((process.env.CONVEX_CLOUD_URL ?? "").includes("determined-anaconda-827")) throw new Error("measureWrites is dev-only.");
+    if ((process.env.CONVEX_CLOUD_URL ?? "").includes(PROD_DEPLOYMENT)) throw new Error("measureWrites is dev-only.");
     const db: any = await ctx.runQuery(internal.filesStore.tenantDatabase, { tenantId: args.tenantId });
     if (!db?.hostname || (args.scenario !== "schema-compare" && !db?.ready)) throw new Error("The workspace database is not ready.");
     const count = Math.min(5000, Math.max(1, Math.floor(args.rows ?? 1000)));

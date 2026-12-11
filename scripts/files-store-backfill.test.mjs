@@ -170,6 +170,33 @@ test("duplicate (drive, path) rows are reported as conflicts; stale Turso holder
   s.same("alpha");
 });
 
+test("batched heal: 300 rows re-created under new Convex ids heal with a few Turso requests per 100-row chunk; a real conflict is still reported", async t => {
+  const s = setup({ filesPerDrive: 300 });
+  t.after(s.done);
+  const alpha = s.catalog.alpha.tenant._id;
+  assert.equal((await s.run("backfill")).status, "completed");
+  // Re-create every alpha row under a new id (what a reverse run after a PR C purge does).
+  for (const doc of s.store.rows("files").filter(f => f.tenantId === alpha)) {
+    await s.store.db.delete(doc._id);
+    s.store.add("files", { ...doc });
+  }
+  // A real duplicate (drive, path) in Convex.
+  const twin = s.store.add("files", { ...s.store.rows("files").find(f => f.tenantId === alpha), quickHash: "twin" });
+  const pipelines = () => s.turso.calls.filter(call => call.url.endsWith("/v2/pipeline")).length;
+  const before = pipelines();
+  const status = await s.run("backfill", { tenants: [alpha] });
+  const used = pipelines() - before;
+  assert.equal(status.status, "completed", status.error);
+  const totals = status.totals.tenants[alpha];
+  assert.deepEqual([totals.healed, totals.conflicts, totals.read], [300, 1, 301]);
+  assert.deepEqual(status.report.tenants[alpha].conflictIds, [twin._id]);
+  // 3 chunks x (holder lookup, delete, retry) + the shared upsert + the twin's row-by-row path + the sweep's counts.
+  assert.ok(used <= 3 * 6 + 8, `Turso requests for 301 rows: ${used}`);
+  await s.store.db.delete(twin._id);
+  assert.equal((await s.run("backfill", { tenants: [alpha] })).totals.tenants[alpha].conflicts, 0);
+  s.same("alpha");
+});
+
 test("verify passes on equal copies and names ids and fields for each kind of mismatch", async t => {
   const s = setup();
   t.after(s.done);

@@ -73,7 +73,26 @@ export const writeScope = internalQuery({
     return {
       status: "ok" as const, driveId: String(drive._id), rootPath: session!.rootPath as string, projects,
       reserved: reserved ? { files: [...reserved.files], overflow: reserved.overflow } : null,
+      tursoCatalog: drive.tursoCatalogAt !== undefined,
     };
+  },
+});
+
+/**
+ * PR C: records that this drive's rows are in Turso, so drive registration
+ * reports hasCatalog without Convex rows (otherwise the agent clears its
+ * upload stamps and re-sends the whole drive on every scan). At most one write
+ * per drive: only while unset, for a drive of this workspace, in Turso mode.
+ */
+export const markDriveCatalog = internalMutation({
+  args: { tenantId: v.string(), driveId: v.string() },
+  handler: async (ctx, args) => {
+    const id = ctx.db.normalizeId("drives", args.driveId);
+    const drive = id ? await ctx.db.get(id) : null;
+    if (!drive || drive.tenantId !== args.tenantId || drive.tursoCatalogAt !== undefined) return { marked: false };
+    if (await tenantFilesMode(ctx, args.tenantId) !== "turso") return { marked: false };
+    await ctx.db.patch(drive._id, { tursoCatalogAt: Date.now() });
+    return { marked: true };
   },
 });
 
@@ -160,6 +179,8 @@ export async function tursoUploadBatch(ctx: any, args: TursoUploadArgs, deps: { 
       for (const [index, outcome] of outcomesOf(plan, indexes)) outcomes.set(index, outcome);
     }
     if (wrote) await ctx.runMutation(internal.catalogWrites.finishCatalogWrite, { tenantId: args.tenantId });
+    // Receipts (new, changed or unchanged rows) prove this drive's catalog is in Turso.
+    if (receipts.size && !scope.tursoCatalog) await ctx.runMutation(internal.catalogWrites.markDriveCatalog, { tenantId: args.tenantId, driveId: scope.driveId });
     const count = (kind: Outcome) => [...outcomes.values()].filter(outcome => outcome === kind).length;
     return {
       success: true, uploaded: files.length, newFiles: count("new"), changedFiles: count("changed"), ignoredSmallFiles: count("ignored"),
