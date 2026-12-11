@@ -2,6 +2,7 @@ import React from "react";
 import { DB } from "@/data";
 import { useQuery } from "convex/react";
 import { api } from "@/convexApi";
+import { useCatalogFiles } from "@/lib/catalog";
 import { groupCatalogFiles } from "@/catalog";
 import { formatBytes } from "@/lib/download";
 import { ArchiveChecklistModal } from "./screens-archive";
@@ -143,7 +144,7 @@ type AnyRecord = Record<string, any>;
   //  PROJECT DETAIL
   // ============================================================
   function ProjectDetail({ params, go, toast, requestAnalysis, actionBusy, tenantId }: ScreenProps) {
-    const catalog = useQuery(api.files.list, { projectId: params.id, limit: 200 });
+    const catalog = useCatalogFiles({ projectId: params.id, limit: 200 });
     const [modal, setModal] = React.useState<"archive" | "location" | null>(null);
     const p = DB.projectById[params.id];
     if (!p) return <div className="page-inner"><div className="card card-pad muted">Project not found.</div></div>;

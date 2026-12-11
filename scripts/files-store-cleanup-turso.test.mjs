@@ -166,3 +166,34 @@ test("drive removal and cloud uploads go through the outbox; failures back off, 
   assert.equal(w.outbox().length, 0);
   assert.deepEqual(w.turso("SELECT provider_file_id FROM cloud_files ORDER BY provider_file_id").map(r => r.provider_file_id), ["p1", "p2", "p3", "p4"]);
 });
+
+test("dashboard reads: filesRead serves Turso rows to members only, capped and rate-limited; legacy queries return []", async t => {
+  const w = await tursoWorkspace(t);
+  const { s, extra } = w;
+  const { limits } = await import("./lib/turso-fixture.mjs");
+  t.after(() => { limits.filesRead = { ok: true }; });
+  signIn(s, "alpha", "viewer");
+  const read = s.m("filesRead");
+  const state = await read.catalogState.handler(s.ctx, {});
+  assert.equal(state.mode, "turso");
+  const rows = await read.list.handler(s.ctx, { limit: 200 });
+  const expected = w.turso("SELECT id FROM files WHERE deleted_at IS NULL ORDER BY id").map(row => row.id);
+  assert.deepEqual(rows.map(row => row._id), expected);
+  assert.ok(rows.every(row => row.tenantId === s.tenantId("alpha") && !("deletedAt" in row) && row.quickHash !== null));
+  assert.deepEqual((await read.list.handler(s.ctx, { driveId: s.catalog.alpha.drive._id, limit: 2 })).length, 2);
+  assert.equal((await read.list.handler(s.ctx, { limit: 100_000 })).length, expected.length, "limits clamp to 500");
+  assert.deepEqual(await read.list.handler(s.ctx, { driveId: s.catalog.beta.drive._id }), [], "another workspace's drive returns nothing");
+  const preview = await read.preview.handler(s.ctx, { fileIds: [extra._id, "tmissing0000000000000000000000000"] });
+  assert.deepEqual(preview.map(file => [file._id, file.protected]), [[extra._id, false]]);
+  await assert.rejects(read.preview.handler(s.ctx, { fileIds: Array.from({ length: 501 }, (_, i) => `id${i}`) }), /at most 500/);
+  assert.deepEqual(await s.m("files").list.handler(s.ctx, { limit: 50 }), [], "old tabs get no stale Convex rows");
+  assert.deepEqual(await s.m("cloud").listFiles.handler(s.ctx, {}), []);
+  limits.filesRead = { ok: false, retryAfter: 1000 };
+  await assert.rejects(read.list.handler(s.ctx, {}), /Too many file list requests/);
+  limits.filesRead = { ok: true };
+  // A dual workspace's member reads Convex rows through the same action.
+  signIn(s, "beta", "viewer");
+  const beta = await read.list.handler(s.ctx, { limit: 10 });
+  assert.ok(beta.length > 0 && beta.every(row => row.tenantId === s.tenantId("beta")));
+  assert.equal((await read.catalogState.handler(s.ctx, {})).mode, "dual");
+});

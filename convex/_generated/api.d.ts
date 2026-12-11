@@ -38,6 +38,7 @@ import type * as emails from "../emails.js";
 import type * as fileCatalog from "../fileCatalog.js";
 import type * as files from "../files.js";
 import type * as filesBackend from "../filesBackend.js";
+import type * as filesRead from "../filesRead.js";
 import type * as filesStore from "../filesStore.js";
 import type * as filesStoreActions from "../filesStoreActions.js";
 import type * as filesStoreConfig from "../filesStoreConfig.js";
@@ -98,6 +99,7 @@ declare const fullApi: ApiFromModules<{
   fileCatalog: typeof fileCatalog;
   files: typeof files;
   filesBackend: typeof filesBackend;
+  filesRead: typeof filesRead;
   filesStore: typeof filesStore;
   filesStoreActions: typeof filesStoreActions;
   filesStoreConfig: typeof filesStoreConfig;

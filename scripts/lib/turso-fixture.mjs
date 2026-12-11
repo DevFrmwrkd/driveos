@@ -5,10 +5,13 @@ import { createCtx, createDb, createLoader, seedCatalog, TURSO_ENV, withEnv } fr
 // Shared fixture for the PR B "turso" mode tests: real Convex handlers on an
 // in-memory database with a fake Turso, two workspaces, and helpers to switch
 // one of them to Turso and to call the agent routes the way http.ts does.
+/** Results the rate-limit stub returns; tests flip them. */
+export const limits = { filesRead: { ok: true } };
 export const rateLimitsStub = {
   rateLimiter: { limit: async () => ({ ok: true }) },
   checkFilesStoreCredentialsLimit: { handler: async () => ({ ok: true }) },
   checkAgentRateLimit: { handler: async () => ({ ok: true }) },
+  checkFilesReadLimit: { handler: async () => limits.filesRead },
 };
 export const TOKEN_KEY = Buffer.alloc(32, 7).toString("base64");
 export const DEPLOYMENT = "nautical-giraffe-891";

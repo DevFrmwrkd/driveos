@@ -20,6 +20,8 @@ export const listFiles = query({
   args: { projectId: v.optional(v.string()) },
   handler: async (ctx, args) => {
     const { tenantId } = await requireMember(ctx);
+    // A workspace on Turso: never stale rows (filesRead.cloudFiles replaces this).
+    if (await tenantFilesMode(ctx, tenantId) === "turso") return [];
     if (args.projectId) {
       return await ctx.db
         .query("cloudFiles")

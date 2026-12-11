@@ -69,6 +69,8 @@ export const list = query({
   handler: async (ctx, args) => {
     const { tenantId } = await requireMember(ctx);
     const limit = args.limit || 50;
+    // A workspace on Turso: old tabs show nothing rather than stale rows (filesRead.list replaces this).
+    if (await tenantFilesMode(ctx, tenantId) === "turso") return [];
 
     if (args.projectId) {
       // A tenant's project owns only that tenant's files. Verify ownership first.
