@@ -40,6 +40,7 @@ import type * as filesStoreHttp from "../filesStoreHttp.js";
 import type * as filesStoreJobs from "../filesStoreJobs.js";
 import type * as filesStoreProvision from "../filesStoreProvision.js";
 import type * as filesStoreRows from "../filesStoreRows.js";
+import type * as filesStoreTokens from "../filesStoreTokens.js";
 import type * as http from "../http.js";
 import type * as invitations from "../invitations.js";
 import type * as jobLease from "../jobLease.js";
@@ -93,6 +94,7 @@ declare const fullApi: ApiFromModules<{
   filesStoreJobs: typeof filesStoreJobs;
   filesStoreProvision: typeof filesStoreProvision;
   filesStoreRows: typeof filesStoreRows;
+  filesStoreTokens: typeof filesStoreTokens;
   http: typeof http;
   invitations: typeof invitations;
   jobLease: typeof jobLease;

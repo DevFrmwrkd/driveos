@@ -529,6 +529,12 @@ async function verifyWorker(rc: RunContext): Promise<"done" | "yield"> {
     const next = async () => { Object.assign(p, { tenantIndex: p.tenantIndex + 1, sub: undefined, cursor: null, acc: undefined }); await save(rc); };
     if (!p.sub) {
       const db = await rc.ctx.runQuery(internal.filesStore.tenantDatabase, { tenantId });
+      if (db?.primary === "turso") {
+        // Convex is no longer this workspace's copy; there is nothing to compare.
+        Object.assign(out, { verdict: "SKIPPED", reason: "workspace is on Turso" });
+        await next();
+        continue;
+      }
       const counts = await rc.ctx.runQuery(internal.filesStore.tenantFileCounts, { tenantId });
       if (!db?.ready) {
         out.verdict = counts.hasFiles || counts.hasCloudFiles ? "FAIL" : "PASS";
@@ -537,7 +543,9 @@ async function verifyWorker(rc: RunContext): Promise<"done" | "yield"> {
         await next();
         continue;
       }
-      Object.assign(p, { sub: "convex", cursor: null, acc: { convex: {}, convexCloud: { total: 0, active: 0, sum: "0" }, sample: { seen: 0, ids: [] },
+      // A PASS counts only if this generation is unchanged when the verdict is recorded.
+      const generation = await rc.ctx.runQuery(internal.filesStore.catalogGenerationOf, { tenantId });
+      Object.assign(p, { sub: "convex", cursor: null, acc: { generation, convex: {}, convexCloud: { total: 0, active: 0, sum: "0" }, sample: { seen: 0, ids: [] },
         turso: {}, tursoCloud: { total: 0, active: 0, sum: "0" }, invalid: [], legacyDone: false } });
       await save(rc);
     }
@@ -652,7 +660,9 @@ async function verifyWorker(rc: RunContext): Promise<"done" | "yield"> {
     }
     if (p.sub === "verdict") {
       Object.assign(out, await verdictFor(rc, tenantId, acc, startedAt));
-      await rc.ctx.runMutation(internal.filesStore.recordVerifyResult, { tenantId, runId: rc.runId, verdict: out.verdict });
+      const recorded = await rc.ctx.runMutation(internal.filesStore.recordVerifyResult, { tenantId, runId: rc.runId, verdict: out.verdict,
+        ...(acc.generation !== undefined ? { catalogGeneration: acc.generation } : {}) });
+      if (recorded.verdict !== out.verdict) Object.assign(out, { verdict: recorded.verdict, reason: "the catalog changed while verify ran" });
       await next();
     }
   }

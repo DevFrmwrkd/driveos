@@ -6,6 +6,7 @@
 //   node scripts/files-store-run.mjs verify [--tenants a,b] [--skip c,d]
 //   node scripts/files-store-run.mjs resume --run <runId>
 //   node scripts/files-store-run.mjs cancel --run <runId>
+//   node scripts/files-store-run.mjs cutover --tenants <id> --confirm <deployment>:<tenantId>
 //
 // Exit codes: 0 PASS / completed, 1 FAIL / completed with issues,
 // 2 INCONCLUSIVE, 3 precondition or error.
@@ -45,7 +46,7 @@ function parseArgs(argv) {
   for (let i = 0; i < rest.length; i++) {
     const key = rest[i];
     if (key === "--dry-run") options.dryRun = true;
-    else if (["--tenants", "--skip", "--run", "--page-size", "--write-factor", "--env-file"].includes(key)) options[key.slice(2)] = rest[++i];
+    else if (["--tenants", "--skip", "--run", "--page-size", "--write-factor", "--env-file", "--confirm"].includes(key)) options[key.slice(2)] = rest[++i];
     else throw new Error(`Unknown option ${key}`);
   }
   return { command, options };
@@ -135,8 +136,25 @@ async function main() {
     runId = options.run; console.log(JSON.stringify(convexRun("filesStore:resumeRun", { runId }, options)));
   } else if (command === "cancel") {
     console.log(JSON.stringify(convexRun("filesStore:cancelRun", { runId: options.run }, options))); return 0;
+  } else if (command === "cutover") {
+    // Moves ONE workspace's file rows to Turso. Refuses unless every check in
+    // RUNBOOK.md passes; prints each failing check. The only way back is the
+    // reverse run.
+    const tenants = list(options.tenants) ?? [];
+    if (tenants.length !== 1 || !options.confirm) {
+      console.error("Usage: node scripts/files-store-run.mjs cutover --tenants <id> --confirm <deployment>:<tenantId>");
+      return 3;
+    }
+    const result = convexRun("filesStore:cutover", { tenantId: tenants[0], confirm: options.confirm }, options);
+    if (!result?.ok) {
+      console.log("Switch refused:");
+      for (const failure of result?.failures ?? ["unknown"]) console.log(`  check ${failure}`);
+      return 1;
+    }
+    console.log(`Workspace ${tenants[0]} is now on Turso (analysis ${result.analysisQueued ? "queued" : "follows the run in flight"}).`);
+    return 0;
   } else {
-    console.error("Usage: node scripts/files-store-run.mjs <status|backfill|verify|resume|cancel> [options]");
+    console.error("Usage: node scripts/files-store-run.mjs <status|backfill|verify|resume|cancel|cutover> [options]");
     return 3;
   }
   console.log(`Run ${runId} started.`);

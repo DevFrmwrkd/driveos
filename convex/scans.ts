@@ -156,6 +156,22 @@ export async function requestRestoreAnalysis(ctx: MutationCtx, tenantId: string)
   else await promotePendingAutomaticAnalysis(ctx, state, "restore");
 }
 
+// A workspace switched catalog engines (Convex <-> Turso). Move the
+// generation so no run that read the old copy can publish, then queue a manual
+// analysis now, or one follow-up after the run in flight.
+export async function requestCatalogEngineAnalysis(ctx: MutationCtx, tenantId: string): Promise<{ queued: boolean }> {
+  await invalidateAnalysisInputs(ctx, tenantId);
+  const owner = await recoverAnalysisOwner(ctx, await analysisStateForTenant(ctx, tenantId));
+  if (!owner.active) {
+    await enqueueAnalysis(ctx, owner.state, "manual");
+    return { queued: true };
+  }
+  const patch = { scanAnalysisRequestVersion: (owner.state.scanAnalysisRequestVersion ?? 0) + 1, scanAnalysisFollowUps: 1, analysisError: undefined };
+  await ctx.db.patch(owner.state._id, patch);
+  await promotePendingAutomaticAnalysis(ctx, { ...owner.state, ...patch }, "scan");
+  return { queued: false };
+}
+
 async function analysisStatusForState(ctx: any, state: any) {
   const current = catalogAnalysisIsCurrent(state);
   const job = state?.analysisFunctionId ? await ctx.db.system.get(state.analysisFunctionId) : null;

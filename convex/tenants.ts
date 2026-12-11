@@ -2,6 +2,7 @@ import { v } from "convex/values";
 import { mutation, query, internalAction, internalMutation } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { resolveMember, requireRole, backfillLinkedUserTenant } from "./access";
+import { refuseTursoWorkspace } from "./filesBackend";
 
 // Who am I + which workspace am I in. Non-throwing: returns null when signed out.
 export const currentContext = query({
@@ -84,6 +85,7 @@ export const ensureDefaultTenant = internalMutation({
 export const backfillTablePage = internalMutation({
   args: { table: v.string(), tenantId: v.string(), batch: v.number() },
   handler: async (ctx, args) => {
+    if (args.table === "files" || args.table === "cloudFiles") await refuseTursoWorkspace(ctx, args.tenantId, "tenants:backfillExistingData");
     // The files index's tenant prefix includes active and soft-deleted rows.
     const tenantIndex = args.table === "files" ? "by_tenant_active" : "by_tenant";
     const rows = await ctx.db

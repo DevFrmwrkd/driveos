@@ -237,12 +237,56 @@ export default defineSchema({
     mirrorDirtySince: v.optional(v.number()), mirrorDirtyReason: v.optional(v.string()),
     backfillInProgressRunId: v.optional(v.string()),
     lastBackfillCompletedAt: v.optional(v.number()), lastBackfillRunId: v.optional(v.string()),
-    lastVerify: v.optional(v.object({ runId: v.string(), at: v.number(), verdict: v.string() })),
+    // catalogGeneration: the Convex catalog generation when verify started;
+    // recorded only if it was unchanged when verify finished.
+    lastVerify: v.optional(v.object({ runId: v.string(), at: v.number(), verdict: v.string(), catalogGeneration: v.optional(v.number()) })),
+    // PR B: set by the gated switch (filesStore:cutover). Once set, this
+    // workspace's file rows live in Turso whatever FILES_BACKEND says; only
+    // the reverse run clears it.
+    primary: v.optional(v.literal("turso")),
+    cutoverAt: v.optional(v.number()), cutoverBy: v.optional(v.string()),
+    // Pauses every catalog write for the workspace (agent uploads get 503,
+    // cleanup actions refuse, the outbox waits), e.g. during a reverse run.
+    writeFreeze: v.optional(v.object({ at: v.number(), reason: v.string(), runId: v.optional(v.string()) })),
     createdAt: v.number(), updatedAt: v.number(),
   }).index("by_tenant", ["tenantId"]),
 
+  // PR B: the server's own Turso token per workspace database (full access,
+  // 12 h), AES-256-GCM encrypted with FILES_STORE_TOKEN_KEY and bound to
+  // "tenantId:dbName". Internal functions only; the plain token exists only
+  // in action memory.
+  filesStoreServerTokens: defineTable({
+    tenantId: v.string(), dbName: v.string(), iv: v.string(), ciphertext: v.string(),
+    expiresAt: v.number(), createdAt: v.number(),
+  }).index("by_tenant_db", ["tenantId", "dbName"]),
+
+  // PR B (D5): file changes made by Convex mutations for a workspace on Turso.
+  // The mutation adds the row in its own transaction; an action applies rows
+  // to Turso in createdAt order (one Turso transaction each) and deletes them.
+  // Payloads hold ids and metadata only, never tokens.
+  catalogOutbox: defineTable({
+    tenantId: v.string(),
+    op: v.union(v.literal("quarantined"), v.literal("restored"), v.literal("purgeDrive"), v.literal("cloudUpsert")),
+    payload: v.any(),
+    createdAt: v.number(),
+    attempts: v.number(),
+    nextAttemptAt: v.optional(v.number()),
+    lastError: v.optional(v.string()), // at most 200 characters, sanitized
+    stuckAt: v.optional(v.number()), // set after 10 failed attempts; audited and shown in filesStore:status
+  }).index("by_tenant_created", ["tenantId", "createdAt"]),
+
+  catalogOutboxLeases: defineTable({
+    tenantId: v.string(), leaseToken: v.string(), expiresAt: v.number(),
+  }).index("by_tenant", ["tenantId"]),
+
+  // PR B (D8): bumped after a Turso catalog write lands, so dashboard screens
+  // that read files through actions know when to reload.
+  catalogVersions: defineTable({
+    tenantId: v.string(), version: v.number(), updatedAt: v.number(),
+  }).index("by_tenant", ["tenantId"]),
+
   filesStoreRuns: defineTable({
-    kind: v.union(v.literal("backfill"), v.literal("verify")),
+    kind: v.union(v.literal("backfill"), v.literal("verify"), v.literal("reverse")),
     status: v.union(v.literal("running"), v.literal("completed"), v.literal("failed"), v.literal("cancelled")),
     dryRun: v.boolean(), tenantIds: v.array(v.string()), skippedTenantIds: v.array(v.string()),
     position: v.any(),

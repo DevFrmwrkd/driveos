@@ -10,7 +10,7 @@ import { CLEANUP_RESOLUTION, cleanupMayResolve, resolvedByCleanup, unmarkedUserD
 import { requestRestoreAnalysis } from "./scans";
 import { analysisStateForTenant, publicationInProgress } from "./catalogAnalysis";
 import { makeActivityFailureSnapshot } from "./activityFailure";
-import { markFilesMirrorDirty } from "./filesBackend";
+import { markFilesMirrorDirty, tenantFilesMode } from "./filesBackend";
 
 const EDITORS = ["admin", "producer", "editor", "assistant_editor"];
 const ACTIVE_QUARANTINE = new Set(["quarantined", "pending_restore", "pending_purge"]);
@@ -796,3 +796,36 @@ export const updateJobStatus = internalMutation({ args: {
     message: `Agent ${job.action} job ${args.status}.`, ...(failure ? { failure } : {}), createdAt: now });
   return { claimed: true, claimToken: lease.patch.claimToken ?? job.claimToken, leaseExpiresAt: lease.patch.leaseExpiresAt };
 }});
+
+// One-off repair before switching a workspace to Turso (switch check 6):
+// active quarantine items must name their machine, because Turso-mode
+// restores never read the Convex file row to find it. Run in dual mode, page
+// by page, until isDone. Items whose machine cannot be found are listed.
+export const backfillQuarantineMachines = internalMutation({
+  args: { tenantId: v.string(), cursor: v.optional(v.union(v.string(), v.null())) },
+  handler: async (ctx, args) => {
+    if (await tenantFilesMode(ctx, args.tenantId) === "turso")
+      throw new ConvexError("Run cleanup:backfillQuarantineMachines before the switch: it reads Convex file rows.");
+    const page = await ctx.db.query("quarantineItems").withIndex("by_tenant", q => q.eq("tenantId", args.tenantId))
+      .paginate({ cursor: args.cursor ?? null, numItems: 200 });
+    let patched = 0;
+    const unresolved: string[] = [];
+    for (const item of page.page) {
+      if (!ACTIVE_QUARANTINE.has(item.status) || item.machineId) continue;
+      let machineId: string | null = null;
+      const jobId = ctx.db.normalizeId("cleanupJobs", item.cleanupJobId);
+      const job = jobId ? await ctx.db.get(jobId) : null;
+      if (job?.tenantId === args.tenantId && job.machineId) {
+        const id = ctx.db.normalizeId("machines", job.machineId);
+        const machine = id ? await ctx.db.get(id) : null;
+        if (machine?.tenantId === args.tenantId) machineId = String(machine._id);
+      }
+      if (!machineId) {
+        try { machineId = await quarantineMachine(ctx, item, args.tenantId); } catch { machineId = null; }
+      }
+      if (machineId) { await ctx.db.patch(item._id, { machineId }); patched++; }
+      else if (unresolved.length < 100) unresolved.push(String(item._id));
+    }
+    return { patched, unresolved, isDone: page.isDone, continueCursor: page.continueCursor };
+  },
+});

@@ -10,7 +10,7 @@ import { windowsCatalogRoot, windowsVolumeRoot } from "../packages/shared/src/in
 // caps reads/writes per mutation (~a few thousand); a drive can hold millions of
 // files, so deletion is paged and self-reschedules until the catalog is empty.
 const DRIVE_FILE_DELETE_BATCH = 500;
-const DRIVE_IDENTITY_VERSION = 1;
+export const DRIVE_IDENTITY_VERSION = 1;
 const MAX_ROOT_IDENTITY_CANDIDATES = 200;
 
 async function authenticatedMachine(ctx: any, tenantId: string, machineId: string | undefined) {

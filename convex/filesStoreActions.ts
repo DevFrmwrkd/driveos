@@ -42,6 +42,8 @@ export const rotateTenantCredentials = internalAction({
     if (!loaded.ok) return { status: "not_configured" };
     const row: any = await ctx.runQuery(internal.filesStore.tenantDatabase, { tenantId: args.tenantId });
     if (!row?.hostname) return { status: "no_database" };
+    // The server's cached token dies with the rotation too; drop it first.
+    await ctx.runMutation(internal.filesStoreTokens.deleteCachedTokens, { tenantId: args.tenantId });
     try {
       await platformFor(loaded.config).rotateTokens(row.dbName);
       return { status: "rotated" };

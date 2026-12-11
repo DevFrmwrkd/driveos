@@ -1,6 +1,6 @@
 import { ConvexError, v } from "convex/values";
 import { internalMutation } from "./_generated/server";
-import { markFilesMirrorDirty } from "./filesBackend";
+import { markFilesMirrorDirty, refuseTursoWorkspace } from "./filesBackend";
 
 // Synthetic catalog rows for the dev-only Turso run (RUNBOOK.md, PR A). Every
 // row lives under /driveos-synthetic/ and carries metadata.synthetic = true.
@@ -28,6 +28,7 @@ export const seed = internalMutation({
   args: { tenantId: v.string(), driveId: v.string() },
   handler: async (ctx, args) => {
     assertDevSeedAllowed();
+    await refuseTursoWorkspace(ctx, args.tenantId, "filesStoreDevSeed");
     const drive = await tenantDrive(ctx, args.tenantId, args.driveId);
     const now = Date.now();
     const base = (path: string, i: number, patch: Record<string, unknown> = {}) => ({
@@ -78,6 +79,7 @@ export const resolveConflict = internalMutation({
   args: { tenantId: v.string(), driveId: v.string() },
   handler: async (ctx, args) => {
     assertDevSeedAllowed();
+    await refuseTursoWorkspace(ctx, args.tenantId, "filesStoreDevSeed");
     const drive = await tenantDrive(ctx, args.tenantId, args.driveId);
     const pair = (await ctx.db.query("files").withIndex("by_drive_path", q => q.eq("driveId", String(drive._id)).eq("path", CONFLICT_PATH)).collect())
       .filter(isSynthetic).sort((a, b) => a._creationTime - b._creationTime);
@@ -93,6 +95,7 @@ export const clear = internalMutation({
   args: { tenantId: v.string() },
   handler: async (ctx, args) => {
     assertDevSeedAllowed();
+    await refuseTursoWorkspace(ctx, args.tenantId, "filesStoreDevSeed");
     let deleted = 0;
     for (const tenantId of [args.tenantId, undefined]) {
       const rows = (await ctx.db.query("files").withIndex("by_tenant_active", q => q.eq("tenantId", tenantId)).take(4000)).filter(isSynthetic);

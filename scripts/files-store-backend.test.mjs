@@ -274,13 +274,23 @@ test("databases that are not ready keep agents on Convex; provisioning is schedu
   const response = await s.m("filesStoreHttp").filesStoreCredentials(s.ctx, { machineId: bareMachine._id, tenantId: bare._id }, credentialsRequest("bare-token"));
   assert.equal(response.mode, "convex");
   assert.equal(s.scheduled.length, 0);
-  // Convex mode: no registry access at all, and a rate limit answers 429.
-  const restore = withEnv({ FILES_BACKEND: undefined });
+  // Convex mode with Turso not configured: no registry access at all.
+  const restore = withEnv({ FILES_BACKEND: undefined, TURSO_ORG: undefined });
   try {
     s.store.log.length = 0;
     assert.deepEqual((await credentials(s, token)).body, { success: true, mode: "convex", reason: "backend_convex" });
     assert.equal(s.store.log.some(entry => entry[1] === "filesStoreDatabases"), false);
   } finally { restore(); }
+  // PR B amendment: with Turso still configured, convex mode does exactly one
+  // indexed registry read, because a workspace switched to Turso stays there
+  // whatever FILES_BACKEND says (filesBackend.tenantFilesMode).
+  const restoreConfigured = withEnv({ FILES_BACKEND: undefined });
+  try {
+    s.store.log.length = 0;
+    assert.deepEqual((await credentials(s, token)).body, { success: true, mode: "convex", reason: "backend_convex" });
+    assert.deepEqual(s.store.log.filter(entry => entry[1] === "filesStoreDatabases").map(entry => entry[0]), ["query"]);
+  } finally { restoreConfigured(); }
+  // A rate limit answers 429.
   limitResult = { ok: false, retryAfter: 120_000 };
   assert.equal((await credentials(s, token)).status, 429);
 });
