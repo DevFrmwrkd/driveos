@@ -3,14 +3,15 @@ import { internalMutation, internalQuery, mutation, query } from "./_generated/s
 import { internal } from "./_generated/api";
 import { requireMember, requireRole, inTenant } from "./access";
 import { insertApprovedJob } from "./jobUtils";
-import { markFilesMirrorDirty } from "./filesBackend";
+import { markFilesMirrorDirty, tenantFilesMode } from "./filesBackend";
+import { CATALOG_PAUSED_MESSAGE, catalogFrozen, enqueueCatalogChange } from "./catalogOutboxQueue";
 import { windowsCatalogRoot, windowsVolumeRoot } from "../packages/shared/src/index";
 
 // Max file rows deleted per transaction when removing a drive's catalog. Convex
 // caps reads/writes per mutation (~a few thousand); a drive can hold millions of
 // files, so deletion is paged and self-reschedules until the catalog is empty.
 const DRIVE_FILE_DELETE_BATCH = 500;
-const DRIVE_IDENTITY_VERSION = 1;
+export const DRIVE_IDENTITY_VERSION = 1;
 const MAX_ROOT_IDENTITY_CANDIDATES = 200;
 
 async function authenticatedMachine(ctx: any, tenantId: string, machineId: string | undefined) {
@@ -163,6 +164,7 @@ async function deleteDriveCatalog(
   label: string,
   machineId?: string
 ) {
+  if (await tenantFilesMode(ctx, tenantId) === "turso" && await catalogFrozen(ctx, tenantId)) throw new ConvexError(CATALOG_PAUSED_MESSAGE);
   // Delete the drive row first so it disappears from the dashboard at once.
   await ctx.db.delete(driveId);
 
@@ -175,6 +177,13 @@ async function deleteDriveCatalog(
     message: `Stopped tracking drive "${label}". Removing its file records in the background.`,
     createdAt: Date.now(),
   });
+
+  // A workspace on Turso: its Convex rows stay as they were at the switch;
+  // the outbox deletes the drive's Turso rows in pages of 500.
+  if (await tenantFilesMode(ctx, tenantId) === "turso") {
+    await enqueueCatalogChange(ctx, tenantId, "purgeDrive", { driveId: String(driveId) });
+    return;
+  }
 
   // Kick off paged file deletion (bounded per transaction, self-reschedules).
   await ctx.scheduler.runAfter(0, internal.drives.purgeDriveFiles, {

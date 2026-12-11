@@ -32,6 +32,13 @@ export interface PipelineClient {
   execute(stmts: Stmt[]): Promise<StmtResult[]>;
   /** Runs the statements in order and returns each result or error. */
   executeSettled(stmts: Stmt[]): Promise<(StmtResult | FilesStoreError)[]>;
+  /**
+   * Runs the statements as one write transaction (a Hrana batch: BEGIN
+   * IMMEDIATE, each statement only if the previous step succeeded, COMMIT, and
+   * ROLLBACK unless COMMIT succeeded). Returns each statement's result, or
+   * throws the first failure; nothing is applied unless every statement ran.
+   */
+  executeTransaction(stmts: Stmt[]): Promise<StmtResult[]>;
 }
 
 type HranaValue =
@@ -81,14 +88,19 @@ function sanitize(message: string, token: string) {
   return text.replace(/[\r\n]+/g, " ").slice(0, 200);
 }
 
+function statementError(error: any, index: number, token: string) {
+  const message = sanitize(error?.message ?? "SQL error", token);
+  const kind: FilesStoreErrorKind = /UNIQUE constraint failed/i.test(message) ? "constraint" : "sql";
+  return new FilesStoreError(kind, `Turso statement ${index} failed: ${message}`, undefined, index);
+}
+
 function decodeResult(raw: any, index: number, token: string): StmtResult | FilesStoreError {
   if (!raw || typeof raw !== "object") return new FilesStoreError("invalid_response", "Turso returned a malformed result.", undefined, index);
-  if (raw.type === "error") {
-    const message = sanitize(raw.error?.message ?? "SQL error", token);
-    const kind: FilesStoreErrorKind = /UNIQUE constraint failed/i.test(message) ? "constraint" : "sql";
-    return new FilesStoreError(kind, `Turso statement ${index} failed: ${message}`, undefined, index);
-  }
-  const result = raw.type === "ok" && raw.response?.type === "execute" ? raw.response.result : null;
+  if (raw.type === "error") return statementError(raw.error, index, token);
+  return decodeExecuteResult(raw.type === "ok" && raw.response?.type === "execute" ? raw.response.result : null, index);
+}
+
+function decodeExecuteResult(result: any, index: number): StmtResult | FilesStoreError {
   if (!result || !Array.isArray(result.cols) || !Array.isArray(result.rows))
     return new FilesStoreError("invalid_response", "Turso returned a malformed result.", undefined, index);
   try {
@@ -120,12 +132,10 @@ export function createPipelineClient(options: { url: string; token: string; fetc
   const timeoutMs = options.timeoutMs ?? 15_000;
   const doFetch: FetchLike = options.fetch ?? ((url, init) => (globalThis.fetch as any)(url, init));
 
-  async function run(stmts: Stmt[]): Promise<(StmtResult | FilesStoreError)[]> {
-    if (!stmts.length) return [];
-    const requests = stmts.map(stmt => ({
-      type: "execute",
-      stmt: { sql: stmt.sql, args: (stmt.args ?? []).map(encodeSqlValue) },
-    }));
+  const encodeStmt = (stmt: Stmt) => ({ sql: stmt.sql, args: (stmt.args ?? []).map(encodeSqlValue) });
+
+  /** Sends the requests plus a close; returns the raw result of each request. */
+  async function send(requests: unknown[]): Promise<any[]> {
     const body = JSON.stringify({ requests: [...requests, { type: "close" }] });
     const Controller = (globalThis as any).AbortController as typeof AbortController | undefined;
     const controller = Controller ? new Controller() : undefined;
@@ -155,9 +165,42 @@ export function createPipelineClient(options: { url: string; token: string; fetc
     let parsed: any;
     try { parsed = JSON.parse(text); } catch { throw new FilesStoreError("invalid_response", "Turso returned a non-JSON response."); }
     const results = parsed?.results;
-    if (!Array.isArray(results) || results.length !== stmts.length + 1)
+    if (!Array.isArray(results) || results.length !== requests.length + 1)
       throw new FilesStoreError("invalid_response", "Turso returned an unexpected number of results.");
+    return results.slice(0, requests.length);
+  }
+
+  async function run(stmts: Stmt[]): Promise<(StmtResult | FilesStoreError)[]> {
+    if (!stmts.length) return [];
+    const results = await send(stmts.map(stmt => ({ type: "execute", stmt: encodeStmt(stmt) })));
     return stmts.map((_stmt, index) => decodeResult(results[index], index, token));
+  }
+
+  async function transaction(stmts: Stmt[]): Promise<StmtResult[]> {
+    if (!stmts.length) return [];
+    // Step 0 is BEGIN, statement i is step i + 1, then COMMIT and ROLLBACK.
+    const commit = stmts.length + 1;
+    const steps = [
+      { stmt: { sql: "BEGIN IMMEDIATE", args: [] } },
+      ...stmts.map((stmt, i) => ({ stmt: encodeStmt(stmt), condition: { type: "ok", step: i } })),
+      { stmt: { sql: "COMMIT", args: [] }, condition: { type: "ok", step: commit - 1 } },
+      { stmt: { sql: "ROLLBACK", args: [] }, condition: { type: "not", cond: { type: "ok", step: commit } } },
+    ];
+    const [raw] = await send([{ type: "batch", batch: { steps } }]);
+    if (raw?.type === "error") throw new FilesStoreError("sql", `Turso batch failed: ${sanitize(raw.error?.message ?? "error", token)}`);
+    const result = raw?.type === "ok" && raw.response?.type === "batch" ? raw.response.result : null;
+    const stepResults = result?.step_results, stepErrors = result?.step_errors;
+    if (!Array.isArray(stepResults) || !Array.isArray(stepErrors) || stepResults.length !== steps.length || stepErrors.length !== steps.length)
+      throw new FilesStoreError("invalid_response", "Turso returned a malformed batch result.");
+    const failed = stepErrors.findIndex((error: unknown) => error);
+    if (failed === 0) throw new FilesStoreError("sql", `Turso could not start a transaction: ${sanitize(stepErrors[0]?.message ?? "error", token)}`);
+    if (failed > 0 && failed <= stmts.length) throw statementError(stepErrors[failed], failed - 1, token);
+    if (!stepResults[commit]) throw new FilesStoreError("sql", "Turso did not commit the transaction; nothing was applied.");
+    return stmts.map((_stmt, i) => {
+      const decoded = decodeExecuteResult(stepResults[i + 1], i);
+      if (decoded instanceof FilesStoreError) throw decoded;
+      return decoded;
+    });
   }
 
   return {
@@ -168,5 +211,6 @@ export function createPipelineClient(options: { url: string; token: string; fetc
       return settled as StmtResult[];
     },
     executeSettled: run,
+    executeTransaction: transaction,
   };
 }

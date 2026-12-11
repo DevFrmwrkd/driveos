@@ -137,6 +137,12 @@ export default defineSchema({
       token: v.string(), deadline: v.number(), maxFiles: v.number(), automatic: v.boolean(),
       workspaceId: v.optional(v.string()), claimedDirtyCount: v.optional(v.number()),
       scanSessionId: v.optional(v.string()), machineId: v.optional(v.string()),
+      // PR B: the SQL engine for workspaces on Turso (analysisSql.ts). runToken
+      // is stable for the run (results carry "sql:<runToken>"); sqlGeneration
+      // is the Turso catalog_state generation captured by the first page.
+      engine: v.optional(v.literal("sql")), phase: v.optional(v.string()), cursor: v.optional(v.any()),
+      sqlGeneration: v.optional(v.number()), runToken: v.optional(v.string()), published: v.optional(v.boolean()),
+      rec: v.optional(v.any()),
     })),
     resultBuildRunId: v.optional(v.string()),
     // Generation whose duplicate groups are completely published (see
@@ -237,12 +243,56 @@ export default defineSchema({
     mirrorDirtySince: v.optional(v.number()), mirrorDirtyReason: v.optional(v.string()),
     backfillInProgressRunId: v.optional(v.string()),
     lastBackfillCompletedAt: v.optional(v.number()), lastBackfillRunId: v.optional(v.string()),
-    lastVerify: v.optional(v.object({ runId: v.string(), at: v.number(), verdict: v.string() })),
+    // catalogGeneration: the Convex catalog generation when verify started;
+    // recorded only if it was unchanged when verify finished.
+    lastVerify: v.optional(v.object({ runId: v.string(), at: v.number(), verdict: v.string(), catalogGeneration: v.optional(v.number()) })),
+    // PR B: set by the gated switch (filesStore:cutover). Once set, this
+    // workspace's file rows live in Turso whatever FILES_BACKEND says; only
+    // the reverse run clears it.
+    primary: v.optional(v.literal("turso")),
+    cutoverAt: v.optional(v.number()), cutoverBy: v.optional(v.string()),
+    // Pauses every catalog write for the workspace (agent uploads get 503,
+    // cleanup actions refuse, the outbox waits), e.g. during a reverse run.
+    writeFreeze: v.optional(v.object({ at: v.number(), reason: v.string(), runId: v.optional(v.string()) })),
     createdAt: v.number(), updatedAt: v.number(),
   }).index("by_tenant", ["tenantId"]),
 
+  // PR B: the server's own Turso token per workspace database (full access,
+  // 12 h), AES-256-GCM encrypted with FILES_STORE_TOKEN_KEY and bound to
+  // "tenantId:dbName". Internal functions only; the plain token exists only
+  // in action memory.
+  filesStoreServerTokens: defineTable({
+    tenantId: v.string(), dbName: v.string(), iv: v.string(), ciphertext: v.string(),
+    expiresAt: v.number(), createdAt: v.number(),
+  }).index("by_tenant_db", ["tenantId", "dbName"]),
+
+  // PR B (D5): file changes made by Convex mutations for a workspace on Turso.
+  // The mutation adds the row in its own transaction; an action applies rows
+  // to Turso in createdAt order (one Turso transaction each) and deletes them.
+  // Payloads hold ids and metadata only, never tokens.
+  catalogOutbox: defineTable({
+    tenantId: v.string(),
+    op: v.union(v.literal("quarantined"), v.literal("restored"), v.literal("purgeDrive"), v.literal("cloudUpsert")),
+    payload: v.any(),
+    createdAt: v.number(),
+    attempts: v.number(),
+    nextAttemptAt: v.optional(v.number()),
+    lastError: v.optional(v.string()), // at most 200 characters, sanitized
+    stuckAt: v.optional(v.number()), // set after 10 failed attempts; audited and shown in filesStore:status
+  }).index("by_tenant_created", ["tenantId", "createdAt"]),
+
+  catalogOutboxLeases: defineTable({
+    tenantId: v.string(), leaseToken: v.string(), expiresAt: v.number(),
+  }).index("by_tenant", ["tenantId"]),
+
+  // PR B (D8): bumped after a Turso catalog write lands, so dashboard screens
+  // that read files through actions know when to reload.
+  catalogVersions: defineTable({
+    tenantId: v.string(), version: v.number(), updatedAt: v.number(),
+  }).index("by_tenant", ["tenantId"]),
+
   filesStoreRuns: defineTable({
-    kind: v.union(v.literal("backfill"), v.literal("verify")),
+    kind: v.union(v.literal("backfill"), v.literal("verify"), v.literal("reverse")),
     status: v.union(v.literal("running"), v.literal("completed"), v.literal("failed"), v.literal("cancelled")),
     dryRun: v.boolean(), tenantIds: v.array(v.string()), skippedTenantIds: v.array(v.string()),
     position: v.any(),
@@ -316,6 +366,13 @@ export default defineSchema({
     // return) or "user" (explicit decision, preserved). Missing on legacy rows.
     resolution: v.optional(v.string()),
     seenWorkspaceId: v.optional(v.string()),
+    // PR B: details of the first (most trusted) copies, at most 20, stored by
+    // the SQL engine so Duplicate Center stays a live query for workspaces on
+    // Turso without reading file rows. Kept in step with fileIds by cleanup.
+    members: v.optional(v.array(v.object({
+      id: v.string(), path: v.string(), machineId: v.optional(v.string()), driveId: v.optional(v.string()),
+      source: v.string(), classification: v.string(), sizeBytes: v.number(), protected: v.boolean(),
+    }))),
     createdAt: v.number(),
     updatedAt: v.number(),
   })

@@ -40,7 +40,8 @@ export async function filesStoreCredentials(ctx: any, machine: { machineId: stri
   const scopeArgs = { machineId: String(machine.machineId), tenantId: machine.tenantId, tokenHash: await requestTokenHash(request) };
   const scope = await ctx.runQuery(internal.filesStore.credentialScope, scopeArgs);
   if (!scope.ok) return unauthorized();
-  if (scope.mode === "convex") return { success: true, mode: "convex", reason: "backend_convex" };
+  // A workspace on Turso: the server is the only writer (D2), agents get no token.
+  if (scope.mode === "convex") return { success: true, mode: "convex", reason: "backend_convex", ...(scope.writer ? { writer: scope.writer } : {}) };
   if (!scope.configured) return stayOnConvex("unavailable");
   if (!scope.ready) {
     if (scope.provisionEligible) await ctx.scheduler.runAfter(0, internal.filesStoreActions.provisionTenant, { tenantId: machine.tenantId });

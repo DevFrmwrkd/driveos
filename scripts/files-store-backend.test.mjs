@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
+import path from "node:path";
 import test from "node:test";
 import { createFakeTurso, decodeFakeJwt } from "./lib/fake-turso.mjs";
 import { createCtx, createDb, createLoader, root, seedCatalog, TURSO_ENV, withEnv } from "./lib/convex-harness.mjs";
@@ -12,6 +14,8 @@ const rateLimitsStub = {
   checkFilesStoreCredentialsLimit: { handler: async () => limitResult },
   checkAgentRateLimit: { handler: async () => ({ ok: true }) },
 };
+// The schema version the code under test migrates to (2 since PR B).
+const { LATEST_SCHEMA_VERSION: LATEST } = createRequire(import.meta.url)(path.join(root, "packages/shared/dist/filesStore/index.js"));
 const BASE_COMMIT = "d97144c"; // origin/main when PR A branched
 const SENTINEL = "fake.sentinel-jwt-SHOULD-NEVER-BE-STORED-0123456789.fake-signature";
 
@@ -76,12 +80,23 @@ test("convex mode (unset, convex, or an unknown value) writes exactly what main'
     } finally { s.done(); }
   };
   const main = await runWith({ FILES_BACKEND: undefined }, new Map([["convex/files.ts", mainSource]]));
-  for (const env of [{ FILES_BACKEND: undefined }, { FILES_BACKEND: "convex" }, { FILES_BACKEND: "Dual " }, { FILES_BACKEND: "sqlite" }]) {
+  // PR B amendment: this scenario has Turso configured, where convex mode
+  // does one indexed registry read per catalog call (a workspace switched to
+  // Turso stays there whatever FILES_BACKEND says). Every other read and
+  // write must still equal main's, in order. With Turso unconfigured there
+  // are no registry reads at all.
+  const registryReads = log => log.filter(entry => entry[1] === "filesStoreDatabases");
+  const withoutRegistryQueries = log => log.filter(entry => !(entry[0] === "query" && entry[1] === "filesStoreDatabases"));
+  for (const env of [{ FILES_BACKEND: undefined }, { FILES_BACKEND: "convex" }, { FILES_BACKEND: "Dual " }, { FILES_BACKEND: "sqlite" },
+    { FILES_BACKEND: undefined, TURSO_ORG: undefined }, { FILES_BACKEND: "convex", TURSO_API_TOKEN: undefined }]) {
     const current = await runWith(env);
-    assert.deepEqual(current.log, main.log, JSON.stringify(env));
+    const configured = env.TURSO_ORG !== undefined || !("TURSO_ORG" in env);
+    const turso = configured && !("TURSO_API_TOKEN" in env);
+    assert.deepEqual(withoutRegistryQueries(current.log), main.log, JSON.stringify(env));
     assert.deepEqual(current.results, main.results, JSON.stringify(env));
     assert.ok(current.results.every(result => !("mirror" in result)));
-    assert.equal(current.log.some(entry => entry[1] === "filesStoreDatabases"), false, "no registry reads or writes in convex mode");
+    assert.deepEqual(registryReads(current.log).map(entry => entry[0]), turso ? ["query", "query", "query", "query"] : [],
+      `registry access in convex mode: ${JSON.stringify(env)}`);
   }
 });
 
@@ -120,7 +135,7 @@ test("dual mode without the header marks the workspace dirty once; turso acts as
       // No registry row yet: the first backfill copies everything, so no write.
       await scanSequence(s, files);
       assert.equal(s.store.rows("filesStoreDatabases").length, 0);
-      const row = s.store.add("filesStoreDatabases", { tenantId: tenant._id, dbName: `driveos-test-${tenant._id}`, group: "default", status: "ready", schemaVersion: 1, createdAt: 1, updatedAt: 1 });
+      const row = s.store.add("filesStoreDatabases", { tenantId: tenant._id, dbName: `driveos-test-${tenant._id}`, group: "default", status: "ready", schemaVersion: LATEST, createdAt: 1, updatedAt: 1 });
       s.store.log.length = 0;
       const results = await scanSequence(s, files);
       assert.ok(results.every(result => !("mirror" in result)));
@@ -161,9 +176,9 @@ test("provisioning creates and migrates one database per workspace, only for wor
   const row = await readyDatabase(s);
   assert.equal(row.dbName, `driveos-test-${s.catalog.alpha.tenant._id}`);
   assert.match(row.hostname, new RegExp(`^${row.dbName}-frmwrkd\\.`));
-  assert.equal(row.schemaVersion, 1);
+  assert.equal(row.schemaVersion, LATEST);
   assert.equal(row.claimToken, undefined);
-  assert.equal(s.turso.query(row.dbName, "SELECT COUNT(*) AS n FROM schema_migrations")[0].n, 1);
+  assert.equal(s.turso.query(row.dbName, "SELECT COUNT(*) AS n FROM schema_migrations")[0].n, LATEST);
   assert.equal((await s.m("filesStoreActions").provisionTenant.handler(s.ctx, { tenantId: s.catalog.alpha.tenant._id })).status, "ready");
   const empty = s.store.add("tenants", { name: "empty", slug: "empty", createdAt: 1 });
   assert.deepEqual(await s.m("filesStoreActions").provisionTenant.handler(s.ctx, { tenantId: empty._id }), { status: "ineligible", reason: "no_files" });
@@ -201,7 +216,7 @@ test("the credentials route mints a 60-minute token for the caller's own databas
   assert.equal(status, 200);
   assert.equal(body.mode, "dual");
   assert.equal(body.database.url, `https://${alphaDb.hostname}`);
-  assert.equal(body.database.schemaVersion, 1);
+  assert.equal(body.database.schemaVersion, LATEST);
   assert.ok(body.database.expiresAt >= before + 59 * 60_000 - 1000 && body.database.expiresAt <= Date.now() + 59 * 60_000);
   const jwt = decodeFakeJwt(body.database.token);
   assert.equal(jwt.exp - jwt.iat, 3600);
@@ -270,13 +285,23 @@ test("databases that are not ready keep agents on Convex; provisioning is schedu
   const response = await s.m("filesStoreHttp").filesStoreCredentials(s.ctx, { machineId: bareMachine._id, tenantId: bare._id }, credentialsRequest("bare-token"));
   assert.equal(response.mode, "convex");
   assert.equal(s.scheduled.length, 0);
-  // Convex mode: no registry access at all, and a rate limit answers 429.
-  const restore = withEnv({ FILES_BACKEND: undefined });
+  // Convex mode with Turso not configured: no registry access at all.
+  const restore = withEnv({ FILES_BACKEND: undefined, TURSO_ORG: undefined });
   try {
     s.store.log.length = 0;
     assert.deepEqual((await credentials(s, token)).body, { success: true, mode: "convex", reason: "backend_convex" });
     assert.equal(s.store.log.some(entry => entry[1] === "filesStoreDatabases"), false);
   } finally { restore(); }
+  // PR B amendment: with Turso still configured, convex mode does exactly one
+  // indexed registry read, because a workspace switched to Turso stays there
+  // whatever FILES_BACKEND says (filesBackend.tenantFilesMode).
+  const restoreConfigured = withEnv({ FILES_BACKEND: undefined });
+  try {
+    s.store.log.length = 0;
+    assert.deepEqual((await credentials(s, token)).body, { success: true, mode: "convex", reason: "backend_convex" });
+    assert.deepEqual(s.store.log.filter(entry => entry[1] === "filesStoreDatabases").map(entry => entry[0]), ["query"]);
+  } finally { restoreConfigured(); }
+  // A rate limit answers 429.
   limitResult = { ok: false, retryAfter: 120_000 };
   assert.equal((await credentials(s, token)).status, 429);
 });
@@ -356,7 +381,7 @@ test("a sentinel token never reaches console output, Convex writes or error text
   const db = s.store.rows("filesStoreDatabases")[0];
   assert.equal(provisioned.status, "failed");
   assert.equal(db.status, "failed");
-  await s.store.db.patch(db._id, { status: "ready", schemaVersion: 1, lastError: undefined });
+  await s.store.db.patch(db._id, { status: "ready", schemaVersion: LATEST, lastError: undefined });
   const token = await issueToken(s);
   const ok = await credentials(s, token);
   assert.equal(ok.body.database.token, SENTINEL, "the agent receives the token once, in the response");

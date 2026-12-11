@@ -66,6 +66,35 @@ export function createFakeTurso({ org = FAKE_ORG, now = () => Date.now() } = {})
     return { cols: [], rows: [], affected_row_count: changes, last_insert_rowid: null, rows_read: 0, rows_written: changes };
   }
 
+  // Hrana batch: each step runs only when its condition holds (ok / error /
+  // not / and / or over earlier steps). A skipped step has neither a result
+  // nor an error, exactly like sqld.
+  function batch(db, { steps }) {
+    const stepResults = [], stepErrors = [];
+    const holds = cond => {
+      if (!cond) return true;
+      switch (cond.type) {
+        case "ok": return Boolean(stepResults[cond.step]);
+        case "error": return Boolean(stepErrors[cond.step]);
+        case "not": return !holds(cond.cond);
+        case "and": return cond.conds.every(holds);
+        case "or": return cond.conds.some(holds);
+        default: throw new Error(`unsupported condition ${cond.type}`);
+      }
+    };
+    for (const step of steps) {
+      if (!holds(step.condition)) { stepResults.push(null); stepErrors.push(null); continue; }
+      try {
+        if (db.failNext?.(step.stmt.sql)) { db.failNext = null; throw Object.assign(new Error("injected failure"), { code: "SQLITE_ERROR" }); }
+        stepResults.push(execute(db, step.stmt)); stepErrors.push(null);
+      } catch (error) {
+        stepResults.push(null); stepErrors.push({ message: error.message, code: error.code ?? "SQLITE_ERROR" });
+      }
+    }
+    db.batches = (db.batches ?? 0) + 1;
+    return { step_results: stepResults, step_errors: stepErrors };
+  }
+
   function tokenValid(db, header) {
     const match = /^Bearer (.+)$/.exec(header || "");
     if (!match) return false;
@@ -80,6 +109,7 @@ export function createFakeTurso({ org = FAKE_ORG, now = () => Date.now() } = {})
     const body = JSON.parse(init.body);
     const results = body.requests.map(request => {
       if (request.type === "close") return { type: "ok", response: { type: "close" } };
+      if (request.type === "batch") return { type: "ok", response: { type: "batch", result: batch(db, request.batch) } };
       if (request.type !== "execute") return { type: "error", error: { message: `unsupported request ${request.type}` } };
       try {
         return { type: "ok", response: { type: "execute", result: execute(db, request.stmt) } };
@@ -152,6 +182,10 @@ export function createFakeTurso({ org = FAKE_ORG, now = () => Date.now() } = {})
     database: name => databases.get(name),
     query(name, sql, ...args) { return databases.get(name).sqlite.prepare(sql).all(...args); },
     run(name, sql, ...args) { return databases.get(name).sqlite.prepare(sql).run(...args); },
+    /** Makes the next batch step whose SQL matches `pattern` fail on database `name`. */
+    failStatement(name, pattern) { databases.get(name).failNext = sql => pattern.test(sql); },
+    /** Removes every fault. */
+    clearFaults() { faults.length = 0; },
     /** Adds a fault: match(url, init) => boolean, respond(url, init) => fake response. */
     fault(match, respond, { once = true } = {}) { faults.push({ match, respond, once }); },
     response,

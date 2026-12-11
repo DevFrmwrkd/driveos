@@ -7,9 +7,10 @@ import { filesStoreConfig, safeError, type FilesStoreConfig } from "./filesStore
 import { databaseClient, platformFor, provisionTenantDatabase } from "./filesStoreProvision";
 import { FilesStoreError, type PipelineClient, type StmtResult } from "../packages/shared/src/filesStore/pipeline";
 import {
-  canonicalCloudFileRow, canonicalFileRow, cloudFileRowFromSql, differingFields, DUPLICATE_GROUPS_SQL, duplicateGroupsOf, fileRowFromSql,
+  canonicalCloudFileRow, canonicalFileRow, cloudFileRowFromSql, differingFields, DUPLICATE_GROUPS_SQL, duplicateGroupsOf, FILE_COLUMNS, fileRowFromSql,
   upsertCloudFileRowsStatements, upsertFileRowsStatements, validateCloudFileRow, validateFileRow, type CloudFileRow, type DuplicateGroup, type FileRow,
 } from "../packages/shared/src/filesStore/rows";
+import { MIGRATIONS } from "../packages/shared/src/filesStore/migrations.generated";
 
 // Backfill (= reconcile) and verify workers for the per-workspace Turso file
 // store, plus the rows-written measurement. Every worker holds a run lease,
@@ -74,6 +75,8 @@ interface RunContext {
   ctx: any; runId: string; lease: string; run: any; position: any; totals: any; report: any;
   deadline: number; config: FilesStoreConfig | null; secrets: string[];
   clients: Map<string, { client: PipelineClient; dbName: string }>;
+  /** Delay before the next slice when a worker yields (the reverse run's grace period). */
+  delayMs?: number;
 }
 
 async function save(rc: RunContext, release = false) {
@@ -96,7 +99,10 @@ async function tenantClient(rc: RunContext, tenantId: string) {
   return entry;
 }
 
-async function withLease(ctx: any, runId: string, worker: (rc: RunContext) => Promise<"done" | "yield">, kind: "backfill" | "verify"): Promise<any> {
+type RunKind = "backfill" | "verify" | "reverse";
+const workerRef = (kind: RunKind) => kind === "backfill" ? internal.filesStoreJobs.backfill : kind === "verify" ? internal.filesStoreJobs.verify : internal.filesStoreJobs.reverse;
+
+async function withLease(ctx: any, runId: string, worker: (rc: RunContext) => Promise<"done" | "yield">, kind: RunKind): Promise<any> {
   const claim: any = await ctx.runMutation(internal.filesStore.claimRunLease, { runId });
   if (!claim.ok) return { status: claim.reason };
   const run = claim.run;
@@ -109,7 +115,7 @@ async function withLease(ctx: any, runId: string, worker: (rc: RunContext) => Pr
     const outcome = await worker(rc);
     if (outcome === "yield") {
       await save(rc, true);
-      await ctx.scheduler.runAfter(0, kind === "backfill" ? internal.filesStoreJobs.backfill : internal.filesStoreJobs.verify, { runId });
+      await ctx.scheduler.runAfter(rc.delayMs ?? 0, workerRef(kind), { runId });
       return { status: "yielded" };
     }
     await ctx.runMutation(internal.filesStore.finishRun, { runId, lease: rc.lease, status: "completed", totals: rc.totals, report: rc.report });
@@ -528,6 +534,12 @@ async function verifyWorker(rc: RunContext): Promise<"done" | "yield"> {
     const next = async () => { Object.assign(p, { tenantIndex: p.tenantIndex + 1, sub: undefined, cursor: null, acc: undefined }); await save(rc); };
     if (!p.sub) {
       const db = await rc.ctx.runQuery(internal.filesStore.tenantDatabase, { tenantId });
+      if (db?.primary === "turso") {
+        // Convex is no longer this workspace's copy; there is nothing to compare.
+        Object.assign(out, { verdict: "SKIPPED", reason: "workspace is on Turso" });
+        await next();
+        continue;
+      }
       const counts = await rc.ctx.runQuery(internal.filesStore.tenantFileCounts, { tenantId });
       if (!db?.ready) {
         out.verdict = counts.hasFiles || counts.hasCloudFiles ? "FAIL" : "PASS";
@@ -536,7 +548,9 @@ async function verifyWorker(rc: RunContext): Promise<"done" | "yield"> {
         await next();
         continue;
       }
-      Object.assign(p, { sub: "convex", cursor: null, acc: { convex: {}, convexCloud: { total: 0, active: 0, sum: "0" }, sample: { seen: 0, ids: [] },
+      // A PASS counts only if this generation is unchanged when the verdict is recorded.
+      const generation = await rc.ctx.runQuery(internal.filesStore.catalogGenerationOf, { tenantId });
+      Object.assign(p, { sub: "convex", cursor: null, acc: { generation, convex: {}, convexCloud: { total: 0, active: 0, sum: "0" }, sample: { seen: 0, ids: [] },
         turso: {}, tursoCloud: { total: 0, active: 0, sum: "0" }, invalid: [], legacyDone: false } });
       await save(rc);
     }
@@ -651,7 +665,9 @@ async function verifyWorker(rc: RunContext): Promise<"done" | "yield"> {
     }
     if (p.sub === "verdict") {
       Object.assign(out, await verdictFor(rc, tenantId, acc, startedAt));
-      await rc.ctx.runMutation(internal.filesStore.recordVerifyResult, { tenantId, runId: rc.runId, verdict: out.verdict });
+      const recorded = await rc.ctx.runMutation(internal.filesStore.recordVerifyResult, { tenantId, runId: rc.runId, verdict: out.verdict,
+        ...(acc.generation !== undefined ? { catalogGeneration: acc.generation } : {}) });
+      if (recorded.verdict !== out.verdict) Object.assign(out, { verdict: recorded.verdict, reason: "the catalog changed while verify ran" });
       await next();
     }
   }
@@ -746,6 +762,102 @@ export const verify = internalAction({
   handler: async (ctx, args): Promise<any> => await withLease(ctx, args.runId, verifyWorker, "verify"),
 });
 
+// ---- Reverse run (PR B, D9) -------------------------------------------------
+//
+// Copies a Turso workspace back into Convex while its catalog writes are
+// frozen: after a grace period for in-flight writes, (1) deletes the
+// workspace's Convex rows that Turso no longer has (done first, so rows this
+// run inserts are never swept), (2) patches the Convex rows that Turso has
+// and inserts Turso-created rows with new ids, for files and cloud files,
+// (3) points active quarantine items at the new ids, (4) returns the
+// workspace to dual. A dry run counts only and freezes nothing.
+
+async function reverseWorker(rc: RunContext): Promise<"done" | "yield"> {
+  const p = rc.position;
+  const tenantId: string = rc.run.tenantIds[0];
+  const dryRun: boolean = rc.run.dryRun;
+  const t = rc.totals;
+  for (const key of ["swept", "patched", "unchanged", "inserted", "cloudSwept", "cloudPatched", "cloudUnchanged", "cloudInserted", "remapped", "unmapped"]) t[key] ??= 0;
+  if (p.phase === "grace") {
+    const wait = p.graceUntil - now();
+    if (wait > 0) { rc.delayMs = wait; return "yield"; }
+    Object.assign(p, { phase: "sweep", cursor: null });
+    await save(rc);
+  }
+  const { client } = await tenantClient(rc, tenantId);
+  const tables = { sweep: ["files", "files"], cloudSweep: ["cloudFiles", "cloud_files"] } as const;
+  for (const phase of ["sweep", "cloudSweep"] as const) {
+    while (p.phase === phase) {
+      if (outOfTime(rc)) return "yield";
+      const [table, sqlTable] = tables[phase];
+      const page = await rc.ctx.runQuery(internal.filesStore.reverseConvexPage, { tenantId, table, cursor: p.cursor });
+      const present = new Set<string>();
+      for (let i = 0; i < page.ids.length; i += 200) {
+        const ids = page.ids.slice(i, i + 200);
+        const [found] = await client.execute([{ sql: `SELECT id FROM ${sqlTable} WHERE id IN (${ids.map(() => "?").join(",")})`, args: ids }]);
+        for (const row of found.rows) present.add(String(row.id));
+      }
+      const missing = page.ids.filter((id: string) => !present.has(id));
+      if (missing.length && !dryRun) {
+        const result = await rc.ctx.runMutation(internal.filesStore.reverseDeleteRows, { runId: rc.runId, lease: rc.lease, tenantId, table, ids: missing });
+        if (!result.ok) throw new LostLease();
+      }
+      t[phase === "sweep" ? "swept" : "cloudSwept"] += missing.length;
+      p.cursor = page.isDone ? null : page.continueCursor;
+      if (page.isDone) Object.assign(p, phase === "sweep" ? { phase: "cloudSweep", cursor: null } : { phase: "copy", cursor: "" });
+      await save(rc);
+    }
+  }
+  const copies = { copy: ["files", "files", fileRowFromSql, ""], cloudCopy: ["cloudFiles", "cloud_files", cloudFileRowFromSql, "cloud"] } as const;
+  for (const phase of ["copy", "cloudCopy"] as const) {
+    while (p.phase === phase) {
+      if (outOfTime(rc)) return "yield";
+      const [table, sqlTable, fromSql, prefix] = copies[phase];
+      const [page] = await client.execute([{ sql: `SELECT * FROM ${sqlTable} WHERE id > ? ORDER BY id LIMIT 500`, args: [p.cursor ?? ""] }]);
+      const rows = page.rows.map(raw => (fromSql as (raw: any) => any)(raw));
+      if (rows.length) {
+        const result = await rc.ctx.runMutation(internal.filesStore.reverseApplyRows, { runId: rc.runId, lease: rc.lease, tenantId, table, rows, dryRun });
+        if (!result.ok) throw new LostLease();
+        const key = (name: string) => prefix ? `${prefix}${name[0].toUpperCase()}${name.slice(1)}` : name;
+        t[key("patched")] += result.patched; t[key("unchanged")] += result.unchanged; t[key("inserted")] += result.inserted;
+        p.cursor = String(rows[rows.length - 1].id);
+      }
+      if (rows.length < 500) Object.assign(p, phase === "copy" ? { phase: "cloudCopy", cursor: "" } : { phase: dryRun ? "finish" : "remap", cursor: null });
+      await save(rc);
+    }
+  }
+  if (p.phase === "remap") {
+    const candidates: { itemId: string; ids: string[] }[] = await rc.ctx.runQuery(internal.filesStore.reverseRemapCandidates, { tenantId });
+    const ids = [...new Set(candidates.flatMap(candidate => candidate.ids))];
+    const keys = [];
+    for (let i = 0; i < ids.length; i += 200) {
+      const chunk = ids.slice(i, i + 200);
+      const [found] = await client.execute([{ sql: `SELECT id, drive_id, path FROM files WHERE id IN (${chunk.map(() => "?").join(",")})`, args: chunk }]);
+      for (const row of found.rows) keys.push({ id: String(row.id), driveId: row.drive_id === null ? null : String(row.drive_id), path: String(row.path) });
+    }
+    if (keys.length) {
+      const result = await rc.ctx.runMutation(internal.filesStore.reverseRemap, { runId: rc.runId, lease: rc.lease, tenantId, keys });
+      if (!result.ok) throw new LostLease();
+      t.remapped += result.remapped; t.unmapped += result.unmapped;
+    }
+    Object.assign(p, { phase: "finish" });
+    await save(rc);
+  }
+  if (p.phase === "finish") {
+    rc.report.dryRun = dryRun;
+    if (dryRun) return "done";
+    const finished = await rc.ctx.runMutation(internal.filesStore.finishReverse, { runId: rc.runId, lease: rc.lease, tenantId });
+    if (!finished.ok) throw new Error(`The reverse run cannot finish: ${finished.reason}. Resolve it, then resume the run.`);
+    rc.report.status = "returned_to_dual";
+  }
+  return "done";
+}
+
+export const reverse = internalAction({
+  args: { runId: v.string() },
+  handler: async (ctx, args): Promise<any> => await withLease(ctx, args.runId, reverseWorker, "reverse"),
+});
+
 // ---- Rows-written measurement (dev only) ----------------------------------
 
 const MEASURE_DRIVE = "driveos-measure";
@@ -759,21 +871,88 @@ function measureRow(i: number, patch: Partial<FileRow> = {}): FileRow {
   };
 }
 
+// Builds the v1 (0001: rowid table, TEXT primary key, 5 indexes) and v2 (0002:
+// WITHOUT ROWID, 4 indexes) files DDL under another table name, taken from the
+// embedded migrations so the measurement uses exactly the shipped schema.
+export function measureTableStatements(table: "measure_v1" | "measure_v2"): string[] {
+  const version = table === "measure_v1" ? 1 : 2;
+  const migration = MIGRATIONS.find(m => m.version === version)!;
+  const create = migration.statements.find(sql => /^CREATE TABLE (IF NOT EXISTS )?files(_v2)? \(/.test(sql))!;
+  const indexes = migration.statements.filter(sql => /^CREATE (UNIQUE )?INDEX (IF NOT EXISTS )?files_\w+ ON files\(/.test(sql));
+  return [
+    create.replace(/^CREATE TABLE (IF NOT EXISTS )?files(_v2)? \(/, `CREATE TABLE ${table} (`),
+    ...indexes.map(sql => sql.replace(/INDEX (IF NOT EXISTS )?files_(\w+) ON files\(/, `INDEX ${table}_$2 ON ${table}(`)),
+  ];
+}
+
+async function schemaCompare(client: PipelineClient, count: number) {
+  const tables = ["measure_v1", "measure_v2"] as const;
+  const drop = tables.map(table => ({ sql: `DROP TABLE IF EXISTS ${table}` }));
+  await client.execute(drop);
+  const out: Record<string, any> = {};
+  try {
+    for (const table of tables) {
+      await client.execute(measureTableStatements(table).map(sql => ({ sql })));
+      const columns = FILE_COLUMNS.join(",");
+      const rows = Array.from({ length: count }, (_, i) => measureRow(i, { syncedAt: 1 }));
+      const ids = rows.map(row => row.id);
+      const byIds = (sql: string, args: (string | number | null)[] = []) => {
+        const stmts = [];
+        for (let i = 0; i < ids.length; i += 200) {
+          const chunk = ids.slice(i, i + 200);
+          stmts.push({ sql: `${sql} WHERE id IN (${chunk.map(() => "?").join(",")})`, args: [...args, ...chunk] });
+        }
+        return stmts;
+      };
+      const insert = upsertFileRowsStatements(rows).map(stmt => ({ ...stmt, sql: stmt.sql.replace(/^INSERT INTO files /, `INSERT INTO ${table} `)
+        .replace(/ON CONFLICT\(id\)[\s\S]*$/, "") }));
+      // The PR A upsert fence on an unchanged row: must write nothing.
+      const resave = upsertFileRowsStatements(rows.map(row => ({ ...row, syncedAt: 2 }))).map(stmt => ({ ...stmt,
+        sql: stmt.sql.replace(/^INSERT INTO files /, `INSERT INTO ${table} `).replace(/\bfiles\./g, `${table}.`) }));
+      // Order matters: the unchanged re-save runs while rows still equal the inserted ones.
+      const steps: [string, { sql: string; args?: any[] }[]][] = [
+        ["insert", insert],
+        ["resaveUnchanged", resave],
+        ["hashChange", byIds(`UPDATE ${table} SET full_hash = 'mf' || id, observation_revision = observation_revision + 1`)],
+        ["softDelete", byIds(`UPDATE ${table} SET deleted_at = ?, observation_revision = observation_revision + 1`, [1_700_000_100_000])],
+      ];
+      const result: Record<string, any> = { columns: columns.split(",").length, indexes: measureTableStatements(table).length - 1 };
+      for (const [name, statements] of steps) {
+        const results = await client.execute(statements);
+        const rowsWritten = results.reduce((n, r) => n + (r.rowsWritten ?? 0), 0);
+        result[name] = { statements: statements.length, affected: results.reduce((n, r) => n + r.affectedRowCount, 0), rowsWritten,
+          perRow: Math.round((rowsWritten / count) * 100) / 100 };
+      }
+      out[table] = result;
+    }
+  } finally {
+    await client.execute(drop);
+  }
+  return out;
+}
+
 // One scenario per call (an action may run 10 minutes). The e2e driver runs
 // cleanup, insert, reupsert, update, delete, cleanup in order and reads the
-// Turso usage API before and after each.
+// Turso usage API before and after each. "schema-compare" creates the v1 and
+// v2 files schemas as measure_v1 / measure_v2, writes the same rows to both,
+// reports rows written per statement kind, and drops both tables.
 export const measureWrites = internalAction({
-  args: { tenantId: v.string(), scenario: v.union(v.literal("insert"), v.literal("reupsert"), v.literal("update"), v.literal("delete"), v.literal("cleanup"), v.literal("usage")),
+  args: { tenantId: v.string(), scenario: v.union(v.literal("insert"), v.literal("reupsert"), v.literal("update"), v.literal("delete"), v.literal("cleanup"), v.literal("usage"),
+    v.literal("schema-compare")),
     rows: v.optional(v.number()) },
   handler: async (ctx, args): Promise<any> => {
     const config = requireConfig();
     if ((process.env.CONVEX_CLOUD_URL ?? "").includes("determined-anaconda-827")) throw new Error("measureWrites is dev-only.");
     const db: any = await ctx.runQuery(internal.filesStore.tenantDatabase, { tenantId: args.tenantId });
-    if (!db?.ready || !db.hostname) throw new Error("The workspace database is not ready.");
+    if (!db?.hostname || (args.scenario !== "schema-compare" && !db?.ready)) throw new Error("The workspace database is not ready.");
     const count = Math.min(5000, Math.max(1, Math.floor(args.rows ?? 1000)));
     const usage = async (): Promise<{ rowsRead: number; rowsWritten: number; storageBytes: number }> => await platformFor(config).usage(db.dbName);
     if (args.scenario === "usage") return { usage: await usage() };
     const { client, token } = await databaseClient(config, { dbName: db.dbName, hostname: db.hostname });
+    if (args.scenario === "schema-compare") {
+      try { return { scenario: args.scenario, rows: count, ...(await schemaCompare(client, count)) }; }
+      catch (error) { throw new Error(safeError(error, [config.apiToken, token])); }
+    }
     try {
       let statements;
       if (args.scenario === "cleanup") statements = [{ sql: "DELETE FROM files WHERE drive_id = ?", args: [MEASURE_DRIVE] }];

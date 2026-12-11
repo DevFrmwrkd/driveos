@@ -29,9 +29,10 @@ export async function appliedMigrations(client: PipelineClient, migrations: File
 }
 
 /**
- * Applies every pending migration in order. A version is recorded only after
- * all of its statements succeeded; statements are re-runnable, so a retry after
- * a partial failure is safe.
+ * Applies every pending migration in order. Either every statement can be
+ * re-run (the version is recorded only after all of them succeeded, so a retry
+ * after a partial failure is safe), or the migration is marked transactional
+ * and its statements run in one transaction together with the version row.
  */
 export async function applyMigrations(client: PipelineClient, now: number, migrations: FilesStoreMigration[] = MIGRATIONS):
   Promise<{ applied: number[]; version: number }> {
@@ -39,11 +40,16 @@ export async function applyMigrations(client: PipelineClient, now: number, migra
   const applied: number[] = [];
   for (const migration of [...migrations].sort((a, b) => a.version - b.version)) {
     if (done.has(migration.version)) continue;
-    await client.execute(migration.statements.map(sql => ({ sql })));
-    await client.execute([{
+    const record = {
       sql: "INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
       args: [migration.version, migration.name, migration.checksum, Math.floor(now)],
-    }]);
+    };
+    if (migration.transactional) {
+      await client.executeTransaction([...migration.statements.map(sql => ({ sql })), record]);
+    } else {
+      await client.execute(migration.statements.map(sql => ({ sql })));
+      await client.execute([record]);
+    }
     done.set(migration.version, migration.checksum);
     applied.push(migration.version);
   }

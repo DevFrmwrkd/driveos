@@ -3,8 +3,11 @@ import { httpAction } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { auth } from "./auth";
 import { hashToken } from "./agentAuth";
+import { scopedAgentArgs } from "./agentArgs";
 import { MAX_CATALOG_RECEIPTS } from "./catalogObservations";
 import { filesMirrorProtocol, filesMirrorStatus, filesStoreCredentials } from "./filesStoreHttp";
+import { tursoCatalogReceipts, tursoReportMissingFiles, tursoUploadBatch } from "./catalogWrites";
+import { tursoSnapshot } from "./fileCatalog";
 
 const http = httpRouter();
 
@@ -82,7 +85,9 @@ function post(path: string, handler: (ctx: any, body: any, machine: any, request
 
 // Every agent write/read is stamped/scoped with the authenticated machine's
 // tenantId, so a token for one workspace can never touch another's data.
-const scoped = (body: any, machine: any) => ({ ...body, tenantId: machine.tenantId });
+// Server-only arguments (Turso file snapshots, the mirror protocol) are
+// dropped from the body; routes add them from their own reads and headers.
+const scoped = (body: any, machine: any) => scopedAgentArgs(body, machine);
 
 // Read-only identity for a local desktop handoff. Ignore caller-supplied IDs:
 // the bearer token is the only authority for this machine and workspace.
@@ -171,14 +176,21 @@ post("uploadBatch", async (ctx, body, machine, request) => {
       { status: 429, headers: { "Content-Type": "application/json", "Retry-After": String(Math.ceil((budget.retryAfter || 60_000) / 1000)) } }
     );
   }
-  return await ctx.runMutation(internal.files.uploadBatch, { ...scoped(body, machine), machineId: machine.machineId,
+  const result = await ctx.runMutation(internal.files.uploadBatch, { ...scoped(body, machine), machineId: machine.machineId,
     ...(mirror.protocol ? { filesMirrorProtocol: mirror.protocol } : {}) });
+  // A workspace on Turso: the arguments passed validation above; write there.
+  if (result?.redirect === "turso") return await tursoUploadBatch(ctx, { scanSessionId: body.scanSessionId, machineId: machine.machineId,
+    driveId: body.driveId, tenantId: machine.tenantId, catalogReceiptProtocol: body.catalogReceiptProtocol, files: body.files });
+  return result;
 });
 
 post("getCatalogReceipts", async (ctx, body, machine) => {
   if (!Array.isArray(body?.files) || body.files.length < 1 || body.files.length > MAX_CATALOG_RECEIPTS)
     return json({ error: "getCatalogReceipts requires between 1 and 100 files." }, 400);
-  return await ctx.runQuery(internal.files.getCatalogReceipts, { ...scoped(body, machine), machineId: machine.machineId });
+  const result = await ctx.runQuery(internal.files.getCatalogReceipts, { ...scoped(body, machine), machineId: machine.machineId });
+  if (result?.redirect === "turso") return await tursoCatalogReceipts(ctx, { scanSessionId: body.scanSessionId, machineId: machine.machineId,
+    driveId: body.driveId, tenantId: machine.tenantId, files: body.files });
+  return result;
 });
 
 post("reportMissingFiles", async (ctx, body, machine, request) => {
@@ -186,8 +198,11 @@ post("reportMissingFiles", async (ctx, body, machine, request) => {
     return json({ error: "reportMissingFiles requires between 1 and 100 files." }, 400);
   const mirror = filesMirrorProtocol(request);
   if (mirror.error) return mirror.error;
-  return await ctx.runMutation(internal.files.reportMissingFiles, { ...scoped(body, machine), machineId: machine.machineId,
+  const result = await ctx.runMutation(internal.files.reportMissingFiles, { ...scoped(body, machine), machineId: machine.machineId,
     ...(mirror.protocol ? { filesMirrorProtocol: mirror.protocol } : {}) });
+  if (result?.redirect === "turso") return await tursoReportMissingFiles(ctx, { scanSessionId: body.scanSessionId, machineId: machine.machineId,
+    driveId: body.driveId, tenantId: machine.tenantId, files: body.files });
+  return result;
 });
 
 // Short-lived credentials for this machine's own workspace database (Turso).
@@ -202,17 +217,29 @@ post("createManifest", async (ctx, body, machine) => {
   return { success: true, manifestId };
 });
 
+// A workspace on Turso answers { needFiles } first (before writing anything);
+// the route reads those rows from Turso and calls again with that copy.
 post("pollPendingJobs", async (ctx, body, machine) => {
-  return await ctx.runMutation(internal.cleanup.pollPendingJobs, { ...scoped(body, machine), machineId: machine.machineId });
+  const args = { ...scoped(body, machine), machineId: machine.machineId };
+  const result = await ctx.runMutation(internal.cleanup.pollPendingJobs, args);
+  if (result && !Array.isArray(result) && Array.isArray(result.needFiles))
+    return await ctx.runMutation(internal.cleanup.pollPendingJobs, { ...args, fileSnapshot: await tursoSnapshot(ctx, machine.tenantId, result.needFiles) });
+  return result;
 });
 
 post("getJob", async (ctx, body, machine) => {
-  const job = await ctx.runQuery(internal.cleanup.getJob, { ...scoped(body, machine), machineId: machine.machineId });
+  const args = { ...scoped(body, machine), machineId: machine.machineId };
+  let job = await ctx.runQuery(internal.cleanup.getJob, args);
+  if (job && Array.isArray(job.needFiles))
+    job = await ctx.runQuery(internal.cleanup.getJob, { ...args, fileSnapshot: await tursoSnapshot(ctx, machine.tenantId, job.needFiles) });
   return { success: true, job };
 });
 
 post("updateJobStatus", async (ctx, body, machine) => {
-  const result = await ctx.runMutation(internal.cleanup.updateJobStatus, { ...scoped(body, machine), machineId: machine.machineId });
+  const args = { ...scoped(body, machine), machineId: machine.machineId };
+  let result = await ctx.runMutation(internal.cleanup.updateJobStatus, args);
+  if (result && Array.isArray(result.needFiles))
+    result = await ctx.runMutation(internal.cleanup.updateJobStatus, { ...args, fileSnapshot: await tursoSnapshot(ctx, machine.tenantId, result.needFiles) });
   return { success: true, ...result };
 });
 

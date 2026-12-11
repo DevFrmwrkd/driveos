@@ -51,6 +51,8 @@ test("a dry run reads Convex only and reports counts per workspace", async t => 
   try { status = await s.run("backfill", { dryRun: true }); } finally { restore(); }
   assert.equal(status.status, "completed");
   assert.equal(s.turso.databases.size, 0, "no databases are created");
+  assert.deepEqual(s.turso.calls, [], "a dry run makes no Platform API or database call");
+  assert.deepEqual(s.store.rows("filesStoreRuns").map(run => run.kind), ["backfill"], "it writes only its own run record");
   assert.equal(s.store.rows("filesStoreDatabases").length, 0);
   const alpha = status.report.tenants[s.catalog.alpha.tenant._id];
   assert.deepEqual({ rows: alpha.rows, active: alpha.active, deleted: alpha.deleted, drives: alpha.drives, legacyRouted: alpha.legacyRouted },
@@ -219,4 +221,28 @@ test("verify is INCONCLUSIVE when the mismatched drive had activity after verify
   const verify = await s.run("verify");
   assert.equal(verify.report.verdict, "INCONCLUSIVE", JSON.stringify(verify.report.tenants[tenant._id]));
   assert.equal(verify.report.tenants[s.catalog.beta.tenant._id].verdict, "PASS");
+});
+
+test("measureWrites schema-compare builds the shipped v1 and v2 schemas side by side, reports each step and drops both tables", async t => {
+  const s = setup();
+  t.after(s.done);
+  assert.equal((await s.run("backfill")).status, "completed");
+  const tenantId = s.catalog.alpha.tenant._id;
+  const before = s.turso.query(s.dbName("alpha"), "SELECT * FROM files ORDER BY id");
+  const jobs = s.m("filesStoreJobs");
+  assert.deepEqual(jobs.measureTableStatements("measure_v1").map(sql => sql.split("(")[0].trim()), [
+    "CREATE TABLE measure_v1", "CREATE UNIQUE INDEX measure_v1_drive_path ON measure_v1", "CREATE INDEX measure_v1_full_hash ON measure_v1",
+    "CREATE INDEX measure_v1_quick_hash_size ON measure_v1", "CREATE INDEX measure_v1_project ON measure_v1",
+    "CREATE INDEX measure_v1_classification ON measure_v1"]);
+  assert.match(jobs.measureTableStatements("measure_v2")[0], /WITHOUT ROWID$/);
+  const result = await jobs.measureWrites.handler(s.ctx, { tenantId, scenario: "schema-compare", rows: 40 });
+  for (const table of ["measure_v1", "measure_v2"]) {
+    assert.equal(result[table].indexes, table === "measure_v1" ? 5 : 4);
+    assert.deepEqual(["insert", "resaveUnchanged", "hashChange", "softDelete"].map(step => result[table][step].affected), [40, 0, 40, 40], table);
+    assert.equal(result[table].resaveUnchanged.rowsWritten, 0, "an unchanged re-save writes nothing");
+  }
+  assert.deepEqual(s.turso.query(s.dbName("alpha"), "SELECT name FROM sqlite_master WHERE name LIKE 'measure%'"), [], "both tables are dropped");
+  assert.deepEqual(s.turso.query(s.dbName("alpha"), "SELECT * FROM files ORDER BY id"), before, "the files table is untouched");
+  const restore = withEnv({ CONVEX_CLOUD_URL: "https://determined-anaconda-827.convex.cloud" });
+  try { await assert.rejects(jobs.measureWrites.handler(s.ctx, { tenantId, scenario: "schema-compare" }), /dev-only/); } finally { restore(); }
 });

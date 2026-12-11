@@ -1,7 +1,9 @@
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import { mutation, query } from "./_generated/server";
 import { requireMember, inTenant } from "./access";
-import { markFilesMirrorDirty } from "./filesBackend";
+import { markFilesMirrorDirty, tenantFilesMode } from "./filesBackend";
+import { CATALOG_PAUSED_MESSAGE, catalogFrozen, enqueueCatalogChange } from "./catalogOutboxQueue";
+import { newCatalogId } from "../packages/shared/src/filesStore/catalog";
 
 export const listConnections = query({
   args: {},
@@ -18,6 +20,8 @@ export const listFiles = query({
   args: { projectId: v.optional(v.string()) },
   handler: async (ctx, args) => {
     const { tenantId } = await requireMember(ctx);
+    // A workspace on Turso: never stale rows (filesRead.cloudFiles replaces this).
+    if (await tenantFilesMode(ctx, tenantId) === "turso") return [];
     if (args.projectId) {
       return await ctx.db
         .query("cloudFiles")
@@ -108,8 +112,21 @@ export const uploadCloudFileBatch = mutation({
     if (!connection) return { success: false };
 
     const timestamp = Date.now();
+    const turso = await tenantFilesMode(ctx, tenantId) === "turso";
+    if (turso && await catalogFrozen(ctx, tenantId)) throw new ConvexError(CATALOG_PAUSED_MESSAGE);
 
-    for (const f of args.files) {
+    // A workspace on Turso: the outbox upserts by (provider, providerFileId),
+    // updating the same fields the Convex patch below updates. The id is used
+    // only for a new row.
+    if (turso) for (let i = 0; i < args.files.length; i += 200) {
+      await enqueueCatalogChange(ctx, tenantId, "cloudUpsert", { rows: args.files.slice(i, i + 200).map(f => ({
+        id: newCatalogId(), provider: "google_drive", providerFileId: f.providerFileId, cloudConnectionId: args.connectionId,
+        name: f.name, path: f.path, parentId: f.parentId, sizeBytes: f.sizeBytes, mimeType: f.mimeType, md5Checksum: f.md5Checksum ?? null,
+        modifiedTime: f.modifiedTime, trashed: false, projectId: f.projectId ?? null, classification: f.classification, metadata: null, syncedAt: timestamp,
+      })) });
+    }
+
+    for (const f of turso ? [] : args.files) {
       const existing = await ctx.db
         .query("cloudFiles")
         .withIndex("by_tenant", (q) => q.eq("tenantId", tenantId))
@@ -151,7 +168,7 @@ export const uploadCloudFileBatch = mutation({
     await ctx.db.patch(connectionIdObj, {
       lastSyncAt: timestamp,
     });
-    if (args.files.length) await markFilesMirrorDirty(ctx, tenantId, "cloud_upload");
+    if (args.files.length && !turso) await markFilesMirrorDirty(ctx, tenantId, "cloud_upload");
 
     await ctx.db.insert("auditLogs", {
       tenantId,

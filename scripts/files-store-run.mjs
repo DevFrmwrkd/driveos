@@ -1,18 +1,28 @@
 #!/usr/bin/env node
-// Starts and follows Turso file-store backfill and verify runs.
+// Starts and follows Turso file-store runs.
 //
 //   node scripts/files-store-run.mjs status
 //   node scripts/files-store-run.mjs backfill [--dry-run] [--tenants a,b] [--skip c,d] [--page-size n] [--write-factor f]
 //   node scripts/files-store-run.mjs verify [--tenants a,b] [--skip c,d]
 //   node scripts/files-store-run.mjs resume --run <runId>
 //   node scripts/files-store-run.mjs cancel --run <runId>
+//   node scripts/files-store-run.mjs cutover --tenants <id> --confirm <deployment>:<tenantId>
+//   node scripts/files-store-run.mjs reverse --tenants <id> --confirm <deployment>:<tenantId> [--dry-run]
 //
-// Exit codes: 0 PASS / completed, 1 FAIL / completed with issues,
+// Every command also takes --deployment <type:name> (e.g. prod:determined-anaconda-827;
+// "prod" adds --prod to every convex run) and refuses when the backend's own
+// filesStore:deploymentIdentity names another deployment.
+//
+// Guard (PR B): on dev deployments and loopback backends every command works.
+// On any other deployment only `status` and `backfill --dry-run` run, unless
+// the command also passes --allow-write <type:name> naming that deployment.
+// A dry run reads Convex only: no Platform API call, no registry row, only its
+// own run record. It reads every Convex file row once.
+//
+// Exit codes: 0 PASS / completed, 1 FAIL / completed with issues / refused,
 // 2 INCONCLUSIVE, 3 precondition or error.
 //
-// PR A guard: refuses any deployment other than dev nautical-giraffe-891 or a
-// loopback self-hosted backend. Prints ids and counts only, never file paths,
-// tokens or environment values.
+// Prints ids and counts only, never file paths, tokens or environment values.
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -45,7 +55,7 @@ function parseArgs(argv) {
   for (let i = 0; i < rest.length; i++) {
     const key = rest[i];
     if (key === "--dry-run") options.dryRun = true;
-    else if (["--tenants", "--skip", "--run", "--page-size", "--write-factor", "--env-file"].includes(key)) options[key.slice(2)] = rest[++i];
+    else if (["--tenants", "--skip", "--run", "--page-size", "--write-factor", "--env-file", "--confirm", "--deployment", "--allow-write"].includes(key)) options[key.slice(2)] = rest[++i];
     else throw new Error(`Unknown option ${key}`);
   }
   return { command, options };
@@ -53,7 +63,7 @@ function parseArgs(argv) {
 
 function convexRun(fn, args, options) {
   const cli = path.join(root, "node_modules/convex/bin/main.js");
-  const argv = [cli, "run", fn, JSON.stringify(args), ...(options["env-file"] ? ["--env-file", options["env-file"]] : [])];
+  const argv = [cli, "run", fn, JSON.stringify(args), ...(options.prod ? ["--prod"] : []), ...(options["env-file"] ? ["--env-file", options["env-file"]] : [])];
   const result = spawnSync(process.execPath, argv, { cwd: root, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
   if (result.status !== 0) throw new Error(`convex run ${fn} failed: ${(result.stderr || result.stdout || "").trim().split(/\r?\n/).slice(-3).join(" ")}`);
   const text = result.stdout.trim();
@@ -110,18 +120,56 @@ async function follow(runId, options) {
 function exitFor(status) {
   if (status.status !== "completed") { console.log(`Run ${status.status}: ${status.error ?? ""}`); return 3; }
   if (status.kind === "verify") return { PASS: 0, FAIL: 1, INCONCLUSIVE: 2 }[status.report?.verdict] ?? 3;
+  if (status.kind === "reverse") return 0;
   const reports = Object.values(status.report?.tenants ?? {});
   return reports.some(r => r.status === "failed" || r.status === "completed_with_issues" || r.needsAnotherPass) ? 1 : 0;
 }
 
+const READ_ONLY = (command, options) => command === "status" || (command === "backfill" && Boolean(options.dryRun));
+
+/**
+ * Which deployment this invocation targets and whether the command may run
+ * there. Pure, so the guard is unit-tested without a backend.
+ */
+export function planDeployment(command, options, env = process.env, cwd = root) {
+  const resolved = resolveDeployment(env, cwd);
+  let target;
+  if (options.deployment !== undefined) {
+    const match = /^([a-z]+):([a-z0-9-]+)$/.exec(options.deployment);
+    if (!match) return { ok: false, error: "--deployment must look like <type>:<name>, e.g. prod:determined-anaconda-827." };
+    if (resolved.kind === "self-hosted") return { ok: false, error: "--deployment names a cloud deployment, but a self-hosted backend is configured." };
+    target = { type: match[1], name: match[2], label: options.deployment };
+    if (target.type !== "prod" && resolved.label !== target.label)
+      return { ok: false, error: `--deployment ${target.label} does not match the configured deployment ${resolved.label}.` };
+  } else if (resolved.kind === "self-hosted") {
+    if (!resolved.allowed) return { ok: false, error: `Refusing ${resolved.label}: only loopback self-hosted backends are allowed.` };
+    target = { type: "local", name: null, label: resolved.label };
+  } else {
+    const [type, name] = resolved.label.split(":");
+    if (!type || !name) return { ok: false, error: "No deployment configured. Pass --deployment <type:name> or set CONVEX_DEPLOYMENT." };
+    target = { type, name, label: resolved.label };
+  }
+  const unrestricted = target.type === "local" || target.type === "dev";
+  if (!unrestricted && !READ_ONLY(command, options) && options["allow-write"] !== target.label)
+    return { ok: false, error: `Refusing ${command} on ${target.label}: only status and backfill --dry-run run there without --allow-write ${target.label}.` };
+  return { ok: true, target, prod: target.type === "prod" };
+}
+
 async function main() {
   const { command, options } = parseArgs(process.argv.slice(2));
-  const deployment = resolveDeployment(options["env-file"] ? { ...process.env, ...readEnvFile(options["env-file"]) } : process.env);
-  if (!deployment.allowed) {
-    console.error(`Refusing deployment ${deployment.label}: PR A runs only on ${ALLOWED_DEPLOYMENT} or a loopback backend.`);
-    return 3;
+  const env = options["env-file"] ? { ...process.env, ...readEnvFile(options["env-file"]) } : process.env;
+  const plan = planDeployment(command, options, env);
+  if (!plan.ok) { console.error(plan.error); return 3; }
+  if (plan.prod) options.prod = true;
+  if (plan.target.type !== "local") {
+    // The backend names itself (from its CONVEX_CLOUD_URL); a mismatch means
+    // the CLI would talk to another deployment than the one named here.
+    let identity;
+    try { identity = convexRun("filesStore:deploymentIdentity", {}, options); }
+    catch { console.error("This deployment has no filesStore:deploymentIdentity. Deploy the PR A + B functions first."); return 3; }
+    if (identity?.name !== plan.target.name) { console.error(`Refusing: the backend reports deployment ${identity?.name ?? "?"}, not ${plan.target.name}.`); return 3; }
   }
-  console.log(`Deployment: ${deployment.label}`);
+  console.log(`Deployment: ${plan.target.label}`);
   if (command === "status") { console.log(JSON.stringify(convexRun("filesStore:status", {}, options), null, 2)); return 0; }
   let runId;
   if (command === "backfill") {
@@ -135,13 +183,47 @@ async function main() {
     runId = options.run; console.log(JSON.stringify(convexRun("filesStore:resumeRun", { runId }, options)));
   } else if (command === "cancel") {
     console.log(JSON.stringify(convexRun("filesStore:cancelRun", { runId: options.run }, options))); return 0;
+  } else if (command === "cutover") {
+    // Moves ONE workspace's file rows to Turso. Refuses unless every check in
+    // RUNBOOK.md passes; prints each failing check. The only way back is the
+    // reverse run.
+    const tenants = list(options.tenants) ?? [];
+    if (tenants.length !== 1 || !options.confirm) {
+      console.error("Usage: node scripts/files-store-run.mjs cutover --tenants <id> --confirm <deployment>:<tenantId>");
+      return 3;
+    }
+    const result = convexRun("filesStore:cutover", { tenantId: tenants[0], confirm: options.confirm }, options);
+    if (!result?.ok) {
+      console.log("Switch refused:");
+      for (const failure of result?.failures ?? ["unknown"]) console.log(`  check ${failure}`);
+      return 1;
+    }
+    console.log(`Workspace ${tenants[0]} is now on Turso (analysis ${result.analysisQueued ? "queued" : "follows the run in flight"}).`);
+    return 0;
+  } else if (command === "reverse") {
+    // Copies a Turso workspace back to Convex and returns it to dual (RUNBOOK.md).
+    const tenants = list(options.tenants) ?? [];
+    if (tenants.length !== 1 || !options.confirm) {
+      console.error("Usage: node scripts/files-store-run.mjs reverse --tenants <id> --confirm <deployment>:<tenantId> [--dry-run]");
+      return 3;
+    }
+    const started = convexRun("filesStore:startReverse", { tenantId: tenants[0], confirm: options.confirm, dryRun: Boolean(options.dryRun) }, options);
+    if (!started?.ok) {
+      console.log("Reverse run refused:");
+      for (const failure of started?.failures ?? ["unknown"]) console.log(`  ${failure}`);
+      return 1;
+    }
+    runId = started.runId;
+    if (!options.dryRun) console.log(`Catalog writes for ${tenants[0]} are paused; copying starts in ${Math.round(started.graceMs / 1000)} s.`);
   } else {
-    console.error("Usage: node scripts/files-store-run.mjs <status|backfill|verify|resume|cancel> [options]");
+    console.error("Usage: node scripts/files-store-run.mjs <status|backfill|verify|resume|cancel|cutover|reverse> [options]");
     return 3;
   }
   console.log(`Run ${runId} started.`);
   const status = await follow(runId, options);
-  if (status.kind === "backfill") printBackfill(status); else printVerify(status);
+  if (status.kind === "backfill") printBackfill(status);
+  else if (status.kind === "reverse") console.log("Reverse:", JSON.stringify({ dryRun: status.dryRun, ...status.totals, status: status.report?.status ?? null }));
+  else printVerify(status);
   return exitFor(status);
 }
 

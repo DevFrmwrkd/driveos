@@ -1,10 +1,17 @@
 import { ConvexError, v } from "convex/values";
 import { internalMutation, internalQuery } from "./_generated/server";
 import { internal } from "./_generated/api";
-import { filesBackend, markFilesMirrorDirty } from "./filesBackend";
+import { filesBackend, isTursoPrimary, markFilesMirrorDirty, tenantFilesMode } from "./filesBackend";
 import { filesStoreConfig } from "./filesStoreConfig";
 import { toCloudFileRow, toFileRow } from "./filesStoreRows";
-import { catalogAnalysisIsCurrent } from "./catalogAnalysis";
+import { analysisStateForTenant, catalogAnalysisIsCurrent, catalogGeneration } from "./catalogAnalysis";
+import { deleteTenantTokens, tokenKeyStatus } from "./filesStoreTokens";
+import { DRIVE_IDENTITY_VERSION } from "./drives";
+import { requestCatalogEngineAnalysis } from "./scans";
+import { bumpCatalogVersion } from "./catalogOutboxQueue";
+import { jsonToConvex } from "convex/values";
+import { differingFields, validateCloudFileRow, validateFileRow, type CloudFileRow, type FileRow } from "../packages/shared/src/filesStore/rows";
+import { isCatalogId } from "../packages/shared/src/filesStore/catalog";
 import { LATEST_SCHEMA_VERSION } from "../packages/shared/src/filesStore/migrations.generated";
 import { tenantDatabaseName } from "../packages/shared/src/filesStore/platform";
 
@@ -62,6 +69,9 @@ export const credentialScope = internalQuery({
     const machine = id ? await ctx.db.get(id) : null;
     if (!machine || !args.tenantId || machine.tenantId !== args.tenantId || !machine.authTokenHash || machine.authTokenHash !== args.tokenHash)
       return { ok: false as const };
+    // D2: in "turso" mode only Convex server code writes to Turso. Agents get
+    // no token; agents up to 1.2.6 treat backend_convex as "do not mirror".
+    if (await tenantFilesMode(ctx, args.tenantId) === "turso") return { ok: true as const, mode: "convex" as const, writer: "server" as const };
     const mode = filesBackend();
     if (mode.effective === "convex") return { ok: true as const, mode: "convex" as const };
     const config = filesStoreConfig();
@@ -149,6 +159,7 @@ export const tenantDatabase = internalQuery({
     return row ? {
       tenantId: row.tenantId, dbName: row.dbName, hostname: row.hostname ?? null, status: row.status, schemaVersion: row.schemaVersion,
       ready: isReady(row), mirrorDirtySince: row.mirrorDirtySince ?? null, backfillInProgressRunId: row.backfillInProgressRunId ?? null,
+      primary: row.primary ?? null, writeFreeze: row.writeFreeze ?? null,
     } : null;
   },
 });
@@ -173,29 +184,170 @@ export const status = internalQuery({
     const config = filesStoreConfig();
     const rows = await ctx.db.query("filesStoreDatabases").collect();
     const runs = [];
-    for (const kind of ["backfill", "verify"] as const) for (const status of ["running", "completed", "failed"] as const) {
+    for (const kind of ["backfill", "verify", "reverse"] as const) for (const status of ["running", "completed", "failed"] as const) {
       const run = await ctx.db.query("filesStoreRuns").withIndex("by_kind_status", q => q.eq("kind", kind).eq("status", status)).order("desc").first();
       if (run) runs.push({ runId: run._id, kind, status, dryRun: run.dryRun, startedAt: run.startedAt, completedAt: run.completedAt ?? null });
     }
+    const outbox = [];
+    for (const row of rows) if (isTursoPrimary(row)) {
+      const pending = await ctx.db.query("catalogOutbox").withIndex("by_tenant_created", q => q.eq("tenantId", row.tenantId)).take(101);
+      outbox.push({ tenantId: row.tenantId, pending: Math.min(pending.length, 100), more: pending.length > 100,
+        stuck: pending.filter(entry => entry.stuckAt !== undefined).length });
+    }
     return {
       backend, configured: config.ok, problems: config.ok ? [] : config.problems, latestSchemaVersion: LATEST_SCHEMA_VERSION,
+      tokenKey: tokenKeyStatus(),
       databases: rows.map(row => ({
         tenantId: row.tenantId, dbName: row.dbName, status: row.status, schemaVersion: row.schemaVersion, hasHostname: Boolean(row.hostname),
         needsBackfill: needsBackfill(row), mirrorDirtySince: row.mirrorDirtySince ?? null, mirrorDirtyReason: row.mirrorDirtyReason ?? null,
         lastBackfillCompletedAt: row.lastBackfillCompletedAt ?? null, lastVerify: row.lastVerify ?? null, lastError: row.lastError ?? null,
+        primary: row.primary ?? null, cutoverAt: row.cutoverAt ?? null, writeFreeze: row.writeFreeze ?? null,
       })),
+      outbox,
       runs,
     };
   },
 });
 
+// ---- Switching a workspace to Turso (PR B, D1) --------------------------
+
+/** First agent release that always sends catalogReceiptProtocol 1 with a driveId (a793d89, desktop-v1.2.2). */
+export const MIN_TURSO_AGENT_VERSION = "1.2.2";
+const CUTOVER_VERIFY_MAX_AGE_MS = 30 * 60_000;
+const ACTIVE_MACHINE_WINDOW_MS = 30 * 24 * 60 * 60_000;
+const MAX_CUTOVER_SCAN = 20_000;
+const ACTIVE_QUARANTINE_STATUSES = new Set(["quarantined", "pending_restore", "pending_purge"]);
+
+/** This deployment's name from CONVEX_CLOUD_URL (nothing secret): "nautical-giraffe-891", or host:port for a self-hosted backend. */
+export function deploymentName(env: Record<string, string | undefined> = process.env): string {
+  try {
+    const host = new URL(env.CONVEX_CLOUD_URL ?? "").host;
+    return /^([a-z0-9-]+)\.convex\.cloud$/.exec(host)?.[1] ?? host;
+  } catch { return ""; }
+}
+
+export const deploymentIdentity = internalQuery({
+  args: {},
+  handler: async () => {
+    const name = deploymentName();
+    let host = "";
+    try { host = new URL(process.env.CONVEX_CLOUD_URL ?? "").hostname; } catch { /* missing */ }
+    return { name, kind: host.endsWith(".convex.cloud") ? "cloud" : ["127.0.0.1", "localhost", "[::1]", "::1"].includes(host) ? "local" : "other" };
+  },
+});
+
+export function agentVersionAtLeast(version: unknown, minimum: string): boolean {
+  const parse = (text: unknown) => typeof text === "string" && /^\d+\.\d+\.\d+/.test(text) ? text.split(/[.-]/).slice(0, 3).map(Number) : null;
+  const a = parse(version), b = parse(minimum)!;
+  if (!a) return false;
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] > b[i];
+  return true;
+}
+
+export async function runningRunFor(ctx: any, tenantId: string, kinds: ("backfill" | "verify" | "reverse")[]) {
+  for (const kind of kinds) {
+    const runs = await ctx.db.query("filesStoreRuns").withIndex("by_kind_status", (q: any) => q.eq("kind", kind).eq("status", "running")).take(20);
+    const run = runs.find((candidate: any) => candidate.tenantIds.includes(tenantId));
+    if (run) return run;
+  }
+  return null;
+}
+
+/** Every failed switch check, numbered as in RUNBOOK.md. Empty means the switch may run. */
+export async function cutoverFailures(ctx: any, tenantId: string, confirm: string): Promise<string[]> {
+  const failures: string[] = [];
+  const now = Date.now();
+  // 1. Configuration.
+  if (!filesBackend().cutoverAllowed) failures.push("1: FILES_BACKEND must be \"turso\".");
+  if (!filesStoreConfig().ok) failures.push("1: the Turso file store is not configured.");
+  const key = tokenKeyStatus();
+  if (key !== "ok") failures.push(`1: FILES_STORE_TOKEN_KEY is ${key} (base64 of 32 random bytes).`);
+  // 2. Database.
+  const row = await registryRow(ctx, tenantId);
+  if (isTursoPrimary(row)) return ["2: this workspace is already on Turso."];
+  if (!isReady(row)) failures.push(`2: the database is not ready at schema v${LATEST_SCHEMA_VERSION} (run filesStoreActions:migrateAll).`);
+  // 3. Copy state.
+  if (row && needsBackfill(row)) failures.push("3: the workspace needs a backfill (marked dirty, never copied, or a backfill is in progress).");
+  const running = await runningRunFor(ctx, tenantId, ["backfill", "verify", "reverse"]);
+  if (running) failures.push(`3: ${running.kind} run ${running._id} is still running for this workspace.`);
+  if (await ctx.db.query("catalogOutbox").withIndex("by_tenant_created", (q: any) => q.eq("tenantId", tenantId)).first())
+    failures.push("3: catalog changes from an earlier Turso period are still waiting in the outbox.");
+  // 4. A fresh verify at the current catalog generation.
+  const generation = catalogGeneration(await analysisStateForTenant(ctx, tenantId));
+  const verify = row?.lastVerify;
+  if (!verify || verify.verdict !== "PASS") failures.push("4: the last verify did not PASS.");
+  else if (verify.at < now - CUTOVER_VERIFY_MAX_AGE_MS) failures.push("4: the last verify is older than 30 minutes.");
+  else if (verify.catalogGeneration !== generation) failures.push("4: the catalog changed since the last verify.");
+  // 5. Cleanup jobs.
+  for (const status of ["approved", "queued", "running"]) {
+    const job = await ctx.db.query("cleanupJobs").withIndex("by_tenant_status", (q: any) => q.eq("tenantId", tenantId).eq("status", status)).first();
+    if (job) { failures.push(`5: cleanup job ${job._id} is ${status}; wait for it to finish.`); break; }
+  }
+  // 6. Quarantine items must name their machine (restores no longer read Convex file rows).
+  const items = await ctx.db.query("quarantineItems").withIndex("by_tenant", (q: any) => q.eq("tenantId", tenantId)).take(MAX_CUTOVER_SCAN + 1);
+  if (items.length > MAX_CUTOVER_SCAN) failures.push("6: too many quarantine items to check in one transaction.");
+  else {
+    const missing = items.filter((item: any) => ACTIVE_QUARANTINE_STATUSES.has(item.status) && !item.machineId).length;
+    if (missing) failures.push(`6: ${missing} active quarantine item(s) have no machineId; run cleanup:backfillQuarantineMachines.`);
+  }
+  // 7. Drives must be assigned, versioned identities.
+  const drives = await ctx.db.query("drives").withIndex("by_tenant", (q: any) => q.eq("tenantId", tenantId)).take(MAX_CUTOVER_SCAN + 1);
+  const badDrives = drives.filter((drive: any) => !drive.machineId || drive.identityVersion !== DRIVE_IDENTITY_VERSION).length;
+  if (drives.length > MAX_CUTOVER_SCAN) failures.push("7: too many drives to check in one transaction.");
+  else if (badDrives) failures.push(`7: ${badDrives} drive(s) have no machine or an old identity version; rescan them with a current agent.`);
+  // 8. Agents seen in the last 30 days.
+  const machines = await ctx.db.query("machines").withIndex("by_tenant", (q: any) => q.eq("tenantId", tenantId)).take(MAX_CUTOVER_SCAN + 1);
+  const oldAgents = machines.filter((machine: any) => machine.lastSeenAt >= now - ACTIVE_MACHINE_WINDOW_MS &&
+    !agentVersionAtLeast(machine.agentVersion, MIN_TURSO_AGENT_VERSION)).length;
+  if (oldAgents) failures.push(`8: ${oldAgents} machine(s) seen in the last 30 days run an agent older than ${MIN_TURSO_AGENT_VERSION}.`);
+  // 9. Confirmation names this deployment and workspace.
+  const name = deploymentName();
+  if (!name || confirm !== `${name}:${tenantId}`) failures.push("9: --confirm must be <deployment>:<tenantId> for this deployment.");
+  return failures;
+}
+
+// The gated switch. It changes nothing unless every check passes; then, in
+// one transaction: Turso becomes this workspace's only copy, the catalog
+// generation moves (no analysis started earlier can publish), an analysis is
+// queued (so Duplicate Center gets stored copy details), the database
+// credentials are rotated (agent tokens from dual mode stop working), and an
+// audit entry is written.
+export const cutover = internalMutation({
+  args: { tenantId: v.string(), confirm: v.string(), by: v.optional(v.string()) },
+  handler: async (ctx, args) => {
+    const failures = await cutoverFailures(ctx, args.tenantId, args.confirm);
+    if (failures.length) return { ok: false as const, failures };
+    const row = (await registryRow(ctx, args.tenantId))!;
+    const now = Date.now();
+    const by = (args.by ?? "files-store-run").slice(0, 80);
+    await ctx.db.patch(row._id, { primary: "turso", cutoverAt: now, cutoverBy: by, updatedAt: now });
+    const analysis = await requestCatalogEngineAnalysis(ctx, args.tenantId);
+    await deleteTenantTokens(ctx, args.tenantId);
+    await ctx.scheduler.runAfter(0, internal.filesStoreActions.rotateTenantCredentials, { tenantId: args.tenantId, attempt: 0 });
+    await ctx.db.insert("auditLogs", { tenantId: args.tenantId, action: "files_store_cutover", entityType: "filesStore", entityId: String(row._id),
+      message: `Workspace file rows moved to Turso (${row.dbName}) by ${by}.`, createdAt: now });
+    return { ok: true as const, cutoverAt: now, analysisQueued: analysis.queued };
+  },
+});
+
 // ---- Backfill and verify runs -------------------------------------------
 
-async function resolveTenants(ctx: any, allow: string[] | undefined, skip: string[] | undefined) {
+async function tursoTenantIds(ctx: any): Promise<Set<string>> {
+  const rows = await ctx.db.query("filesStoreDatabases").collect();
+  return new Set(rows.filter(isTursoPrimary).map((row: any) => row.tenantId));
+}
+
+// Backfill and verify read Convex as the source of truth, which a workspace
+// on Turso no longer is: backfill's sweep would delete every row created since
+// the switch. Naming such a workspace is an error; otherwise it is skipped.
+async function resolveTenants(ctx: any, allow: string[] | undefined, skip: string[] | undefined, kind: "backfill" | "verify" | "dry-run") {
   const tenants = await ctx.db.query("tenants").collect();
   const find = (key: string) => tenants.find((t: any) => String(t._id) === key || t.slug === key);
   for (const key of [...(allow ?? []), ...(skip ?? [])]) if (!find(key)) throw new ConvexError(`Unknown workspace in tenant list: ${key}`);
-  const skipped = new Set((skip ?? []).map(key => String(find(key)!._id)));
+  const onTurso = kind === "dry-run" ? new Set<string>() : await tursoTenantIds(ctx);
+  for (const key of allow ?? []) if (onTurso.has(String(find(key)!._id)))
+    throw new ConvexError(`Workspace ${key} is on Turso; ${kind} never runs on it. Use the reverse run to move it back first.`);
+  const skipped = new Set([...(skip ?? []).map(key => String(find(key)!._id)), ...onTurso]);
   const allowed = allow?.length ? new Set(allow.map(key => String(find(key)!._id))) : null;
   const selected = tenants.filter((t: any) => (!allowed || allowed.has(String(t._id))) && !skipped.has(String(t._id))).map((t: any) => String(t._id));
   return { tenantIds: selected.sort(), skippedTenantIds: [...skipped].sort() };
@@ -211,7 +363,7 @@ export const startBackfill = internalMutation({
     if (!args.dryRun && !filesStoreConfig().ok) throw new ConvexError("The Turso file store is not configured.");
     const running = await ctx.db.query("filesStoreRuns").withIndex("by_kind_status", q => q.eq("kind", "backfill").eq("status", "running")).first();
     if (running) throw new ConvexError(`Backfill ${running._id} is still running. Resume or cancel it first.`);
-    const { tenantIds, skippedTenantIds } = await resolveTenants(ctx, args.tenants, args.skipTenants);
+    const { tenantIds, skippedTenantIds } = await resolveTenants(ctx, args.tenants, args.skipTenants, args.dryRun ? "dry-run" : "backfill");
     const now = Date.now();
     const runId = await ctx.db.insert("filesStoreRuns", {
       kind: "backfill", status: "running", dryRun: args.dryRun, tenantIds, skippedTenantIds,
@@ -230,7 +382,7 @@ export const startVerify = internalMutation({
     if (!filesStoreConfig().ok) throw new ConvexError("The Turso file store is not configured.");
     const running = await ctx.db.query("filesStoreRuns").withIndex("by_kind_status", q => q.eq("kind", "verify").eq("status", "running")).first();
     if (running) throw new ConvexError(`Verify ${running._id} is still running. Resume or cancel it first.`);
-    const { tenantIds, skippedTenantIds } = await resolveTenants(ctx, args.tenants, args.skipTenants);
+    const { tenantIds, skippedTenantIds } = await resolveTenants(ctx, args.tenants, args.skipTenants, "verify");
     const now = Date.now();
     const runId = await ctx.db.insert("filesStoreRuns", {
       kind: "verify", status: "running", dryRun: false, tenantIds, skippedTenantIds,
@@ -250,7 +402,8 @@ export const resumeRun = internalMutation({
     if (run.status === "completed" || run.status === "cancelled") throw new ConvexError(`Run is ${run.status}.`);
     if (run.status === "running" && run.leaseExpiresAt > Date.now()) return { resumed: false, reason: "a worker holds the lease" };
     await ctx.db.patch(run._id, { status: "running", error: undefined, leaseExpiresAt: 0, updatedAt: Date.now() });
-    await ctx.scheduler.runAfter(0, run.kind === "backfill" ? internal.filesStoreJobs.backfill : internal.filesStoreJobs.verify, { runId: run._id });
+    await ctx.scheduler.runAfter(0, run.kind === "backfill" ? internal.filesStoreJobs.backfill
+      : run.kind === "reverse" ? internal.filesStoreJobs.reverse : internal.filesStoreJobs.verify, { runId: run._id });
     return { resumed: true };
   },
 });
@@ -266,6 +419,12 @@ export const cancelRun = internalMutation({
     if (run.kind === "backfill") for (const tenantId of run.tenantIds) {
       const row = await registryRow(ctx, tenantId);
       if (row?.backfillInProgressRunId === String(run._id)) await ctx.db.patch(row._id, { backfillInProgressRunId: undefined, updatedAt: Date.now() });
+    }
+    // A cancelled reverse run leaves the workspace on Turso (its Convex rows
+    // are not read there) and lifts its own write freeze.
+    if (run.kind === "reverse") for (const tenantId of run.tenantIds) {
+      const row = await registryRow(ctx, tenantId);
+      if (row?.writeFreeze?.runId === String(run._id)) await ctx.db.patch(row._id, { writeFreeze: undefined, updatedAt: Date.now() });
     }
     return { cancelled: true };
   },
@@ -342,7 +501,9 @@ export const beginTenantBackfill = internalMutation({
   args: { tenantId: v.string(), runId: v.string() },
   handler: async (ctx, args) => {
     const row = await registryRow(ctx, args.tenantId);
-    if (!isReady(row)) return { ok: false as const };
+    // Never reconcile a workspace on Turso from Convex (its sweep would delete
+    // every row created since the switch).
+    if (!isReady(row) || isTursoPrimary(row)) return { ok: false as const };
     const now = Date.now();
     await ctx.db.patch(row._id, { backfillInProgressRunId: args.runId, mirrorDirtySince: undefined, mirrorDirtyReason: undefined, updatedAt: now });
     return { ok: true as const, passStartedAt: now };
@@ -360,11 +521,26 @@ export const finishTenantBackfill = internalMutation({
   },
 });
 
+/** The Convex catalog generation verify records when it starts a workspace. */
+export const catalogGenerationOf = internalQuery({
+  args: { tenantId: v.string() },
+  handler: async (ctx, args) => catalogGeneration(await analysisStateForTenant(ctx, args.tenantId)),
+});
+
+// A PASS counts only if the catalog generation did not change while verify
+// ran; otherwise it is recorded as INCONCLUSIVE. The switch command then also
+// requires the recorded generation to equal the current one.
 export const recordVerifyResult = internalMutation({
-  args: { tenantId: v.string(), runId: v.string(), verdict: v.string() },
+  args: { tenantId: v.string(), runId: v.string(), verdict: v.string(), catalogGeneration: v.optional(v.number()) },
   handler: async (ctx, args) => {
     const row = await registryRow(ctx, args.tenantId);
-    if (row) await ctx.db.patch(row._id, { lastVerify: { runId: args.runId, at: Date.now(), verdict: args.verdict }, updatedAt: Date.now() });
+    if (!row) return { verdict: args.verdict };
+    const current = catalogGeneration(await analysisStateForTenant(ctx, args.tenantId));
+    const unchanged = args.catalogGeneration !== undefined && args.catalogGeneration === current;
+    const verdict = args.verdict === "PASS" && args.catalogGeneration !== undefined && !unchanged ? "INCONCLUSIVE" : args.verdict;
+    await ctx.db.patch(row._id, { lastVerify: { runId: args.runId, at: Date.now(), verdict,
+      ...(unchanged ? { catalogGeneration: current } : {}) }, updatedAt: Date.now() });
+    return { verdict };
   },
 });
 
@@ -478,5 +654,205 @@ export const publishedClusters = internalQuery({
       current: true, isDone: page.isDone, continueCursor: page.continueCursor,
       clusters: page.page.map(cluster => ({ id: String(cluster._id), key: `${cluster.type}:${cluster.hashKey}`, fileCount: cluster.fileCount })),
     };
+  },
+});
+
+// ---- Reverse run (PR B, D9) ----------------------------------------------
+//
+// The only way back from Turso: pause the workspace's catalog writes, copy
+// Turso back into Convex (rows created in Turso get new Convex ids), then
+// return the workspace to dual and mark it as needing a copy. The owner then
+// runs backfill and verify. See RUNBOOK.md.
+
+export const REVERSE_GRACE_MS = 2 * 60_000;
+const ACTIVE_JOB_STATUSES = ["approved", "queued", "running"];
+
+async function activeJob(ctx: any, tenantId: string) {
+  for (const status of ACTIVE_JOB_STATUSES) {
+    const job = await ctx.db.query("cleanupJobs").withIndex("by_tenant_status", (q: any) => q.eq("tenantId", tenantId).eq("status", status)).first();
+    if (job) return job;
+  }
+  return null;
+}
+
+async function outboxHasRows(ctx: any, tenantId: string) {
+  return Boolean(await ctx.db.query("catalogOutbox").withIndex("by_tenant_created", (q: any) => q.eq("tenantId", tenantId)).first());
+}
+
+export const startReverse = internalMutation({
+  args: { tenantId: v.string(), confirm: v.string(), dryRun: v.boolean() },
+  handler: async (ctx, args) => {
+    const failures: string[] = [];
+    const row = await registryRow(ctx, args.tenantId);
+    if (!isTursoPrimary(row)) failures.push("the workspace is not on Turso.");
+    const name = deploymentName();
+    if (!name || args.confirm !== `${name}:${args.tenantId}`) failures.push("--confirm must be <deployment>:<tenantId> for this deployment.");
+    const job = await activeJob(ctx, args.tenantId);
+    if (job) failures.push(`cleanup job ${job._id} is ${job.status}; wait for it to finish.`);
+    if (await outboxHasRows(ctx, args.tenantId)) failures.push("catalog changes are still waiting in the outbox.");
+    const running = await runningRunFor(ctx, args.tenantId, ["backfill", "verify", "reverse"]);
+    if (running) failures.push(`${running.kind} run ${running._id} is still running for this workspace.`);
+    if (!args.dryRun && row?.writeFreeze) failures.push("the workspace's catalog is already paused.");
+    if (failures.length) return { ok: false as const, failures };
+    const now = Date.now();
+    const runId = await ctx.db.insert("filesStoreRuns", {
+      kind: "reverse", status: "running", dryRun: args.dryRun, tenantIds: [args.tenantId], skippedTenantIds: [],
+      position: { phase: args.dryRun ? "sweep" : "grace", graceUntil: now + REVERSE_GRACE_MS, cursor: null },
+      startedAt: now, updatedAt: now, leaseExpiresAt: 0, totals: {}, report: {},
+    });
+    if (!args.dryRun) {
+      // In-flight writes that passed their freeze check finish within the grace period.
+      await ctx.db.patch(row!._id, { writeFreeze: { at: now, reason: "reverse", runId: String(runId) }, updatedAt: now });
+      await ctx.db.insert("auditLogs", { tenantId: args.tenantId, action: "files_store_reverse_start", entityType: "filesStore", entityId: String(runId),
+        message: "Catalog writes paused: the reverse run is copying Turso back to Convex.", createdAt: now });
+    }
+    await ctx.scheduler.runAfter(args.dryRun ? 0 : REVERSE_GRACE_MS, internal.filesStoreJobs.reverse, { runId });
+    return { ok: true as const, runId, graceMs: args.dryRun ? 0 : REVERSE_GRACE_MS };
+  },
+});
+
+async function holdsRunLease(ctx: any, runId: string, lease: string) {
+  const id = ctx.db.normalizeId("filesStoreRuns", runId);
+  const run = id ? await ctx.db.get(id) : null;
+  return Boolean(run && run.kind === "reverse" && run.status === "running" && run.position?.lease === lease);
+}
+
+/** Ids of this workspace's Convex rows (files or cloud files), one page. */
+export const reverseConvexPage = internalQuery({
+  args: { tenantId: v.string(), table: v.union(v.literal("files"), v.literal("cloudFiles")), cursor: v.union(v.string(), v.null()) },
+  handler: async (ctx, args) => {
+    const query = args.table === "files"
+      ? ctx.db.query("files").withIndex("by_tenant_active", q => q.eq("tenantId", args.tenantId))
+      : ctx.db.query("cloudFiles").withIndex("by_tenant", q => q.eq("tenantId", args.tenantId));
+    const page = await query.paginate({ cursor: args.cursor, numItems: 500, maximumBytesRead: PAGE_BYTES } as any);
+    return { isDone: page.isDone, continueCursor: page.continueCursor, ids: page.page.map((doc: any) => String(doc._id)) };
+  },
+});
+
+export const reverseDeleteRows = internalMutation({
+  args: { runId: v.string(), lease: v.string(), tenantId: v.string(), table: v.union(v.literal("files"), v.literal("cloudFiles")), ids: v.array(v.string()) },
+  handler: async (ctx, args) => {
+    if (!(await holdsRunLease(ctx, args.runId, args.lease))) return { ok: false, deleted: 0 };
+    let deleted = 0;
+    for (const raw of args.ids.slice(0, 500)) {
+      const id = ctx.db.normalizeId(args.table, raw);
+      const doc: any = id ? await ctx.db.get(id) : null;
+      if (doc && doc.tenantId === args.tenantId) { await ctx.db.delete(doc._id); deleted++; }
+    }
+    return { ok: true, deleted };
+  },
+});
+
+const fromSqlNull = <T>(value: T | null) => value === null ? undefined : value;
+
+function convexFileFields(row: FileRow, tenantId: string) {
+  return {
+    tenantId, driveId: fromSqlNull(row.driveId), machineId: fromSqlNull(row.machineId), projectId: fromSqlNull(row.projectId),
+    source: row.source, path: row.path, name: row.name, extension: row.extension, sizeBytes: row.sizeBytes,
+    createdAtFile: row.createdAtFile, modifiedAtFile: row.modifiedAtFile, lastSeenAt: row.lastSeenAt, deletedAt: fromSqlNull(row.deletedAt),
+    observationRevision: row.observationRevision, quickHash: fromSqlNull(row.quickHash), fullHash: fromSqlNull(row.fullHash),
+    classification: row.classification, riskLevel: row.riskLevel, storageTier: row.storageTier,
+    isGenerated: row.isGenerated, isRaw: row.isRaw, isFinal: row.isFinal, isProjectFile: row.isProjectFile,
+    metadata: row.metadata === null ? undefined : jsonToConvex(JSON.parse(row.metadata)),
+  };
+}
+
+function convexCloudFields(row: CloudFileRow, tenantId: string) {
+  return {
+    tenantId, provider: row.provider, providerFileId: row.providerFileId, cloudConnectionId: row.cloudConnectionId, name: row.name, path: row.path,
+    parentId: row.parentId, sizeBytes: row.sizeBytes, mimeType: row.mimeType, md5Checksum: fromSqlNull(row.md5Checksum), modifiedTime: row.modifiedTime,
+    trashed: row.trashed, projectId: fromSqlNull(row.projectId), classification: row.classification,
+    metadata: row.metadata === null ? undefined : jsonToConvex(JSON.parse(row.metadata)),
+  };
+}
+
+const withoutUndefined = (fields: Record<string, unknown>) => Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
+
+/** Patches matching Convex rows from Turso rows, inserts the rest (new ids). Writes nothing for an unchanged row. */
+export const reverseApplyRows = internalMutation({
+  args: { runId: v.string(), lease: v.string(), tenantId: v.string(), table: v.union(v.literal("files"), v.literal("cloudFiles")), rows: v.array(v.any()), dryRun: v.boolean() },
+  handler: async (ctx, args) => {
+    if (!(await holdsRunLease(ctx, args.runId, args.lease))) return { ok: false };
+    const counts = { patched: 0, unchanged: 0, inserted: 0 };
+    for (const input of args.rows.slice(0, 500)) {
+      const files = args.table === "files";
+      const row: any = files ? validateFileRow(input) : validateCloudFileRow(input);
+      const id = ctx.db.normalizeId(args.table, row.id);
+      const existing: any = id ? await ctx.db.get(id) : null;
+      if (existing && existing.tenantId === args.tenantId) {
+        const current: any = files ? toFileRow(existing, row.syncedAt) : toCloudFileRow(existing, row.syncedAt);
+        if (!differingFields(current, row).length) { counts.unchanged++; continue; }
+        counts.patched++;
+        if (!args.dryRun) await ctx.db.patch(existing._id, files ? convexFileFields(row, args.tenantId) : convexCloudFields(row, args.tenantId));
+      } else {
+        counts.inserted++;
+        if (!args.dryRun) await ctx.db.insert(args.table, withoutUndefined(files ? convexFileFields(row, args.tenantId) : convexCloudFields(row, args.tenantId)) as any);
+      }
+    }
+    return { ok: true, ...counts };
+  },
+});
+
+const ACTIVE_ITEM_STATUSES = new Set(["quarantined", "pending_restore", "pending_purge"]);
+
+/** Active quarantine items that still name a Turso-created file id. */
+export const reverseRemapCandidates = internalQuery({
+  args: { tenantId: v.string() },
+  handler: async (ctx, args) => {
+    const items = await ctx.db.query("quarantineItems").withIndex("by_tenant", q => q.eq("tenantId", args.tenantId)).take(MAX_CUTOVER_SCAN);
+    return items.filter(item => ACTIVE_ITEM_STATUSES.has(item.status)).flatMap(item => {
+      const ids = [item.fileId, item.keepCopyProof?.fileId, item.keepCopyProof?.keepFileId].filter((id): id is string => typeof id === "string" && isCatalogId(id));
+      return ids.length ? [{ itemId: String(item._id), ids: [...new Set(ids)] }] : [];
+    });
+  },
+});
+
+/** Points those items at the Convex rows the copy created for the same drive and path. */
+export const reverseRemap = internalMutation({
+  args: { runId: v.string(), lease: v.string(), tenantId: v.string(), keys: v.array(v.object({ id: v.string(), driveId: v.union(v.string(), v.null()), path: v.string() })) },
+  handler: async (ctx, args) => {
+    if (!(await holdsRunLease(ctx, args.runId, args.lease))) return { ok: false, remapped: 0 };
+    const mapped = new Map<string, string>();
+    for (const key of args.keys) {
+      if (!key.driveId) continue;
+      const doc = await ctx.db.query("files").withIndex("by_drive_path", q => q.eq("driveId", key.driveId!).eq("path", key.path))
+        .filter(q => q.eq(q.field("tenantId"), args.tenantId)).first();
+      if (doc) mapped.set(key.id, String(doc._id));
+    }
+    let remapped = 0;
+    const items = await ctx.db.query("quarantineItems").withIndex("by_tenant", q => q.eq("tenantId", args.tenantId)).take(MAX_CUTOVER_SCAN);
+    for (const item of items) {
+      if (!ACTIVE_ITEM_STATUSES.has(item.status)) continue;
+      const map = (id: string | undefined) => id && mapped.get(id) ? mapped.get(id)! : id;
+      const fileId = map(item.fileId)!;
+      const proof = item.keepCopyProof ? { ...item.keepCopyProof, fileId: map(item.keepCopyProof.fileId)!, keepFileId: map(item.keepCopyProof.keepFileId)! } : undefined;
+      if (fileId !== item.fileId || (proof && (proof.fileId !== item.keepCopyProof!.fileId || proof.keepFileId !== item.keepCopyProof!.keepFileId))) {
+        await ctx.db.patch(item._id, { fileId, ...(proof ? { keepCopyProof: proof } : {}) });
+        remapped++;
+      }
+    }
+    return { ok: true, remapped, unmapped: args.keys.length - mapped.size };
+  },
+});
+
+/** Back to dual: clears the switch and the freeze, moves the generation, and marks the workspace as needing a copy. */
+export const finishReverse = internalMutation({
+  args: { runId: v.string(), lease: v.string(), tenantId: v.string() },
+  handler: async (ctx, args) => {
+    if (!(await holdsRunLease(ctx, args.runId, args.lease))) return { ok: false as const, reason: "lost the run lease" };
+    const job = await activeJob(ctx, args.tenantId);
+    if (job) return { ok: false as const, reason: `cleanup job ${job._id} became active during the reverse run` };
+    if (await outboxHasRows(ctx, args.tenantId)) return { ok: false as const, reason: "catalog changes arrived in the outbox during the reverse run" };
+    const row = (await registryRow(ctx, args.tenantId))!;
+    const now = Date.now();
+    await ctx.db.patch(row._id, { primary: undefined, cutoverAt: undefined, cutoverBy: undefined, writeFreeze: undefined,
+      mirrorDirtySince: now, mirrorDirtyReason: "reverse", updatedAt: now });
+    await requestCatalogEngineAnalysis(ctx, args.tenantId);
+    await deleteTenantTokens(ctx, args.tenantId);
+    await ctx.scheduler.runAfter(0, internal.filesStoreActions.rotateTenantCredentials, { tenantId: args.tenantId, attempt: 0 });
+    await bumpCatalogVersion(ctx, args.tenantId);
+    await ctx.db.insert("auditLogs", { tenantId: args.tenantId, action: "files_store_reverse", entityType: "filesStore", entityId: args.runId,
+      message: "Workspace file rows moved back from Turso to Convex (dual). Run backfill and verify next.", createdAt: now });
+    return { ok: true as const };
   },
 });
