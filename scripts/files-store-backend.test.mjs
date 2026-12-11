@@ -80,12 +80,23 @@ test("convex mode (unset, convex, or an unknown value) writes exactly what main'
     } finally { s.done(); }
   };
   const main = await runWith({ FILES_BACKEND: undefined }, new Map([["convex/files.ts", mainSource]]));
-  for (const env of [{ FILES_BACKEND: undefined }, { FILES_BACKEND: "convex" }, { FILES_BACKEND: "Dual " }, { FILES_BACKEND: "sqlite" }]) {
+  // PR B amendment: this scenario has Turso configured, where convex mode
+  // does one indexed registry read per catalog call (a workspace switched to
+  // Turso stays there whatever FILES_BACKEND says). Every other read and
+  // write must still equal main's, in order. With Turso unconfigured there
+  // are no registry reads at all.
+  const registryReads = log => log.filter(entry => entry[1] === "filesStoreDatabases");
+  const withoutRegistryQueries = log => log.filter(entry => !(entry[0] === "query" && entry[1] === "filesStoreDatabases"));
+  for (const env of [{ FILES_BACKEND: undefined }, { FILES_BACKEND: "convex" }, { FILES_BACKEND: "Dual " }, { FILES_BACKEND: "sqlite" },
+    { FILES_BACKEND: undefined, TURSO_ORG: undefined }, { FILES_BACKEND: "convex", TURSO_API_TOKEN: undefined }]) {
     const current = await runWith(env);
-    assert.deepEqual(current.log, main.log, JSON.stringify(env));
+    const configured = env.TURSO_ORG !== undefined || !("TURSO_ORG" in env);
+    const turso = configured && !("TURSO_API_TOKEN" in env);
+    assert.deepEqual(withoutRegistryQueries(current.log), main.log, JSON.stringify(env));
     assert.deepEqual(current.results, main.results, JSON.stringify(env));
     assert.ok(current.results.every(result => !("mirror" in result)));
-    assert.equal(current.log.some(entry => entry[1] === "filesStoreDatabases"), false, "no registry reads or writes in convex mode");
+    assert.deepEqual(registryReads(current.log).map(entry => entry[0]), turso ? ["query", "query", "query", "query"] : [],
+      `registry access in convex mode: ${JSON.stringify(env)}`);
   }
 });
 

@@ -5,6 +5,7 @@ import { auth } from "./auth";
 import { hashToken } from "./agentAuth";
 import { MAX_CATALOG_RECEIPTS } from "./catalogObservations";
 import { filesMirrorProtocol, filesMirrorStatus, filesStoreCredentials } from "./filesStoreHttp";
+import { tursoCatalogReceipts, tursoReportMissingFiles, tursoUploadBatch } from "./catalogWrites";
 
 const http = httpRouter();
 
@@ -171,14 +172,21 @@ post("uploadBatch", async (ctx, body, machine, request) => {
       { status: 429, headers: { "Content-Type": "application/json", "Retry-After": String(Math.ceil((budget.retryAfter || 60_000) / 1000)) } }
     );
   }
-  return await ctx.runMutation(internal.files.uploadBatch, { ...scoped(body, machine), machineId: machine.machineId,
+  const result = await ctx.runMutation(internal.files.uploadBatch, { ...scoped(body, machine), machineId: machine.machineId,
     ...(mirror.protocol ? { filesMirrorProtocol: mirror.protocol } : {}) });
+  // A workspace on Turso: the arguments passed validation above; write there.
+  if (result?.redirect === "turso") return await tursoUploadBatch(ctx, { scanSessionId: body.scanSessionId, machineId: machine.machineId,
+    driveId: body.driveId, tenantId: machine.tenantId, catalogReceiptProtocol: body.catalogReceiptProtocol, files: body.files });
+  return result;
 });
 
 post("getCatalogReceipts", async (ctx, body, machine) => {
   if (!Array.isArray(body?.files) || body.files.length < 1 || body.files.length > MAX_CATALOG_RECEIPTS)
     return json({ error: "getCatalogReceipts requires between 1 and 100 files." }, 400);
-  return await ctx.runQuery(internal.files.getCatalogReceipts, { ...scoped(body, machine), machineId: machine.machineId });
+  const result = await ctx.runQuery(internal.files.getCatalogReceipts, { ...scoped(body, machine), machineId: machine.machineId });
+  if (result?.redirect === "turso") return await tursoCatalogReceipts(ctx, { scanSessionId: body.scanSessionId, machineId: machine.machineId,
+    driveId: body.driveId, tenantId: machine.tenantId, files: body.files });
+  return result;
 });
 
 post("reportMissingFiles", async (ctx, body, machine, request) => {
@@ -186,8 +194,11 @@ post("reportMissingFiles", async (ctx, body, machine, request) => {
     return json({ error: "reportMissingFiles requires between 1 and 100 files." }, 400);
   const mirror = filesMirrorProtocol(request);
   if (mirror.error) return mirror.error;
-  return await ctx.runMutation(internal.files.reportMissingFiles, { ...scoped(body, machine), machineId: machine.machineId,
+  const result = await ctx.runMutation(internal.files.reportMissingFiles, { ...scoped(body, machine), machineId: machine.machineId,
     ...(mirror.protocol ? { filesMirrorProtocol: mirror.protocol } : {}) });
+  if (result?.redirect === "turso") return await tursoReportMissingFiles(ctx, { scanSessionId: body.scanSessionId, machineId: machine.machineId,
+    driveId: body.driveId, tenantId: machine.tenantId, files: body.files });
+  return result;
 });
 
 // Short-lived credentials for this machine's own workspace database (Turso).

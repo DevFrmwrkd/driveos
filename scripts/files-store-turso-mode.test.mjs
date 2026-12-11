@@ -206,7 +206,8 @@ test("backfill, verify, compaction, tenant stamping and the seeds refuse or skip
   assert.ok(s.store.rows("files").some(row => row._id === tiny._id));
   assert.equal(s.store.rows("files").some(row => row._id === betaTiny._id), false);
 
-  await assert.rejects(s.m("tenants").backfillTablePage.handler(s.ctx, { table: "files", tenantId: s.tenantId("alpha"), batch: 10 }), /its file rows live in Turso/);
+  await assert.rejects(s.m("tenants").refuseTursoTenant.handler(s.ctx, { tenantId: s.tenantId("alpha") }), /its file rows live in Turso/);
+  assert.deepEqual(await s.m("tenants").refuseTursoTenant.handler(s.ctx, { tenantId: s.tenantId("beta") }), { ok: true });
   const restore = withEnv({ DRIVEOS_ENABLE_SYNTHETIC_SEED: "1" });
   try {
     for (const name of ["seed", "resolveConflict"])
@@ -294,4 +295,204 @@ test("the server token cache encrypts per workspace, reuses one token, re-mints 
   assert.equal(tokens.tokenKeyStatus({ FILES_STORE_TOKEN_KEY: TOKEN_KEY }), "ok");
   assert.equal(tokens.tokenKeyStatus({ FILES_STORE_TOKEN_KEY: Buffer.alloc(16).toString("base64") }), "invalid");
   assert.equal(tokens.tokenKeyStatus({}), "missing");
+});
+
+// ---- Agent writes in "turso" mode (catalogWrites) ---------------------------
+
+/** What http.ts does for the three catalog routes, without the router. */
+async function agent(s, route, slug, body) {
+  const { tenant, machine } = s.catalog[slug];
+  const args = { ...body, tenantId: tenant._id, machineId: machine._id };
+  const files = s.m("files"), writes = s.m("catalogWrites");
+  let result;
+  if (route === "uploadBatch") {
+    result = await files.uploadBatch.handler(s.ctx, args);
+    if (result?.redirect === "turso") result = await writes.tursoUploadBatch(s.ctx, { scanSessionId: body.scanSessionId, machineId: machine._id,
+      driveId: body.driveId, tenantId: tenant._id, catalogReceiptProtocol: body.catalogReceiptProtocol, files: body.files });
+  } else if (route === "getCatalogReceipts") {
+    result = await files.getCatalogReceipts.handler(s.ctx, args);
+    if (result?.redirect === "turso") result = await writes.tursoCatalogReceipts(s.ctx, { scanSessionId: body.scanSessionId, machineId: machine._id,
+      driveId: body.driveId, tenantId: tenant._id, files: body.files });
+  } else {
+    result = await files.reportMissingFiles.handler(s.ctx, args);
+    if (result?.redirect === "turso") result = await writes.tursoReportMissingFiles(s.ctx, { scanSessionId: body.scanSessionId, machineId: machine._id,
+      driveId: body.driveId, tenantId: tenant._id, files: body.files });
+  }
+  if (result instanceof Response) return { status: result.status, retryAfter: result.headers.get("Retry-After"), body: JSON.parse(await result.text()) };
+  return { status: 200, body: result };
+}
+
+const media = (n, patch = {}) => ({ path: `D:/alpha/new-${n}.mov`, name: `new-${n}.mov`, extension: "mov", sizeBytes: 3_000_000 + n,
+  createdAtFile: 1_733_000_000_000.25, modifiedAtFile: 1_733_000_000_999.75, quickHash: `nq${n}`, classification: "RAW", riskLevel: "red",
+  isGenerated: false, isRaw: true, isFinal: false, isProjectFile: false, ...patch });
+
+function openSession(s, slug = "alpha") {
+  const { tenant, machine, drive } = s.catalog[slug];
+  return s.store.add("scanSessions", { tenantId: tenant._id, machineId: machine._id, driveId: drive._id, rootPath: drive.mountPath, startedAt: 1,
+    status: "running", filesScanned: 0, bytesScanned: 0, errorsCount: 0, agentVersion: "1.2.6" })._id;
+}
+
+/** Uploads, an unchanged rescan, a hash keep/clear, a forced observation, a deletion receipt, a re-appearance and a receipt lookup. */
+async function scanScript(s) {
+  const { drive } = s.catalog.alpha;
+  const sessionId = openSession(s);
+  const up = files => agent(s, "uploadBatch", "alpha", { scanSessionId: sessionId, driveId: drive._id, catalogReceiptProtocol: 1, files });
+  const out = [];
+  out.push(await up([media(1), media(2, { path: "D:/alpha/Project Nova/a.mov", fullHash: "full-2" }), media(3, { sizeBytes: 10 }),
+    media(4, { sizeBytes: 10, isProjectFile: true, path: "D:/alpha/edit.prproj" }), media(1)]));
+  out.push(await up([media(1), media(2, { path: "D:/alpha/Project Nova/a.mov" })])); // unchanged: quick scan keeps the full hash
+  out.push(await up([media(2, { path: "D:/alpha/Project Nova/a.mov", sizeBytes: 4_000_000 })])); // content change clears the full hash
+  out.push(await up([{ ...media(1), forceObservation: true }]));
+  const receipt = out[3].body.receipts[0];
+  out.push(await agent(s, "reportMissingFiles", "alpha", { scanSessionId: sessionId, driveId: drive._id, files: [
+    { path: receipt.path, sizeBytes: receipt.sizeBytes, modifiedAtFile: receipt.modifiedAtFile, quickHash: receipt.quickHash, fileId: receipt.fileId, catalogVersion: receipt.catalogVersion },
+    { path: receipt.path, sizeBytes: receipt.sizeBytes, modifiedAtFile: receipt.modifiedAtFile, quickHash: receipt.quickHash, fileId: receipt.fileId, catalogVersion: receipt.catalogVersion },
+  ] }));
+  out.push(await up([media(1)])); // back on disk
+  out.push(await agent(s, "getCatalogReceipts", "alpha", { scanSessionId: sessionId, driveId: drive._id, files: [
+    { path: "D:/alpha/Project Nova/a.mov", sizeBytes: 4_000_000, modifiedAtFile: media(2).modifiedAtFile, quickHash: "nq2" },
+    { path: "D:/alpha/missing.mov", sizeBytes: 1, modifiedAtFile: 1, quickHash: "x" },
+  ] }));
+  return out;
+}
+
+const withoutIds = value => JSON.parse(JSON.stringify(value, (key, v) => key === "fileId" ? "<id>" : v));
+function comparableRows(rows) {
+  return rows.map(row => ({ ...row, id: "<id>", syncedAt: 0 })).sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+}
+
+test("the same scan through convex and turso gives the same receipts, counts and rows (ids aside)", async t => {
+  const frozen = 1_733_600_000_000;
+  const original = Date.now;
+  t.after(() => { Date.now = original; });
+
+  const convex = setup({ env: { ...TURSO_MODE_ENV, FILES_BACKEND: undefined, TURSO_ORG: undefined } });
+  t.after(convex.done);
+  convex.store.add("projects", { tenantId: convex.tenantId("alpha"), name: "Project Nova", client: "Client", slug: "nova", ownerId: "o", status: "active", tier: "hot" });
+  Date.now = () => frozen;
+  const convexResults = await scanScript(convex);
+  Date.now = original;
+  const rows = convex.m("filesStoreRows");
+  const convexRows = comparableRows(convex.store.rows("files").filter(f => f.driveId === convex.catalog.alpha.drive._id).map(doc => rows.toFileRow(doc, 0)));
+
+  const turso = setup();
+  t.after(turso.done);
+  await turso.prepare();
+  assert.equal((await turso.cutover()).ok, true);
+  turso.store.add("projects", { tenantId: turso.tenantId("alpha"), name: "Project Nova", client: "Client", slug: "nova", ownerId: "o", status: "active", tier: "hot" });
+  const convexBefore = JSON.stringify(turso.store.rows("files"));
+  const generation = () => turso.turso.query(turso.dbName("alpha"), "SELECT generation FROM catalog_state")[0].generation;
+  const g0 = generation();
+  Date.now = () => frozen;
+  const tursoResults = await scanScript(turso);
+  Date.now = original;
+
+  assert.deepEqual(tursoResults.map(r => r.status), convexResults.map(r => r.status));
+  // Project ids differ between the two stores; everything else must match.
+  const novaConvex = convex.store.rows("projects")[0]._id, novaTurso = turso.store.rows("projects")[0]._id;
+  assert.deepEqual(withoutIds(tursoResults).map(r => JSON.stringify(r).split(novaTurso).join("<nova>")),
+    withoutIds(convexResults).map(r => JSON.stringify(r).split(novaConvex).join("<nova>")));
+  const { fileRowFromSql } = await import("node:module").then(({ createRequire }) => createRequire(import.meta.url)("../packages/shared/dist/filesStore/index.js"));
+  const tursoRows = comparableRows(turso.turso.query(turso.dbName("alpha"), "SELECT * FROM files WHERE drive_id = ?", turso.catalog.alpha.drive._id)
+    .map(raw => fileRowFromSql({ ...raw })));
+  assert.deepEqual(JSON.stringify(tursoRows).split(novaTurso).join("<nova>"), JSON.stringify(convexRows).split(novaConvex).join("<nova>"));
+  assert.equal(JSON.stringify(turso.store.rows("files")), convexBefore, "Convex file rows never change after the switch");
+  assert.ok(tursoRows.filter(row => row.path.includes("new-")).length >= 1);
+  assert.ok(turso.turso.query(turso.dbName("alpha"), "SELECT id FROM files WHERE path = 'D:/alpha/new-1.mov'")[0].id.match(/^t[a-z2-7]{31}$/));
+
+  // Sanity on the script itself (both modes agree, so check one).
+  const [first, unchanged, changed, forced, deletion, back, lookup] = convexResults.map(r => r.body);
+  assert.deepEqual([first.newFiles, first.changedFiles, first.ignoredSmallFiles], [3, 0, 1]);
+  assert.deepEqual([unchanged.newFiles, unchanged.changedFiles], [0, 0]);
+  assert.equal(changed.changedFiles, 1);
+  assert.equal(changed.receipts[0].fullHash, undefined, "a content change clears the stored full hash");
+  assert.equal(unchanged.receipts[1].fullHash, "full-2", "an unchanged quick scan keeps it");
+  assert.equal(forced.receipts[0].catalogVersion, 2);
+  assert.deepEqual(deletion.receipts.map(r => r.status), ["deleted", "already_deleted"]);
+  assert.equal(back.changedFiles, 1);
+  assert.deepEqual(lookup.rejected.map(r => r.status), ["not_found"]);
+  // Generations: Turso's moved for analysis-relevant writes only.
+  assert.ok(generation() > g0);
+});
+
+test("turso mode: old agents get 409, a write freeze 503, foreign projects and paths outside the root fail, conflicts re-plan once then 503", async t => {
+  const s = setup();
+  t.after(s.done);
+  await s.prepare();
+  assert.equal((await s.cutover()).ok, true);
+  const { drive } = s.catalog.alpha;
+  const sessionId = openSession(s);
+  const up = (files, extra = {}) => agent(s, "uploadBatch", "alpha", { scanSessionId: sessionId, driveId: drive._id, catalogReceiptProtocol: 1, files, ...extra });
+
+  let result = await up([media(1)], { catalogReceiptProtocol: undefined });
+  assert.equal(result.status, 409);
+  assert.match(result.body.error, /Update the DriveOS agent/);
+  result = await agent(s, "uploadBatch", "alpha", { scanSessionId: sessionId, files: [media(1)] });
+  assert.equal(result.status, 409, "uploads without a drive cannot be keyed in Turso");
+
+  const beta = s.store.add("projects", { tenantId: s.tenantId("beta"), name: "Beta", client: "B", slug: "beta", ownerId: "o", status: "active", tier: "hot" });
+  await assert.rejects(up([media(5, { projectId: beta._id })]), /Unknown catalog project/);
+  await assert.rejects(up([media(6, { path: "E:/elsewhere/x.mov" })]), /outside the active scan root/);
+
+  const row = s.registry("alpha");
+  await s.store.db.patch(row._id, { writeFreeze: { at: 1, reason: "test" } });
+  result = await up([media(7)]);
+  assert.deepEqual([result.status, result.retryAfter], [503, "300"]);
+  await s.store.db.patch(row._id, { writeFreeze: undefined });
+
+  // A row that changes between the read and the write is re-read and re-planned.
+  assert.equal((await up([media(8)])).status, 200);
+  const realFetch = globalThis.fetch;
+  let interfere = 1;
+  globalThis.fetch = async (url, init) => {
+    if (interfere > 0 && String(url).endsWith("/v2/pipeline") && init.body.includes('"type":"batch"')) {
+      interfere--;
+      s.turso.run(s.dbName("alpha"), "UPDATE files SET observation_revision = observation_revision + 5 WHERE path = 'D:/alpha/new-8.mov'");
+    }
+    return await realFetch(url, init);
+  };
+  t.after(() => { globalThis.fetch = realFetch; });
+  result = await up([media(8, { sizeBytes: 9_000_000 })]);
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(result.body.receipts[0].catalogVersion, 7, "planned on the re-read row (1 + 5, then + 1)");
+  interfere = 2;
+  result = await up([media(8, { sizeBytes: 9_500_000 })]);
+  assert.deepEqual([result.status, result.retryAfter], [503, "5"]);
+  globalThis.fetch = realFetch;
+
+  // The legacy convex path still refuses nothing for another workspace.
+  const betaSession = openSession(s, "beta");
+  const betaResult = await agent(s, "uploadBatch", "beta", { scanSessionId: betaSession, driveId: s.catalog.beta.drive._id, catalogReceiptProtocol: 1,
+    files: [{ ...media(9), path: "D:/beta/new-9.mov" }] });
+  assert.equal(betaResult.status, 200);
+  assert.ok(s.store.rows("files").some(f => f.path === "D:/beta/new-9.mov"), "beta (dual) still writes Convex rows");
+});
+
+test("turso mode deletion receipts: reserved files defer, stale revisions conflict, other machines are not found; writes bump versions and generations", async t => {
+  const s = setup();
+  t.after(s.done);
+  await s.prepare();
+  assert.equal((await s.cutover()).ok, true);
+  const { drive, machine, files } = s.catalog.alpha;
+  const sessionId = openSession(s);
+  const versionOf = () => s.store.rows("catalogVersions").find(row => row.tenantId === s.tenantId("alpha"))?.version ?? 0;
+  const convexGeneration = () => s.store.rows("analysisState").find(row => row.tenantId === s.tenantId("alpha"))?.catalogGeneration ?? 0;
+  const [f0, f1, f2] = files;
+  const receiptFor = (file, patch = {}) => ({ path: file.path, sizeBytes: file.sizeBytes, modifiedAtFile: file.modifiedAtFile, quickHash: file.quickHash,
+    ...(file.fullHash ? { fullHash: file.fullHash } : {}), fileId: file._id, catalogVersion: file.observationRevision, ...patch });
+  s.store.add("cleanupJobs", { tenantId: s.tenantId("alpha"), machineId: machine._id, requestedBy: "u", approvedBy: "u", action: "quarantine",
+    status: "approved", affectedFileIds: [f2._id], affectedBytes: 0, createdAt: 1, updatedAt: 1 });
+  const v0 = versionOf(), g0 = convexGeneration();
+  const result = await agent(s, "reportMissingFiles", "alpha", { scanSessionId: sessionId, driveId: drive._id, files: [
+    receiptFor(f0), receiptFor(f1, { catalogVersion: 9 }), receiptFor(f2), receiptFor(f1, { fileId: "tnotarealid0000000000000000000000" }),
+  ] });
+  assert.deepEqual(result.body.receipts.map(r => r.status), ["deleted", "conflict", "deferred", "not_found"]);
+  assert.equal(versionOf(), v0 + 1);
+  assert.equal(convexGeneration(), g0 + 1);
+  const stored = s.turso.query(s.dbName("alpha"), "SELECT deleted_at, observation_revision FROM files WHERE id = ?", f0._id)[0];
+  assert.deepEqual([typeof stored.deleted_at, stored.observation_revision], ["number", 2]);
+  // Nothing to write: versions stay.
+  const again = await agent(s, "reportMissingFiles", "alpha", { scanSessionId: sessionId, driveId: drive._id, files: [receiptFor(f1, { catalogVersion: 9 })] });
+  assert.deepEqual(again.body.receipts.map(r => r.status), ["conflict"]);
+  assert.equal(versionOf(), v0 + 1);
 });

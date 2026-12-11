@@ -3,15 +3,15 @@ import { internalMutation, internalQuery, query } from "./_generated/server";
 import type { Id } from "./_generated/dataModel";
 import { requireMember, inTenant } from "./access";
 import { catalogFingerprintMatches, catalogKnownFingerprintMatches, catalogPathWithin, catalogReceipt, MAX_CATALOG_RECEIPTS } from "./catalogObservations";
-import { filesBackend, markFilesMirrorDirty } from "./filesBackend";
+import { filesBackend, markFilesMirrorDirty, tenantFilesMode } from "./filesBackend";
+import { admitCatalogFile, assertCatalogOwner, decideCatalogFile, guessProjectId, MIN_GENERIC_CATALOG_FILE_SIZE_BYTES } from "./catalogPlanner";
 import { toFileRow } from "./filesStoreRows";
 import type { FileRow } from "../packages/shared/src/filesStore/rows";
 
-const MIN_GENERIC_CATALOG_FILE_SIZE_BYTES = 1024 * 1024;
 const MAX_LEGACY_PATH_CANDIDATES = 100;
 const MAX_LEGACY_BATCH_LOOKUP_ROWS = 1000;
 
-async function catalogScope(ctx: any, args: any, requireSession = true) {
+export async function catalogScope(ctx: any, args: any, requireSession = true) {
   const tenantId = args.tenantId || "";
   const machineId = ctx.db.normalizeId("machines", args.machineId);
   const machine = machineId ? await ctx.db.get(machineId) : null;
@@ -29,7 +29,7 @@ async function catalogScope(ctx: any, args: any, requireSession = true) {
   return { tenantId, drive, session };
 }
 
-async function dirtyCatalog(ctx: any, tenantId: string, changed: number) {
+export async function dirtyCatalog(ctx: any, tenantId: string, changed: number) {
   if (!changed) return;
   const state = await ctx.db.query("analysisState").withIndex("by_tenant", (q: any) => q.eq("tenantId", tenantId)).first();
   if (state) await ctx.db.patch(state._id, { dirtyCount: state.dirtyCount + changed, catalogGeneration: (state.catalogGeneration ?? 0) + 1 });
@@ -44,7 +44,7 @@ function mirrorCollector(protocol: number | undefined) {
 
 // Legacy approved jobs can lack a file reservation marker. Check bounded active
 // machine jobs as well as those markers before acknowledging an external unlink.
-async function cleanupReservations(ctx: any, tenantId: string, machineId: string) {
+export async function cleanupReservations(ctx: any, tenantId: string, machineId: string) {
   const files = new Set<string>(), jobs = new Set<string>();
   for (const status of ["approved", "queued", "running"]) {
     const active = await ctx.db.query("cleanupJobs").withIndex("by_tenant_machine_status", (q: any) =>
@@ -155,6 +155,8 @@ export const uploadBatch = internalMutation({
   },
   handler: async (ctx, args) => {
     const tenantId = args.tenantId || "";
+    // A workspace on Turso: the HTTP action writes through catalogWrites.
+    if (await tenantFilesMode(ctx, tenantId) === "turso") return { redirect: "turso" as const };
     const timestamp = Date.now();
     const driveIdObj = args.driveId ? ctx.db.normalizeId("drives", args.driveId) : undefined;
     if (args.files.length < 1 || args.files.length > MAX_CATALOG_RECEIPTS) throw new ConvexError("Upload batches require 1 to 100 files.");
@@ -220,34 +222,17 @@ export const uploadBatch = internalMutation({
       return allProjects;
     };
 
+    // The rules live in catalogPlanner (shared with the Turso path). Reads stay
+    // interleaved with writes, one file at a time, exactly as before.
     for (const f of args.files) {
-      if (receiptProtocol && !catalogPathWithin(f.path, scope.session.rootPath)) throw new ConvexError("File is outside the active scan root.");
-      // Backstop for pre-1.1 agents and legacy configs: do not create one
-      // database document per cache crumb/sidecar. Small project files remain
-      // eligible because they are product-critical and relatively rare.
-      if (f.sizeBytes < MIN_GENERIC_CATALOG_FILE_SIZE_BYTES && !f.isProjectFile) {
+      if (!admitCatalogFile(f, receiptProtocol, scope.session?.rootPath)) {
         ignoredSmallFilesCount++;
         continue;
       }
 
       // Guess projectId from path if not explicitly passed
       let resolvedProjectId: string | undefined = f.projectId;
-      if (!resolvedProjectId) {
-        const pathLower = f.path.toLowerCase();
-        const matchedProject = (await loadProjects()).find((p) => {
-          const namePart = p.name.toLowerCase().replace(/[^a-z0-9]+/g, "");
-          const slugPart = p.slug.toLowerCase().replace(/[^a-z0-9]+/g, "");
-          const clientPart = p.client.toLowerCase().replace(/[^a-z0-9]+/g, "");
-          return (
-            (namePart && pathLower.includes(namePart)) ||
-            (slugPart && pathLower.includes(slugPart)) ||
-            (clientPart && pathLower.includes(clientPart))
-          );
-        });
-        if (matchedProject) {
-          resolvedProjectId = matchedProject._id;
-        }
-      }
+      if (!resolvedProjectId) resolvedProjectId = guessProjectId(f.path, await loadProjects());
 
       // Drive IDs are already owned by the token machine; conflicting rows
       // under that ID fail closed. Legacy paths were fully checked above.
@@ -255,104 +240,29 @@ export const uploadBatch = internalMutation({
       const existing = args.driveId
         ? await ctx.db.query("files").withIndex("by_drive_path", q => q.eq("driveId", driveIdObj ?? args.driveId).eq("path", f.path)).first()
         : legacyId ? await ctx.db.get(legacyId) : null;
-      if (existing && (existing.tenantId !== tenantId || existing.source !== "local" || (existing.machineId && existing.machineId !== args.machineId)))
-        throw new ConvexError("File does not belong to this catalog machine.");
+      assertCatalogOwner(existing, tenantId, args.machineId);
 
-      if (existing) {
-        // An unchanged quick scan keeps the stored full hash; changed content
-        // invalidates it. A scan guess never CLEARS a projectId —
-        // it may have been assigned manually in the dashboard.
-        const nextQuickHash = f.quickHash || existing.quickHash;
-        const sameContentFingerprint = existing.sizeBytes === f.sizeBytes &&
-          existing.modifiedAtFile === f.modifiedAtFile &&
-          (!f.quickHash || existing.quickHash === f.quickHash);
-        // A quick rescan cannot vouch for the previous full checksum after a
-        // content/stat change. Keeping it could classify an edited unique file
-        // as an exact duplicate until a full hash is recomputed.
-        const nextFullHash = f.fullHash || (sameContentFingerprint ? existing.fullHash : undefined);
-        const nextProjectId = resolvedProjectId ?? existing.projectId;
-
-        const unchanged =
-          existing.sizeBytes === f.sizeBytes &&
-          existing.modifiedAtFile === f.modifiedAtFile &&
-          existing.quickHash === nextQuickHash &&
-          existing.fullHash === nextFullHash &&
-          existing.projectId === nextProjectId &&
-          existing.classification === f.classification &&
-          existing.riskLevel === f.riskLevel &&
-          existing.isGenerated === f.isGenerated &&
-          existing.isRaw === f.isRaw &&
-          existing.isFinal === f.isFinal &&
-          existing.isProjectFile === f.isProjectFile &&
-          existing.machineId === args.machineId &&
-          !existing.deletedAt;
-
-        // Nothing material changed → write nothing. lastSeenAt intentionally
-        // goes stale on unchanged rows; nothing queries it.
-        if (unchanged) {
-          if (receiptProtocol && f.forceObservation) {
-            const observationRevision = (existing.observationRevision ?? 0) + 1;
-            await ctx.db.patch(existing._id, { observationRevision });
-            receipts.push(catalogReceipt({ ...existing, observationRevision }));
-            forcedObservations++;
-            mirror?.set(String(existing._id), toFileRow({ ...existing, observationRevision }, timestamp));
-          } else if (receiptProtocol) receipts.push(catalogReceipt(existing));
-          continue;
-        }
-
+      const decision = decideCatalogFile({ f, existing, resolvedProjectId, machineId: args.machineId, tenantId,
+        driveId: driveIdObj ?? args.driveId, timestamp, receiptProtocol });
+      if (decision.kind === "unchanged") {
+        if (receiptProtocol) receipts.push(catalogReceipt(existing));
+        continue;
+      }
+      if (decision.kind === "forced") {
+        await ctx.db.patch(existing!._id, decision.patch);
+        receipts.push(catalogReceipt({ ...existing, ...decision.patch }));
+        forcedObservations++;
+        mirror?.set(String(existing!._id), toFileRow({ ...existing, ...decision.patch }, timestamp));
+        continue;
+      }
+      if (decision.kind === "changed") {
         changedFilesCount++;
-        const patch = {
-          machineId: args.machineId,
-          observationRevision: (existing.observationRevision ?? 0) + 1,
-          projectId: nextProjectId,
-          sizeBytes: f.sizeBytes,
-          modifiedAtFile: f.modifiedAtFile,
-          lastSeenAt: timestamp,
-          quickHash: nextQuickHash,
-          fullHash: nextFullHash,
-          classification: f.classification,
-          riskLevel: f.riskLevel,
-          isGenerated: f.isGenerated,
-          isRaw: f.isRaw,
-          isFinal: f.isFinal,
-          isProjectFile: f.isProjectFile,
-          // Opportunistically compact legacy rows whenever they genuinely
-          // change; setting optional fields to undefined removes them.
-          normalizedPath: undefined,
-          parentPath: undefined,
-          scanSessionId: undefined,
-          // A re-appearing file that was quarantined/soft-deleted is back on disk.
-          deletedAt: undefined,
-        };
-        await ctx.db.patch(existing._id, patch);
-        if (receiptProtocol) receipts.push(catalogReceipt({ ...existing, ...patch }));
-        mirror?.set(String(existing._id), toFileRow({ ...existing, ...patch }, timestamp));
+        await ctx.db.patch(existing!._id, decision.patch as any);
+        if (receiptProtocol) receipts.push(catalogReceipt({ ...existing, ...decision.patch }));
+        mirror?.set(String(existing!._id), toFileRow({ ...existing, ...decision.patch }, timestamp));
       } else {
         newFilesCount++;
-        const inserted = {
-          tenantId,
-          projectId: resolvedProjectId,
-          driveId: driveIdObj ?? args.driveId,
-          machineId: args.machineId,
-          source: "local",
-          path: f.path,
-          name: f.name,
-          extension: f.extension,
-          sizeBytes: f.sizeBytes,
-          createdAtFile: f.createdAtFile,
-          modifiedAtFile: f.modifiedAtFile,
-          lastSeenAt: timestamp,
-          quickHash: f.quickHash,
-          fullHash: f.fullHash,
-          classification: f.classification,
-          riskLevel: f.riskLevel,
-          storageTier: "hot", // Defaults to drive/local storage tier
-          isGenerated: f.isGenerated,
-          isRaw: f.isRaw,
-          isFinal: f.isFinal,
-          isProjectFile: f.isProjectFile,
-          observationRevision: 1,
-        };
+        const inserted = decision.doc as any;
         const fileId = await ctx.db.insert("files", inserted);
         if (!args.driveId) legacyFileIds.set(f.path, fileId);
         if (receiptProtocol) receipts.push(catalogReceipt({ ...inserted, _id: fileId }));
@@ -400,6 +310,7 @@ export const getCatalogReceipts = internalQuery({
   args: { scanSessionId: v.string(), machineId: v.string(), driveId: v.string(), tenantId: v.optional(v.string()),
     files: v.array(v.object(fingerprintFields)) },
   handler: async (ctx, args) => {
+    if (await tenantFilesMode(ctx, args.tenantId || "") === "turso") return { redirect: "turso" as const };
     if (args.files.length < 1 || args.files.length > MAX_CATALOG_RECEIPTS) throw new ConvexError("Receipt lookup requires 1 to 100 files.");
     const { tenantId, session } = await catalogScope(ctx, args);
     const reservations = await cleanupReservations(ctx, tenantId, args.machineId);
@@ -434,6 +345,7 @@ export const reportMissingFiles = internalMutation({
     files: v.array(v.object({ ...fingerprintFields, fileId: v.string(), catalogVersion: v.number(),
       driveId: v.optional(v.string()), machineId: v.optional(v.string()) })) },
   handler: async (ctx, args) => {
+    if (await tenantFilesMode(ctx, args.tenantId || "") === "turso") return { redirect: "turso" as const };
     if (args.files.length < 1 || args.files.length > MAX_CATALOG_RECEIPTS) throw new ConvexError("Deletion receipts require 1 to 100 files.");
     const { tenantId, session } = await catalogScope(ctx, args);
     const reservations = await cleanupReservations(ctx, tenantId, args.machineId);
