@@ -1,6 +1,7 @@
 import React from "react";
 import { useMutation, useQuery } from "convex/react";
 import { api } from "@/convexApi";
+import { useCatalogPreview, useQueueRecommendations } from "@/lib/catalog";
 import { Icon } from "@/components/icons";
 import { Badge, Modal, PageHead } from "@/components/components";
 import { downloadText, formatBytes } from "@/lib/download";
@@ -16,7 +17,7 @@ export function CleanupScreen({ go, toast }: ScreenProps) {
   const recommendations = useQuery(api.recommendations.list) as Recommendation[] | undefined;
   const settings = useQuery(api.settings.get);
   const context = useQuery(api.tenants.currentContext);
-  const queue = useMutation(api.cleanup.queueRecommendations);
+  const queue = useQueueRecommendations();
   const updateStatus = useMutation(api.recommendations.updateStatus);
   const [preview, setPreview] = React.useState<Preview | null>(null);
   const [deleting, setDeleting] = React.useState<Recommendation | null>(null);
@@ -83,7 +84,7 @@ export function CleanupScreen({ go, toast }: ScreenProps) {
 
 function CleanupPreviewModal({ preview, retention, busy, onClose, onQueue }: { preview: Preview; retention: number; busy: boolean; onClose: () => void; onQueue: () => void }) {
   const fileIds = [...new Set(preview.recommendations.flatMap(r => r.affectedFileIds))];
-  const files = useQuery(api.cleanup.previewFiles, { fileIds });
+  const files = useCatalogPreview(fileIds);
   const [approved, setApproved] = React.useState(false);
   const supported = preview.recommendations.every(r => CLEANUP_TYPES.has(r.type) && r.status === "open" && r.riskLevel !== "red");
   const bytes = (files || []).reduce((sum: number, f: any) => sum + f.sizeBytes, 0);

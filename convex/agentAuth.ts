@@ -4,6 +4,7 @@ import type { Doc } from "./_generated/dataModel";
 import { requireRole } from "./access";
 import { rateLimiter } from "./rateLimits";
 import { quarantineMachine } from "./jobUtils";
+import { scheduleTenantCredentialRotation } from "./filesStore";
 
 const MACHINE_MANAGERS = ["admin", "producer", "editor", "assistant_editor"];
 
@@ -119,6 +120,7 @@ export const revokeMachineToken = mutation({
       throw new ConvexError("Unknown machine.");
     }
     await ctx.db.patch(id, { authTokenHash: undefined, status: "offline" });
+    await scheduleTenantCredentialRotation(ctx, member.tenantId);
     return { success: true };
   },
 });
@@ -227,6 +229,7 @@ export const removeMachine = mutation({
     // Deleting the row removes authTokenHash, so verifyMachineToken returns
     // null and every agent request gets the same 401 as a revoked token.
     await ctx.db.delete(id);
+    await scheduleTenantCredentialRotation(ctx, tenantId);
 
     await ctx.db.insert("auditLogs", {
       tenantId,

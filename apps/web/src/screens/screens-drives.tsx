@@ -2,6 +2,7 @@ import React from "react";
 import { DB } from "@/data";
 import { useQuery } from "convex/react";
 import { api } from "@/convexApi";
+import { useCatalogFiles } from "@/lib/catalog";
 import { groupCatalogFiles } from "@/catalog";
 import { formatBytes } from "@/lib/download";
 import {
@@ -231,7 +232,7 @@ type AnyRecord = Record<string, any>;
   }
 
   function DriveDetail({ params, go, toast, requestScan, requestAnalysis, actionBusy, tenantId }: ScreenProps) {
-    const catalog = useQuery(api.files.list, { driveId: params.id, limit: 200 });
+    const catalog = useCatalogFiles({ driveId: params.id, limit: 200 });
     const d = DB.driveById[params.id];
     if (!d) return <div className="page-inner"><div className="card card-pad muted">Drive not found.</div></div>;
     const files = (catalog || []).filter((f: any) => !f.deletedAt && (!tenantId || f.tenantId === tenantId));

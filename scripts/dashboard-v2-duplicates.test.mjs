@@ -117,6 +117,8 @@ function harness(groups = [], overrides = {}, legacy = false) {
           return transport(name, args);
         },
       };
+    if (name === "@/lib/catalog")
+      return { useQueueQuarantine: () => require("convex/react").useMutation(require("@/convexApi").api.cleanup.queueQuarantine) };
     throw new Error(`Unexpected duplicate-review dependency: ${name}`);
   }
   new Function("require", "module", "exports", legacy ? legacyCode : code)(

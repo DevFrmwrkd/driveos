@@ -3,13 +3,15 @@ import { internalMutation, internalQuery, mutation, query } from "./_generated/s
 import { internal } from "./_generated/api";
 import { requireMember, requireRole, inTenant } from "./access";
 import { insertApprovedJob } from "./jobUtils";
+import { markFilesMirrorDirty, tenantFilesMode } from "./filesBackend";
+import { CATALOG_PAUSED_MESSAGE, catalogFrozen, enqueueCatalogChange } from "./catalogOutboxQueue";
 import { windowsCatalogRoot, windowsVolumeRoot } from "../packages/shared/src/index";
 
 // Max file rows deleted per transaction when removing a drive's catalog. Convex
 // caps reads/writes per mutation (~a few thousand); a drive can hold millions of
 // files, so deletion is paged and self-reschedules until the catalog is empty.
 const DRIVE_FILE_DELETE_BATCH = 500;
-const DRIVE_IDENTITY_VERSION = 1;
+export const DRIVE_IDENTITY_VERSION = 1;
 const MAX_ROOT_IDENTITY_CANDIDATES = 200;
 
 async function authenticatedMachine(ctx: any, tenantId: string, machineId: string | undefined) {
@@ -26,7 +28,11 @@ async function driveIdentity(ctx: any, tenantId: string, machineId: string | und
 
 // Check both sides of each ownership key with indexed point/range reads. A
 // sample of the first file cannot prove a legacy multi-million-row catalog safe.
-async function catalogOwnership(ctx: any, driveId: any, tenantId: string, machineId: string) {
+// PR C: a drive whose rows live in Turso (tursoCatalogAt, set by the purge gate
+// or the first Turso upload with receipts) has a catalog without Convex rows;
+// the safety checks still read Convex and still fail closed.
+async function catalogOwnership(ctx: any, drive: any, tenantId: string, machineId: string) {
+  const driveId = drive._id;
   for (const operator of ["lt", "gt"]) {
     const foreignTenant = await ctx.db.query("files").withIndex("by_drive_catalog_owner", (q: any) =>
       q.eq("driveId", driveId)[operator]("tenantId", tenantId)).first();
@@ -37,7 +43,7 @@ async function catalogOwnership(ctx: any, driveId: any, tenantId: string, machin
   }
   const own = await ctx.db.query("files").withIndex("by_drive_catalog_owner", (q: any) =>
     q.eq("driveId", driveId).eq("tenantId", tenantId).eq("machineId", machineId)).first();
-  return { safe: true, hasCatalog: Boolean(own) };
+  return { safe: true, hasCatalog: Boolean(own) || (drive.tursoCatalogAt !== undefined && drive.machineId === machineId) };
 }
 
 async function ownedDrive(ctx: any, tenantId: string, machineId: string, volumeId: string, allowEmptyUnassigned: boolean) {
@@ -56,7 +62,7 @@ async function ownedDrive(ctx: any, tenantId: string, machineId: string, volumeI
         if ((candidate.identityVersion !== undefined && candidate.identityVersion !== DRIVE_IDENTITY_VERSION) ||
           windowsCatalogRoot(candidate.mountPath) !== windowsRoot)
           return { drive: null, safe: false, hasCatalog: false, canonicalConflict: true };
-        const ownership = await catalogOwnership(ctx, candidate._id, tenantId, machineId);
+        const ownership = await catalogOwnership(ctx, candidate, tenantId, machineId);
         if (!ownership.safe || (!candidate.machineId && !ownership.hasCatalog && !allowEmptyUnassigned))
           return { drive: null, safe: false, hasCatalog: ownership.hasCatalog, canonicalConflict: true };
         matches.push({ drive: candidate, ...ownership, canonicalConflict: false });
@@ -68,7 +74,7 @@ async function ownedDrive(ctx: any, tenantId: string, machineId: string, volumeI
   }
   const canonical = await driveIdentity(ctx, tenantId, machineId, volumeId, DRIVE_IDENTITY_VERSION);
   if (canonical) {
-    const ownership = await catalogOwnership(ctx, canonical._id, tenantId, machineId);
+    const ownership = await catalogOwnership(ctx, canonical, tenantId, machineId);
     return { drive: ownership.safe ? canonical : null, ...ownership, canonicalConflict: !ownership.safe };
   }
   const candidates = [
@@ -78,7 +84,7 @@ async function ownedDrive(ctx: any, tenantId: string, machineId: string, volumeI
   let ambiguous = false;
   for (const candidate of candidates) {
     if (!candidate) continue;
-    const ownership = await catalogOwnership(ctx, candidate._id, tenantId, machineId);
+    const ownership = await catalogOwnership(ctx, candidate, tenantId, machineId);
     if (ownership.safe && (candidate.machineId || ownership.hasCatalog || allowEmptyUnassigned))
       return { drive: candidate, ...ownership, canonicalConflict: false };
     ambiguous = true;
@@ -162,6 +168,7 @@ async function deleteDriveCatalog(
   label: string,
   machineId?: string
 ) {
+  if (await tenantFilesMode(ctx, tenantId) === "turso" && await catalogFrozen(ctx, tenantId)) throw new ConvexError(CATALOG_PAUSED_MESSAGE);
   // Delete the drive row first so it disappears from the dashboard at once.
   await ctx.db.delete(driveId);
 
@@ -174,6 +181,13 @@ async function deleteDriveCatalog(
     message: `Stopped tracking drive "${label}". Removing its file records in the background.`,
     createdAt: Date.now(),
   });
+
+  // A workspace on Turso: its Convex rows stay as they were at the switch;
+  // the outbox deletes the drive's Turso rows in pages of 500.
+  if (await tenantFilesMode(ctx, tenantId) === "turso") {
+    await enqueueCatalogChange(ctx, tenantId, "purgeDrive", { driveId: String(driveId) });
+    return;
+  }
 
   // Kick off paged file deletion (bounded per transaction, self-reschedules).
   await ctx.scheduler.runAfter(0, internal.drives.purgeDriveFiles, {
@@ -202,6 +216,7 @@ export const purgeDriveFiles = internalMutation({
     const page = await owned.take(DRIVE_FILE_DELETE_BATCH);
 
     for (const f of page) await ctx.db.delete(f._id);
+    if (page.length) await markFilesMirrorDirty(ctx, args.tenantId ?? page[0].tenantId, "drive_purge");
 
     if (page.length === DRIVE_FILE_DELETE_BATCH) {
       // More rows remain — continue in the next transaction.

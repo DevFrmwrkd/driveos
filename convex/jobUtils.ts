@@ -1,6 +1,7 @@
 import { ConvexError } from "convex/values";
 import { classifyFile } from "../packages/shared/src/index";
 import { queuedJobMessage } from "./activityMessage";
+import { tenantFilesMode } from "./filesBackend";
 
 export const PROTECTED_CLASSES = new Set(["RAW", "EXPORT_FINAL", "PROJECT_FILE", "ADMIN", "ARCHIVE_MANIFEST"]);
 export const CLEANUP_RECOMMENDATION_TYPES = new Set(["delete_cache", "delete_proxies", "remove_duplicate"]);
@@ -28,6 +29,9 @@ export async function fileMachine(ctx: any, file: any, tenantId: string): Promis
 
 export async function quarantineMachine(ctx: any, item: any, tenantId: string) {
   if (item.machineId) return item.machineId as string;
+  // A workspace on Turso no longer keeps current file rows in Convex; the
+  // switch requires every active item to name its machine (check 6).
+  if (await tenantFilesMode(ctx, tenantId) === "turso") throw new ConvexError("The original file's machine is no longer available.");
   const fileId = ctx.db.normalizeId("files", item.fileId);
   const file = fileId ? await ctx.db.get(fileId) : null;
   if (!file || file.tenantId !== tenantId) throw new ConvexError("The original file's machine is no longer available.");

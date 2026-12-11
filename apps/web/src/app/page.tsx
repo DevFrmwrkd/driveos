@@ -12,6 +12,7 @@ import { routeForScreen, routeFromHash as sharedRouteFromHash } from "./v2/route
 import { useQuery, useMutation, Authenticated, Unauthenticated, AuthLoading } from "convex/react";
 import { useAuthActions } from "@convex-dev/auth/react";
 import { api } from "@/convexApi";
+import { useCatalogFiles } from "@/lib/catalog";
 import { LoginScreen } from "@/screens/screens-login";
 import { WorkspaceAccess } from "@/screens/workspace-access";
 import { DownloadScreen } from "@/screens/screens-download";
@@ -329,7 +330,7 @@ function Workspace() {
   const convexRecommendations = useQuery(api.recommendations.list);
   const convexQuarantine = useQuery(api.cleanup.listQuarantine);
   const convexAudit = useQuery(api.audit.list);
-  const convexFiles = useQuery(api.files.list, { limit: 200 });
+  const convexFiles = useCatalogFiles({ limit: 200 });
   const convexScans = useQuery(api.scans.list);
   const convexAnalysis = useQuery(api.scans.analysisStatus);
   const convexTeam = useQuery(api.admin.listTeamMembers);

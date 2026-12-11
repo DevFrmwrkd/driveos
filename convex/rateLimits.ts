@@ -30,6 +30,14 @@ export const rateLimiter = new RateLimiter(components.rateLimiter, {
 
   // Dashboard: adding team members, keyed per team member.
   addMember: { kind: "token bucket", rate: 30, period: HOUR, capacity: 10 },
+
+  // Agent: short-lived Turso file-store credentials, keyed per machine. A
+  // 60-minute token is refreshed about once an hour per agent process.
+  filesStoreCredentials: { kind: "token bucket", rate: 12, period: HOUR, capacity: 6 },
+
+  // Dashboard: file reads for workspaces on Turso (filesRead.*), keyed per
+  // team member. Screens reload on catalog changes with a 3-second debounce.
+  filesRead: { kind: "token bucket", rate: 120, period: MINUTE, capacity: 120 },
 });
 
 // Called from the HTTP layer (httpActions can't use the rate limiter directly —
@@ -60,4 +68,16 @@ export const checkUploadBudget = internalMutation({
       count: Math.max(1, args.count),
     });
   },
+});
+
+// Per-member limit for filesRead.* actions.
+export const checkFilesReadLimit = internalMutation({
+  args: { userId: v.string() },
+  handler: async (ctx, args) => await rateLimiter.limit(ctx, "filesRead", { key: args.userId }),
+});
+
+// Per-machine limit for /api/filesStoreCredentials (called from http.ts).
+export const checkFilesStoreCredentialsLimit = internalMutation({
+  args: { machineId: v.string() },
+  handler: async (ctx, args) => await rateLimiter.limit(ctx, "filesStoreCredentials", { key: args.machineId }),
 });
