@@ -23,7 +23,7 @@ const TURSO_PAGE = 2000;
 const SAMPLE_SIZE = 200;
 const MAX_IDS = 100;
 const MAX_DUPLICATE_ROWS = 3_000_000;
-const MASK64 = (1n << 64n) - 1n;
+const MASK64 = (BigInt(1) << BigInt(64)) - BigInt(1); // no bigint literals: apps/web typechecks this file below ES2020
 
 class LostLease extends Error {}
 
