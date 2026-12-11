@@ -18,6 +18,7 @@ import { isRegenerablePath, verifyKeepCopy, type KeepCopyProof } from "./keepCop
 import { WatchQueue, WatchRootGuard, UnresolvedRemovals, catalogReceipts, catalogSnapshotFromCache, cachedParentIdentities, directoryIdentity, receiptMatchesScope, selectCatalogSnapshot, type CatalogReceipt, type CatalogSnapshot, type DirectoryIdentity } from "./watchQueue.js";
 import { requireCatalogReplay } from "./catalogReplay.js";
 import { BackendRedirectError, postBackendJson } from "./backendHttp.js";
+import { FilesMirror } from "./filesMirror.js";
 import { registeredWatchRoot, verifiedCatalogRoot, withoutScanRoot } from "./catalogRoots.js";
 import { watchTransport } from "./watchTransport.js";
 import { JOB_POLL_MIN_MS, JOB_POLL_MAX_MS, nextJobPollDelay, type JobPollResult } from "./jobPolling.js";
@@ -358,6 +359,20 @@ function recordSyncFailure(endpoint: string, message: string) {
   );
 }
 
+// Dual mode only: writes accepted catalog rows to this workspace's Turso
+// database. Its credential calls bypass syncToConvex, so an older backend's 404
+// never reaches the offline sync log. The token stays in memory.
+const filesMirror = new FilesMirror({
+  post: async (endpoint, payload) => {
+    const config = loadConfig();
+    const { response, text } = await postBackendJson(`${resolveConvexHttpUrl(config.convexUrl)}/api/${endpoint}`, payload, config.authToken,
+      { timeoutMs: 15_000, maxResponseBytes: 64 * 1024 });
+    let body: any = {};
+    try { body = text ? JSON.parse(text) : {}; } catch { /* Non-JSON reply: treated as unavailable. */ }
+    return { status: response.status, body };
+  },
+});
+
 async function syncToConvex(endpoint: string, payload: any) {
   const config = loadConfig();
   const baseUrl = resolveConvexHttpUrl(config.convexUrl);
@@ -368,7 +383,8 @@ async function syncToConvex(endpoint: string, payload: any) {
   let text: string;
   try {
     ({ response, text } = await postBackendJson(url, payload, config.authToken,
-      endpoint === "registerDrive" ? { catalogRootProtocol: 1 } : {}));
+      endpoint === "registerDrive" ? { catalogRootProtocol: 1 }
+        : (endpoint === "uploadBatch" || endpoint === "reportMissingFiles") && filesMirror.active ? { filesMirrorProtocol: 1 } : {}));
   } catch (err: any) {
     const message = err?.message || "Network request failed";
     console.warn(`[Convex Sync Stopped] ${endpoint} failed: ${message}`);
@@ -1057,6 +1073,8 @@ async function performScan(scanDir: string, config: DriveOSConfig, options: Scan
     location: config.location,
   });
   const machineId = machineRes.machineId || config.machineName;
+  filesMirror.beginPass();
+  await filesMirror.prepare();
 
   // Cloud-synced roots register as metadata-tracked (tier "cloud", filesystem
   // "cloud") so the dashboard never treats them as a normal local hot drive.
@@ -1137,6 +1155,7 @@ async function performScan(scanDir: string, config: DriveOSConfig, options: Scan
           stampUploaded(hashCache, batch, uploaded.receipts);
           result.uploadedCount += batch.length;
           saveHashCacheThrottled(hashCache);
+          await filesMirror.write(uploaded.mirror);
         })
         .catch((err: any) => {
           uploadStopped = true;
@@ -1255,6 +1274,7 @@ async function performScan(scanDir: string, config: DriveOSConfig, options: Scan
   // error. Preserve that outcome through jobs, one-shot commands and cycles.
   result.partial = uploadStopped || result.errorsCount > 0;
   result.uploadStopped = uploadStopped;
+  await filesMirror.finishPass();
   await syncToConvex("completeScan", {
     sessionId,
     status: result.partial ? "partial" : "completed",
@@ -1900,6 +1920,7 @@ program
       location: config.location,
     });
     const machineId = machineRes.machineId;
+    await filesMirror.prepare();
     const driveMetrics = getDriveMetrics(catalogRoot);
     const driveRes = await syncToConvex("registerDrive", {
       label: path.basename(catalogRoot),
@@ -2054,6 +2075,8 @@ program
         });
         const sessionId = scanRes.sessionId;
         let partial = false;
+        filesMirror.beginPass();
+        await filesMirror.prepare();
         for (let i = 0; i < batch.length; i += 100) {
           assertCanSync();
           const slice = batch.slice(i, i + 100).filter(change => {
@@ -2074,6 +2097,7 @@ program
               files: slice.map(change => ({ ...change.metadata!, ...(change.forceObservation ? { forceObservation: true } : {}) })),
             });
           } finally { for (const change of slice) queue.endUpload(change); }
+          await filesMirror.write(result.mirror);
           const receipts = new Map(catalogReceipts(result.receipts).filter(receipt => receiptMatchesScope(receipt, catalogScope)).map(receipt => [receipt.path, receipt]));
           for (const change of slice) {
             const meta = change.metadata!, receipt = receipts.get(change.path);
@@ -2138,6 +2162,7 @@ program
           const result = await syncToConvex("reportMissingFiles", {
             scanSessionId: sessionId, machineId, driveId, files: ready.map(entry => entry.receipt),
           });
+          await filesMirror.write(result.mirror);
           if (queue.deletionReceipts(ready, result.receipts) !== ready.length) partial = true;
           for (const entry of ready) {
             if (!entry.receipt && entry.conflictRefreshes && queue.isCurrent(entry.path, entry.generation)) {
@@ -2161,6 +2186,7 @@ program
         if (error instanceof RateLimitedError) retryAfter = Date.now() + error.retryAfterSeconds * 1000;
         console.warn(`[Watcher Sync] Holding ${queue.size} change(s) for retry: ${error.message}`);
       } finally {
+        await filesMirror.finishPass();
         try { if (persistedCache) { clearUploadStamps(persistedCache); saveHashCache(persistedCache); } }
         finally { await releaseScanLock(); }
       }

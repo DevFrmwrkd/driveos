@@ -3,6 +3,7 @@ import { internalMutation, internalQuery, mutation, query } from "./_generated/s
 import { internal } from "./_generated/api";
 import { requireMember, requireRole, inTenant } from "./access";
 import { insertApprovedJob } from "./jobUtils";
+import { markFilesMirrorDirty } from "./filesBackend";
 import { windowsCatalogRoot, windowsVolumeRoot } from "../packages/shared/src/index";
 
 // Max file rows deleted per transaction when removing a drive's catalog. Convex
@@ -202,6 +203,7 @@ export const purgeDriveFiles = internalMutation({
     const page = await owned.take(DRIVE_FILE_DELETE_BATCH);
 
     for (const f of page) await ctx.db.delete(f._id);
+    if (page.length) await markFilesMirrorDirty(ctx, args.tenantId ?? page[0].tenantId, "drive_purge");
 
     if (page.length === DRIVE_FILE_DELETE_BATCH) {
       // More rows remain — continue in the next transaction.

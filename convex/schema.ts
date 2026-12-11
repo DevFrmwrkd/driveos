@@ -224,6 +224,34 @@ export default defineSchema({
     .index("by_drive_active", ["driveId", "deletedAt"])
     .index("by_tenant_active", ["tenantId", "deletedAt"]),
 
+  // One Turso database per workspace (see RUNBOOK.md). Operational state only:
+  // never a token, never a file path.
+  filesStoreDatabases: defineTable({
+    tenantId: v.string(), dbName: v.string(), group: v.string(),
+    hostname: v.optional(v.string()),
+    status: v.union(v.literal("provisioning"), v.literal("migrating"), v.literal("ready"), v.literal("failed")),
+    schemaVersion: v.number(), // last fully applied migration (0 = none)
+    claimToken: v.optional(v.string()), claimExpiresAt: v.optional(v.number()),
+    lastError: v.optional(v.string()), // at most 200 characters, sanitized
+    lastAttemptAt: v.optional(v.number()),
+    mirrorDirtySince: v.optional(v.number()), mirrorDirtyReason: v.optional(v.string()),
+    backfillInProgressRunId: v.optional(v.string()),
+    lastBackfillCompletedAt: v.optional(v.number()), lastBackfillRunId: v.optional(v.string()),
+    lastVerify: v.optional(v.object({ runId: v.string(), at: v.number(), verdict: v.string() })),
+    createdAt: v.number(), updatedAt: v.number(),
+  }).index("by_tenant", ["tenantId"]),
+
+  filesStoreRuns: defineTable({
+    kind: v.union(v.literal("backfill"), v.literal("verify")),
+    status: v.union(v.literal("running"), v.literal("completed"), v.literal("failed"), v.literal("cancelled")),
+    dryRun: v.boolean(), tenantIds: v.array(v.string()), skippedTenantIds: v.array(v.string()),
+    position: v.any(),
+    startedAt: v.number(), updatedAt: v.number(), completedAt: v.optional(v.number()),
+    leaseExpiresAt: v.number(),
+    totals: v.any(), report: v.any(), // ids and counts only, capped in code
+    error: v.optional(v.string()),
+  }).index("by_kind_status", ["kind", "status"]),
+
   projects: defineTable({
     tenantId: v.optional(v.string()),
     name: v.string(),

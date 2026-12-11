@@ -1,0 +1,74 @@
+import { v } from "convex/values";
+import { internalAction } from "./_generated/server";
+import { internal } from "./_generated/api";
+import { filesStoreConfig, safeError } from "./filesStoreConfig";
+import { platformFor, provisionTenantDatabase } from "./filesStoreProvision";
+import { PlatformError } from "../packages/shared/src/filesStore/platform";
+import { LATEST_SCHEMA_VERSION } from "../packages/shared/src/filesStore/migrations.generated";
+
+// Turso Platform API work for the per-workspace file store. Results carry
+// statuses and counts only, never tokens.
+
+export const provisionTenant = internalAction({
+  args: { tenantId: v.string() },
+  handler: async (ctx, args): Promise<any> => await provisionTenantDatabase(ctx, args.tenantId),
+});
+
+// Applies pending migrations to every registered database below the latest
+// schema version. Credentials are only issued for databases at the latest one.
+export const migrateAll = internalAction({
+  args: {},
+  handler: async (ctx): Promise<any> => {
+    const rows: any[] = await ctx.runQuery(internal.filesStore.listRegistry, {});
+    const results = [];
+    for (const row of rows) {
+      if (row.status === "ready" && row.schemaVersion >= LATEST_SCHEMA_VERSION) {
+        results.push({ tenantId: row.tenantId, status: "current" });
+        continue;
+      }
+      const result: any = await provisionTenantDatabase(ctx, row.tenantId);
+      results.push({ tenantId: row.tenantId, status: result.status, ...(result.error ? { error: result.error } : {}) });
+    }
+    return results;
+  },
+});
+
+const ROTATE_RETRIES = 3;
+
+export const rotateTenantCredentials = internalAction({
+  args: { tenantId: v.string(), attempt: v.optional(v.number()) },
+  handler: async (ctx, args): Promise<any> => {
+    const loaded = filesStoreConfig();
+    if (!loaded.ok) return { status: "not_configured" };
+    const row: any = await ctx.runQuery(internal.filesStore.tenantDatabase, { tenantId: args.tenantId });
+    if (!row?.hostname) return { status: "no_database" };
+    try {
+      await platformFor(loaded.config).rotateTokens(row.dbName);
+      return { status: "rotated" };
+    } catch (error) {
+      const attempt = args.attempt ?? 0;
+      if (attempt < ROTATE_RETRIES)
+        await ctx.scheduler.runAfter((attempt + 1) * 30_000, internal.filesStoreActions.rotateTenantCredentials, { tenantId: args.tenantId, attempt: attempt + 1 });
+      return { status: "failed", attempt, error: safeError(error, [loaded.config.apiToken]) };
+    }
+  },
+});
+
+// Reports whether the Platform API token can list the configured group.
+// Prints statuses only. A 403 here means the owner must issue a new token.
+export const checkPlatformAccess = internalAction({
+  args: {},
+  handler: async (ctx): Promise<any> => {
+    const loaded = filesStoreConfig();
+    if (!loaded.ok) return { configured: false, problems: loaded.problems };
+    const registry: any[] = await ctx.runQuery(internal.filesStore.listRegistry, {});
+    try {
+      const databases = await platformFor(loaded.config).listDatabases();
+      return { configured: true, list: "ok", group: loaded.config.group, prefix: loaded.config.dbPrefix,
+        prefixedDatabases: databases.length, registryRows: registry.length };
+    } catch (error) {
+      return { configured: true, list: error instanceof PlatformError ? `${error.kind}${error.status ? ` (HTTP ${error.status})` : ""}` : "error",
+        error: safeError(error, [loaded.config.apiToken]), registryRows: registry.length };
+    }
+  },
+});

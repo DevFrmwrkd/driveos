@@ -1,0 +1,108 @@
+import { ConvexError, v } from "convex/values";
+import { internalMutation } from "./_generated/server";
+import { markFilesMirrorDirty } from "./filesBackend";
+
+// Synthetic catalog rows for the dev-only Turso run (RUNBOOK.md, PR A). Every
+// row lives under /driveos-synthetic/ and carries metadata.synthetic = true.
+// Guarded twice: DRIVEOS_ENABLE_SYNTHETIC_SEED=1 and never the prod deployment.
+
+const ROOT = "/driveos-synthetic";
+const CONFLICT_PATH = `${ROOT}/conflict/pair.mov`;
+const PROD_DEPLOYMENT = "determined-anaconda-827";
+
+function assertDevSeedAllowed() {
+  if (process.env.DRIVEOS_ENABLE_SYNTHETIC_SEED !== "1") throw new ConvexError("Synthetic seeding is disabled on this deployment.");
+  if ((process.env.CONVEX_CLOUD_URL ?? "").includes(PROD_DEPLOYMENT)) throw new ConvexError("Synthetic seeding never runs on production.");
+}
+
+const isSynthetic = (doc: any) => typeof doc.path === "string" && doc.path.startsWith(`${ROOT}/`) && doc.metadata?.synthetic === true;
+
+async function tenantDrive(ctx: any, tenantId: string, driveId: string) {
+  const id = ctx.db.normalizeId("drives", driveId);
+  const drive = id ? await ctx.db.get(id) : null;
+  if (!drive || drive.tenantId !== tenantId) throw new ConvexError("Unknown workspace drive.");
+  return drive;
+}
+
+export const seed = internalMutation({
+  args: { tenantId: v.string(), driveId: v.string() },
+  handler: async (ctx, args) => {
+    assertDevSeedAllowed();
+    const drive = await tenantDrive(ctx, args.tenantId, args.driveId);
+    const now = Date.now();
+    const base = (path: string, i: number, patch: Record<string, unknown> = {}) => ({
+      tenantId: args.tenantId, driveId: String(drive._id), machineId: drive.machineId, source: "local", path,
+      name: path.split("/").pop()!, extension: "mov", sizeBytes: 2_000_000 + i * 1000,
+      createdAtFile: 1_733_000_000_000 + i, modifiedAtFile: 1_733_000_000_000 + i, lastSeenAt: now,
+      quickHash: `synthetic-q-${i}`, classification: "RAW", riskLevel: "red", storageTier: "hot",
+      isGenerated: false, isRaw: true, isFinal: false, isProjectFile: false, observationRevision: 1,
+      metadata: { synthetic: true, seed: i }, ...patch,
+    });
+    const ids: Record<string, string[]> = { deleted: [], legacy: [], fractional: [], metadata: [], conflict: [], cloud: [] };
+    for (let i = 0; i < 3; i++)
+      ids.deleted.push(String(await ctx.db.insert("files", base(`${ROOT}/deleted/${i}.mov`, 100 + i, { deletedAt: now - 1000 * i, observationRevision: 2 }))));
+    for (let i = 0; i < 2; i++) {
+      const { tenantId: _omit, ...legacy } = base(`${ROOT}/legacy/${i}.mov`, 200 + i);
+      ids.legacy.push(String(await ctx.db.insert("files", legacy as any)));
+    }
+    for (let i = 0; i < 2; i++)
+      ids.fractional.push(String(await ctx.db.insert("files", base(`${ROOT}/fractional/${i}.mov`, 300 + i,
+        { createdAtFile: 1_733_000_000_000.123 + i, modifiedAtFile: 1_733_912_345_678.9012 + i }))));
+    ids.metadata.push(String(await ctx.db.insert("files", base(`${ROOT}/metadata/clip.mov`, 400,
+      { metadata: { synthetic: true, camera: { body: "A7S III", lens: [24, 70] }, tags: ["b-roll", "day 2"], rating: 4.5 } }))));
+    // Two Convex rows for one (drive, path): verify must fail until resolved.
+    for (let i = 0; i < 2; i++) ids.conflict.push(String(await ctx.db.insert("files", base(CONFLICT_PATH, 500 + i))));
+    const connectionId = await ctx.db.insert("cloudConnections", {
+      tenantId: args.tenantId, provider: "google_drive", accountEmail: "synthetic-cloud@driveos.test", status: "demo",
+      quotaBytesTotal: 1e12, quotaBytesUsed: 1e9, lastSyncAt: now, createdAt: now,
+    });
+    for (let i = 0; i < 3; i++) ids.cloud.push(String(await ctx.db.insert("cloudFiles", {
+      tenantId: args.tenantId, provider: "google_drive", providerFileId: `synthetic-${now}-${i}`, cloudConnectionId: String(connectionId),
+      name: `cloud-${i}.mp4`, path: `${ROOT}/cloud/cloud-${i}.mp4`, parentId: "synthetic-root", sizeBytes: 5_000_000 + i,
+      mimeType: "video/mp4", modifiedTime: 1_733_000_000_000.25 + i, trashed: i === 2, classification: "EXPORT_FINAL",
+      metadata: { synthetic: true },
+    })));
+    return { counts: Object.fromEntries(Object.entries(ids).map(([key, list]) => [key, list.length])), conflictIds: ids.conflict, legacyIds: ids.legacy };
+  },
+});
+
+// Deletes the newer row of the deliberate (drive, path) pair.
+export const resolveConflict = internalMutation({
+  args: { tenantId: v.string(), driveId: v.string() },
+  handler: async (ctx, args) => {
+    assertDevSeedAllowed();
+    const drive = await tenantDrive(ctx, args.tenantId, args.driveId);
+    const pair = (await ctx.db.query("files").withIndex("by_drive_path", q => q.eq("driveId", String(drive._id)).eq("path", CONFLICT_PATH)).collect())
+      .filter(isSynthetic).sort((a, b) => a._creationTime - b._creationTime);
+    if (pair.length < 2) return { deleted: 0, remaining: pair.length };
+    for (const row of pair.slice(1)) await ctx.db.delete(row._id);
+    await markFilesMirrorDirty(ctx, args.tenantId, "dev_seed");
+    return { deleted: pair.length - 1, remaining: 1, keptId: String(pair[0]._id) };
+  },
+});
+
+// Removes synthetic rows (paged; call until done is true).
+export const clear = internalMutation({
+  args: { tenantId: v.string() },
+  handler: async (ctx, args) => {
+    assertDevSeedAllowed();
+    let deleted = 0;
+    for (const tenantId of [args.tenantId, undefined]) {
+      const rows = (await ctx.db.query("files").withIndex("by_tenant_active", q => q.eq("tenantId", tenantId)).take(4000)).filter(isSynthetic);
+      for (const row of rows.slice(0, 500 - deleted)) {
+        if (tenantId === undefined) {
+          const drive = row.driveId ? await ctx.db.get(ctx.db.normalizeId("drives", row.driveId)!) : null;
+          if (drive?.tenantId !== args.tenantId) continue;
+        }
+        await ctx.db.delete(row._id); deleted++;
+      }
+    }
+    const cloud = (await ctx.db.query("cloudFiles").withIndex("by_tenant", q => q.eq("tenantId", args.tenantId)).take(1000)).filter(isSynthetic);
+    for (const row of cloud) { await ctx.db.delete(row._id); deleted++; }
+    const connections = (await ctx.db.query("cloudConnections").withIndex("by_tenant", q => q.eq("tenantId", args.tenantId)).collect())
+      .filter(row => row.accountEmail === "synthetic-cloud@driveos.test");
+    for (const row of connections) await ctx.db.delete(row._id);
+    if (deleted) await markFilesMirrorDirty(ctx, args.tenantId, "dev_seed");
+    return { deleted, done: deleted < 500 };
+  },
+});

@@ -3,6 +3,9 @@ import { internalMutation, internalQuery, query } from "./_generated/server";
 import type { Id } from "./_generated/dataModel";
 import { requireMember, inTenant } from "./access";
 import { catalogFingerprintMatches, catalogKnownFingerprintMatches, catalogPathWithin, catalogReceipt, MAX_CATALOG_RECEIPTS } from "./catalogObservations";
+import { filesBackend, markFilesMirrorDirty } from "./filesBackend";
+import { toFileRow } from "./filesStoreRows";
+import type { FileRow } from "../packages/shared/src/filesStore/rows";
 
 const MIN_GENERIC_CATALOG_FILE_SIZE_BYTES = 1024 * 1024;
 const MAX_LEGACY_PATH_CANDIDATES = 100;
@@ -31,6 +34,12 @@ async function dirtyCatalog(ctx: any, tenantId: string, changed: number) {
   const state = await ctx.db.query("analysisState").withIndex("by_tenant", (q: any) => q.eq("tenantId", tenantId)).first();
   if (state) await ctx.db.patch(state._id, { dirtyCount: state.dirtyCount + changed, catalogGeneration: (state.catalogGeneration ?? 0) + 1 });
   else await ctx.db.insert("analysisState", { tenantId, dirtyCount: changed, scheduled: false, lastRunAt: 0, catalogGeneration: 1, analyzedGeneration: 0 });
+}
+
+// Dual mode with an agent that writes rows to Turso: collect every row this
+// call inserted or patched (last write per id wins). Otherwise null.
+function mirrorCollector(protocol: number | undefined) {
+  return filesBackend().effective === "dual" && protocol === 1 ? new Map<string, FileRow>() : null;
 }
 
 // Legacy approved jobs can lack a file reservation marker. Check bounded active
@@ -119,6 +128,7 @@ export const uploadBatch = internalMutation({
     driveId: v.optional(v.string()),
     tenantId: v.optional(v.string()),
     catalogReceiptProtocol: v.optional(v.number()),
+    filesMirrorProtocol: v.optional(v.number()),
     files: v.array(
       v.object({
         path: v.string(),
@@ -152,6 +162,8 @@ export const uploadBatch = internalMutation({
     if (args.catalogReceiptProtocol !== undefined && !receiptProtocol) throw new ConvexError("Unsupported catalog receipt protocol.");
     const scope = await catalogScope(ctx, args, receiptProtocol);
     const receipts = [];
+    const mirror = mirrorCollector(args.filesMirrorProtocol);
+    let forcedObservations = 0;
 
     // A caller-supplied project is an ownership key, not a path guess. Reject
     // foreign or malformed IDs before this batch can attach files to them.
@@ -282,6 +294,8 @@ export const uploadBatch = internalMutation({
             const observationRevision = (existing.observationRevision ?? 0) + 1;
             await ctx.db.patch(existing._id, { observationRevision });
             receipts.push(catalogReceipt({ ...existing, observationRevision }));
+            forcedObservations++;
+            mirror?.set(String(existing._id), toFileRow({ ...existing, observationRevision }, timestamp));
           } else if (receiptProtocol) receipts.push(catalogReceipt(existing));
           continue;
         }
@@ -312,6 +326,7 @@ export const uploadBatch = internalMutation({
         };
         await ctx.db.patch(existing._id, patch);
         if (receiptProtocol) receipts.push(catalogReceipt({ ...existing, ...patch }));
+        mirror?.set(String(existing._id), toFileRow({ ...existing, ...patch }, timestamp));
       } else {
         newFilesCount++;
         const inserted = {
@@ -341,6 +356,7 @@ export const uploadBatch = internalMutation({
         const fileId = await ctx.db.insert("files", inserted);
         if (!args.driveId) legacyFileIds.set(f.path, fileId);
         if (receiptProtocol) receipts.push(catalogReceipt({ ...inserted, _id: fileId }));
+        mirror?.set(String(fileId), toFileRow({ ...inserted, _id: fileId }, timestamp));
       }
     }
 
@@ -357,6 +373,8 @@ export const uploadBatch = internalMutation({
     // (debounced) post-scan analysis. Unchanged re-uploads never arm it.
     const dirtyDelta = newFilesCount + changedFilesCount;
     await dirtyCatalog(ctx, tenantId, dirtyDelta);
+    // An agent without the Turso protocol cannot mirror these writes.
+    if (!mirror && dirtyDelta + forcedObservations > 0) await markFilesMirrorDirty(ctx, tenantId, "legacy_agent_upload");
 
     return {
       success: true,
@@ -365,6 +383,7 @@ export const uploadBatch = internalMutation({
       changedFiles: changedFilesCount,
       ignoredSmallFiles: ignoredSmallFilesCount,
       ...(receiptProtocol ? { receipts } : {}),
+      ...(mirror ? { mirror: { rows: [...mirror.values()] } } : {}),
     };
   },
 });
@@ -411,6 +430,7 @@ export const getCatalogReceipts = internalQuery({
 // authority for its own drive and active watched scan root.
 export const reportMissingFiles = internalMutation({
   args: { scanSessionId: v.string(), machineId: v.string(), driveId: v.string(), tenantId: v.optional(v.string()),
+    filesMirrorProtocol: v.optional(v.number()),
     files: v.array(v.object({ ...fingerprintFields, fileId: v.string(), catalogVersion: v.number(),
       driveId: v.optional(v.string()), machineId: v.optional(v.string()) })) },
   handler: async (ctx, args) => {
@@ -418,6 +438,7 @@ export const reportMissingFiles = internalMutation({
     const { tenantId, session } = await catalogScope(ctx, args);
     const reservations = await cleanupReservations(ctx, tenantId, args.machineId);
     const receipts = [];
+    const mirror = mirrorCollector(args.filesMirrorProtocol);
     let deleted = 0;
     for (const expected of args.files) {
       if (!Number.isSafeInteger(expected.catalogVersion) || expected.catalogVersion < 0 || !catalogPathWithin(expected.path, session.rootPath) ||
@@ -441,12 +462,15 @@ export const reportMissingFiles = internalMutation({
       if ((file.observationRevision ?? 0) !== expected.catalogVersion || !catalogFingerprintMatches(file, expected)) {
         receipts.push({ path: expected.path, status: "conflict" }); continue;
       }
-      await ctx.db.patch(file._id, { deletedAt: Date.now(), observationRevision: (file.observationRevision ?? 0) + 1 });
+      const deletion = { deletedAt: Date.now(), observationRevision: (file.observationRevision ?? 0) + 1 };
+      await ctx.db.patch(file._id, deletion);
+      mirror?.set(String(file._id), toFileRow({ ...file, ...deletion }, deletion.deletedAt));
       deleted++;
       receipts.push({ path: expected.path, status: "deleted" });
     }
     await dirtyCatalog(ctx, tenantId, deleted);
-    return { success: true, receipts };
+    if (!mirror && deleted > 0) await markFilesMirrorDirty(ctx, tenantId, "legacy_agent_delete");
+    return { success: true, receipts, ...(mirror ? { mirror: { rows: [...mirror.values()] } } : {}) };
   },
 });
 

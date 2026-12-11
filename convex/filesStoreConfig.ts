@@ -1,0 +1,35 @@
+// Turso file-store configuration from Convex env. Read inside handlers only.
+// Missing or invalid config means the store is "not_configured": agents get
+// mode "convex" and no database is ever created.
+import { validDbPrefix } from "../packages/shared/src/filesStore/platform";
+
+export interface FilesStoreConfig {
+  org: string; apiToken: string; group: string; dbPrefix: string;
+  maxDatabases: number; agentTokenMinutes: number;
+}
+
+export function filesStoreConfig(env: Record<string, string | undefined> = process.env):
+  { ok: true; config: FilesStoreConfig } | { ok: false; reason: "not_configured"; problems: string[] } {
+  const problems: string[] = [];
+  const org = env.TURSO_ORG ?? "", apiToken = env.TURSO_API_TOKEN ?? "", group = env.TURSO_GROUP ?? "", dbPrefix = env.TURSO_DB_PREFIX ?? "";
+  if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(org)) problems.push("TURSO_ORG");
+  if (!apiToken) problems.push("TURSO_API_TOKEN");
+  if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(group)) problems.push("TURSO_GROUP");
+  if (!validDbPrefix(dbPrefix)) problems.push("TURSO_DB_PREFIX");
+  const maxRaw = env.TURSO_MAX_DATABASES === undefined || env.TURSO_MAX_DATABASES === "" ? 25 : Number(env.TURSO_MAX_DATABASES);
+  if (!Number.isSafeInteger(maxRaw) || maxRaw < 0 || maxRaw > 10_000) problems.push("TURSO_MAX_DATABASES");
+  const minutesRaw = env.TURSO_AGENT_TOKEN_MINUTES === undefined || env.TURSO_AGENT_TOKEN_MINUTES === "" ? 60 : Number(env.TURSO_AGENT_TOKEN_MINUTES);
+  if (!Number.isFinite(minutesRaw)) problems.push("TURSO_AGENT_TOKEN_MINUTES");
+  if (problems.length) return { ok: false, reason: "not_configured", problems };
+  return {
+    ok: true,
+    config: { org, apiToken, group, dbPrefix, maxDatabases: maxRaw, agentTokenMinutes: Math.min(240, Math.max(15, Math.round(minutesRaw))) },
+  };
+}
+
+/** Sanitized, bounded error text for registry rows and run reports. */
+export function safeError(error: unknown, secrets: string[] = []): string {
+  let text = error instanceof Error ? `${error.name}: ${error.message}` : String(error ?? "error");
+  for (const secret of secrets) if (secret) text = text.split(secret).join("[redacted]");
+  return text.replace(/[\r\n]+/g, " ").slice(0, 200);
+}

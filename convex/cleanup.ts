@@ -10,6 +10,7 @@ import { CLEANUP_RESOLUTION, cleanupMayResolve, resolvedByCleanup, unmarkedUserD
 import { requestRestoreAnalysis } from "./scans";
 import { analysisStateForTenant, publicationInProgress } from "./catalogAnalysis";
 import { makeActivityFailureSnapshot } from "./activityFailure";
+import { markFilesMirrorDirty } from "./filesBackend";
 
 const EDITORS = ["admin", "producer", "editor", "assistant_editor"];
 const ACTIVE_QUARANTINE = new Set(["quarantined", "pending_restore", "pending_purge"]);
@@ -616,6 +617,7 @@ async function finishRestore(ctx: any, item: any, tenantId: string) {
   const file = fid ? inTenant(await ctx.db.get(fid), tenantId) : null;
   if (file) {
     await ctx.db.patch(file._id, { deletedAt: undefined, lastSeenAt: now, observationRevision: (file.observationRevision ?? 0) + 1 });
+    await markFilesMirrorDirty(ctx, tenantId, "restore");
     await rejoinDuplicateCluster(ctx, file, tenantId, now);
     // Readers hide cached groups until this tenant's queued analysis validates
     // the restored catalog, so the group returns without another scan.
@@ -714,6 +716,7 @@ export const updateJobStatus = internalMutation({ args: {
         }
       }
     }
+    if (createdItems.length) await markFilesMirrorDirty(ctx, tenantId, "quarantine");
     if (job.purgeAfter && createdItems.length) {
       if (createdItems.some(item => item.requiresKeepCopy && !validKeepCopyProof(item.keepCopyProof, item, job.machineId!))) {
         result.purgeBlockedReason = KEEP_COPY_REVIEW;

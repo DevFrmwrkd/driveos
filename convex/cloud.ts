@@ -1,6 +1,7 @@
 import { v } from "convex/values";
 import { mutation, query } from "./_generated/server";
 import { requireMember, inTenant } from "./access";
+import { markFilesMirrorDirty } from "./filesBackend";
 
 export const listConnections = query({
   args: {},
@@ -150,6 +151,7 @@ export const uploadCloudFileBatch = mutation({
     await ctx.db.patch(connectionIdObj, {
       lastSyncAt: timestamp,
     });
+    if (args.files.length) await markFilesMirrorDirty(ctx, tenantId, "cloud_upload");
 
     await ctx.db.insert("auditLogs", {
       tenantId,

@@ -1,0 +1,231 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { createFakeTurso } from "./lib/fake-turso.mjs";
+import { generatedFile, generatedSource, readMigrations } from "./files-store-embed-migrations.mjs";
+
+// SQL-level checks for the Turso file store: migrations, upsert fences,
+// value encoding and the duplicate-group SQL, run on node:sqlite through the
+// real pipeline client (built by `npm run build --workspace=packages/shared`).
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const require = createRequire(import.meta.url);
+const store = require(path.join(root, "packages/shared/dist/filesStore/index.js"));
+const platform = require(path.join(root, "packages/shared/dist/filesStore/platform.js"));
+const { createPipelineClient, applyMigrations, upsertFileRowsStatements, upsertCloudFileRowsStatements, validateFileRow, fileRowFromSql,
+  canonicalFileRow, duplicateGroupsOf, DUPLICATE_GROUPS_SQL, decodeSqlValue, encodeSqlValue, FilesStoreError, LATEST_SCHEMA_VERSION, MIGRATIONS } = store;
+
+function fileRow(patch = {}) {
+  return {
+    id: "k17abc0000000000000000000000001", driveId: "drive1", machineId: "machine1", projectId: null, source: "local",
+    path: "/Volumes/Media/a.mov", name: "a.mov", extension: "mov", sizeBytes: 5_000_000,
+    createdAtFile: 1_700_000_000_000.25, modifiedAtFile: 1_700_000_123_456.789, lastSeenAt: 1_700_000_200_000, deletedAt: null,
+    observationRevision: 1, quickHash: "q1", fullHash: null, classification: "RAW", riskLevel: "red", storageTier: "hot",
+    isGenerated: false, isRaw: true, isFinal: false, isProjectFile: false, metadata: null, syncedAt: 1000, ...patch,
+  };
+}
+
+async function migrated() {
+  const turso = createFakeTurso();
+  const db = turso.standalone("driveos-test-t1");
+  const client = createPipelineClient({ url: db.url, token: db.token, fetch: turso.fetch });
+  await applyMigrations(client, 1);
+  return { turso, db, client };
+}
+const rowsOf = async (client, sql, args = []) => (await client.execute([{ sql, args }]))[0].rows;
+
+test("migrations apply twice, keep the same schema and create the required indexes", async () => {
+  const turso = createFakeTurso();
+  const db = turso.standalone("driveos-test-m");
+  const client = createPipelineClient({ url: db.url, token: db.token, fetch: turso.fetch });
+  const first = await applyMigrations(client, 1);
+  assert.deepEqual(first, { applied: [1], version: LATEST_SCHEMA_VERSION });
+  const master = () => db.sqlite.prepare("SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all();
+  const before = master();
+  // Re-running every statement directly must also succeed (the re-runnable rule).
+  for (const migration of MIGRATIONS) await client.execute(migration.statements.map(sql => ({ sql })));
+  const second = await applyMigrations(client, 2);
+  assert.deepEqual(second, { applied: [], version: LATEST_SCHEMA_VERSION });
+  assert.deepEqual(master(), before);
+  const indexes = Object.fromEntries(db.sqlite.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL").all().map(row => [row.name, row.sql]));
+  assert.match(indexes.files_drive_path, /CREATE UNIQUE INDEX .*files\(drive_id, path\)/);
+  assert.match(indexes.files_full_hash, /files\(full_hash\)/);
+  assert.match(indexes.files_quick_hash_size, /files\(quick_hash, size_bytes\)/);
+  assert.match(indexes.files_project, /files\(project_id\)/);
+  assert.match(indexes.files_classification, /files\(classification\)/);
+  assert.match(indexes.cloud_files_provider_file, /CREATE UNIQUE INDEX .*cloud_files\(provider, provider_file_id\)/);
+  assert.equal(Object.keys(indexes).filter(name => name.startsWith("files_")).length, 5, "keep the files index list minimal");
+  assert.deepEqual(db.sqlite.prepare("SELECT version, name FROM schema_migrations").all().map(row => ({ ...row })), [{ version: 1, name: "0001_init" }]);
+});
+
+test("the embedded migrations equal the .sql files, and checksum drift is refused", async () => {
+  const actual = fs.readFileSync(generatedFile, "utf8").replace(/\r\n/g, "\n");
+  assert.equal(actual, generatedSource(), "Run node scripts/files-store-embed-migrations.mjs");
+  assert.deepEqual(MIGRATIONS.map(m => m.checksum), readMigrations().map(m => m.checksum));
+  const { client, db } = await migrated();
+  db.sqlite.prepare("UPDATE schema_migrations SET checksum = 'tampered' WHERE version = 1").run();
+  await assert.rejects(applyMigrations(client, 3), /migration checksum drift v1/);
+});
+
+test("upserts: higher revisions win, lower ones are ignored, equal revisions need a newer sync and a real change", async () => {
+  const { client } = await migrated();
+  const write = async row => (await client.execute(upsertFileRowsStatements([row])))[0];
+  const read = async () => fileRowFromSql((await rowsOf(client, "SELECT * FROM files"))[0]);
+  assert.equal((await write(fileRow())).affectedRowCount, 1);
+  assert.equal((await write(fileRow({ observationRevision: 2, sizeBytes: 6_000_000, syncedAt: 900 }))).affectedRowCount, 1, "a higher revision wins even with an older sync time");
+  assert.equal((await read()).sizeBytes, 6_000_000);
+  assert.equal((await write(fileRow({ observationRevision: 1, sizeBytes: 1, syncedAt: 5000 }))).affectedRowCount, 0, "a lower revision is ignored");
+  assert.equal((await read()).sizeBytes, 6_000_000);
+  // Quarantine sets deletedAt without a revision bump: the newer sync wins.
+  assert.equal((await write(fileRow({ observationRevision: 2, sizeBytes: 6_000_000, deletedAt: 1_700_000_300_000, syncedAt: 2000 }))).affectedRowCount, 1);
+  assert.equal((await read()).deletedAt, 1_700_000_300_000);
+  assert.equal((await write(fileRow({ observationRevision: 2, sizeBytes: 6_000_000, deletedAt: null, syncedAt: 1500 }))).affectedRowCount, 0, "an older sync at the same revision is ignored");
+  // An unchanged row writes nothing, whatever its sync time.
+  const unchanged = await write(fileRow({ observationRevision: 2, sizeBytes: 6_000_000, deletedAt: 1_700_000_300_000, syncedAt: 9000 }));
+  assert.equal(unchanged.affectedRowCount, 0);
+  assert.equal(unchanged.rowsWritten, 0);
+});
+
+test("a UNIQUE (drive_id, path) conflict fails only its statement, with kind constraint", async () => {
+  const { client } = await migrated();
+  await client.execute(upsertFileRowsStatements([fileRow()]));
+  const clash = fileRow({ id: "k17abc0000000000000000000000002" });
+  const other = fileRow({ id: "k17abc0000000000000000000000003", path: "/Volumes/Media/b.mov" });
+  const settled = await client.executeSettled([...upsertFileRowsStatements([clash]), ...upsertFileRowsStatements([other])]);
+  assert.ok(settled[0] instanceof FilesStoreError);
+  assert.equal(settled[0].kind, "constraint");
+  assert.equal(settled[0].statementIndex, 0);
+  assert.equal(settled[1].affectedRowCount, 1, "the next statement still runs");
+  await assert.rejects(client.execute(upsertFileRowsStatements([clash])), error => error.kind === "constraint");
+  // NULL drive ids are not constrained by the unique index.
+  await client.execute(upsertFileRowsStatements([fileRow({ id: "n1", driveId: null }), fileRow({ id: "n2", driveId: null })]));
+  assert.equal((await rowsOf(client, "SELECT COUNT(*) AS n FROM files WHERE drive_id IS NULL"))[0].n, 2);
+});
+
+test("multi-row statements hold at most 100 rows and cloud files use the synced_at fence", async () => {
+  const rows = Array.from({ length: 250 }, (_, i) => fileRow({ id: `id${i}`, path: `/p/${i}` }));
+  const statements = upsertFileRowsStatements(rows);
+  assert.deepEqual(statements.map(s => s.args.length / 25), [100, 100, 50]);
+  assert.throws(() => upsertFileRowsStatements(rows, 101), /1 to 100/);
+  const { client } = await migrated();
+  await client.execute(statements);
+  assert.equal((await rowsOf(client, "SELECT COUNT(*) AS n FROM files"))[0].n, 250);
+  const cloud = { id: "c1", provider: "google_drive", providerFileId: "p1", cloudConnectionId: "conn", name: "a", path: "/a", parentId: "root",
+    sizeBytes: 10, mimeType: "video/mp4", md5Checksum: null, modifiedTime: 1.5, trashed: false, projectId: null, classification: "RAW", metadata: null, syncedAt: 10 };
+  assert.equal((await client.execute(upsertCloudFileRowsStatements([cloud])))[0].affectedRowCount, 1);
+  assert.equal((await client.execute(upsertCloudFileRowsStatements([{ ...cloud, name: "b", syncedAt: 5 }])))[0].affectedRowCount, 0);
+  assert.equal((await client.execute(upsertCloudFileRowsStatements([{ ...cloud, name: "b", syncedAt: 20 }])))[0].affectedRowCount, 1);
+  assert.equal((await client.execute(upsertCloudFileRowsStatements([{ ...cloud, name: "b", syncedAt: 30 }])))[0].affectedRowCount, 0);
+});
+
+test("fractional times round-trip exactly; NaN, unsafe integers and bad metadata are refused", async () => {
+  const { client } = await migrated();
+  const row = fileRow({ createdAtFile: 1_700_000_000_000.123, modifiedAtFile: 1_733_912_345_678.9012, lastSeenAt: 0.1 + 0.2,
+    metadata: JSON.stringify({ a: 1, nested: { b: [1, 2] } }) });
+  await client.execute(upsertFileRowsStatements([row]));
+  const back = fileRowFromSql((await rowsOf(client, "SELECT * FROM files"))[0]);
+  assert.ok(Object.is(back.modifiedAtFile, row.modifiedAtFile));
+  assert.ok(Object.is(back.createdAtFile, row.createdAtFile));
+  assert.ok(Object.is(back.lastSeenAt, row.lastSeenAt));
+  assert.equal(canonicalFileRow(back), canonicalFileRow(row));
+  assert.throws(() => validateFileRow(fileRow({ sizeBytes: Number.NaN })), /sizeBytes/);
+  assert.throws(() => validateFileRow(fileRow({ modifiedAtFile: Infinity })), /modifiedAtFile/);
+  assert.throws(() => validateFileRow(fileRow({ sizeBytes: 2 ** 60 })), /sizeBytes/);
+  assert.throws(() => validateFileRow(fileRow({ observationRevision: 1.5 })), /observationRevision/);
+  assert.throws(() => validateFileRow(fileRow({ metadata: "{not json" })), /metadata/);
+  assert.throws(() => validateFileRow(fileRow({ isRaw: 1 })), /isRaw/);
+  assert.throws(() => validateFileRow({ ...fileRow(), id: undefined }), /id/);
+  assert.throws(() => encodeSqlValue(Number.NaN), /finite/);
+  assert.throws(() => decodeSqlValue({ type: "integer", value: "9007199254740993" }), /safe range/);
+  assert.throws(() => decodeSqlValue({ type: "blob", base64: "AA==" }), /blob/);
+  assert.equal(decodeSqlValue({ type: "integer", value: "9007199254740991" }), Number.MAX_SAFE_INTEGER);
+  // The CHECK constraint is the last line of defence for direct SQL writes.
+  await assert.rejects(client.execute([{ sql: "UPDATE files SET metadata = ?", args: ["{bad"] }]), /CHECK constraint failed/);
+  assert.deepEqual(Object.keys(validateFileRow({ ...fileRow(), extra: 1 })).includes("extra"), false, "unknown fields are dropped");
+});
+
+test("the duplicate SQL matches duplicateKey on a randomized catalog", async () => {
+  const { client } = await migrated();
+  let seed = 7;
+  const random = () => (seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31;
+  const pick = list => list[Math.floor(random() * list.length)];
+  const hashes = ["", "h1", "h2", "h3", "x".repeat(512), "y".repeat(513), null];
+  const rows = Array.from({ length: 600 }, (_, i) => fileRow({
+    id: `id${String(i).padStart(4, "0")}`, path: `/p/${i}`, sizeBytes: pick([0, 0, 1, 10, 1000, 5_000_000]),
+    fullHash: pick(hashes), quickHash: pick(hashes), deletedAt: random() < 0.15 ? 5 : null,
+  }));
+  await client.execute(upsertFileRowsStatements(rows));
+  const sql = (await rowsOf(client, DUPLICATE_GROUPS_SQL)).map(r => ({ k: r.k, n: r.n, minId: r.min_id, maxId: r.max_id, bytes: r.bytes }));
+  const js = duplicateGroupsOf(rows);
+  assert.ok(js.length >= 5, "the fixture must produce several groups");
+  assert.deepEqual(sql, js);
+  assert.ok(js.every(group => !group.k.endsWith("y".repeat(513))), "hashes longer than 512 never group");
+  assert.ok(js.some(group => group.k === `exact:${"x".repeat(512)}` || group.k === `likely:${"x".repeat(512)}`), "a 512-character hash still groups");
+});
+
+test("the duplicate key logic in convex/duplicates.ts is unchanged (source pin)", () => {
+  const source = fs.readFileSync(path.join(root, "convex/duplicates.ts"), "utf8").replace(/\r\n/g, "\n");
+  for (const line of [
+    "if (!(file.sizeBytes > 0)) continue;",
+    'const type = file.fullHash ? "exact" : file.quickHash ? "likely" : null;',
+    "if (!type) continue;",
+    "const hash = (file.fullHash || file.quickHash)!;",
+    "if (hash.length > MAX_DUPLICATE_HASH_LENGTH) continue;",
+    "const key = `${type}:${hash}`;",
+  ]) assert.ok(source.includes(line), `duplicates.ts changed; update rows.ts duplicateKey and DUPLICATE_GROUPS_SQL first: ${line}`);
+  assert.match(source, /const MAX_DUPLICATE_HASH_LENGTH = 512;/);
+  assert.match(source, /withIndex\("by_tenant_active", q =>\s*q\.eq\("tenantId", work\.tenantId\)\.eq\("deletedAt", undefined\)\)/);
+});
+
+test("pipeline errors never contain the token or SQL arguments, and redirects are refused", async () => {
+  const turso = createFakeTurso();
+  const db = turso.standalone("driveos-test-e");
+  const secretArg = "secret-argument-value-123";
+  const client = createPipelineClient({ url: db.url, token: db.token, fetch: turso.fetch });
+  const failures = [];
+  const capture = async promise => { try { await promise; } catch (error) { failures.push(error); } };
+  await capture(client.execute([{ sql: "SELECT * FROM missing_table WHERE x = ?", args: [secretArg] }]));
+  turso.fault(() => true, () => turso.response(307, { location: "https://elsewhere.example" }));
+  await capture(client.execute([{ sql: "SELECT ?", args: [secretArg] }]));
+  turso.fault(() => true, () => turso.response(500, `internal error for ${db.token} ${secretArg}`));
+  await capture(client.execute([{ sql: "SELECT ?", args: [secretArg] }]));
+  turso.fault(() => true, () => { throw new Error(`socket closed ${db.token}`); });
+  await capture(client.execute([{ sql: "SELECT ?", args: [secretArg] }]));
+  const wrong = createPipelineClient({ url: db.url, token: "not-the-token", fetch: turso.fetch });
+  await capture(wrong.execute([{ sql: "SELECT 1" }]));
+  assert.deepEqual(failures.map(error => error.kind), ["sql", "http", "http", "network", "unauthorized"]);
+  for (const error of failures) {
+    assert.ok(error instanceof FilesStoreError);
+    assert.ok(error.message.length <= 200);
+    assert.equal(error.message.includes(db.token), false);
+    assert.equal(error.message.includes(secretArg), false);
+    assert.equal(String(error.stack).includes(db.token), false);
+  }
+  assert.match(failures[1].message, /redirect/);
+  assert.ok(turso.calls.every(call => call.redirect === "manual"));
+  assert.equal(turso.calls.filter(call => call.url.includes("elsewhere")).length, 0);
+  assert.throws(() => createPipelineClient({ url: "https://host.turso.io/path?x=1", token: "t" }), /invalid/);
+});
+
+test("platform names are prefix-checked and the client has no delete operation", async () => {
+  const { tenantDatabaseName, createPlatformClient } = platform;
+  assert.equal(tenantDatabaseName("driveos-dev", "k17abc0000000000000000000000001"), "driveos-dev-k17abc0000000000000000000000001");
+  for (const [prefix, tenant] of [["Driveos", "k17abc0000000000"], ["dr", "k17abc0000000000"], ["driveos-dev", "short"], ["driveos-dev", "UPPERCASE00000000"],
+    ["driveos-dev", "k17abc0000000000/../x"], ["driveos-dev-very-long-prefix", "k17abc0000000000000000000000001"]])
+    assert.throws(() => tenantDatabaseName(prefix, tenant), /invalid|cannot|64/);
+  const turso = createFakeTurso();
+  const client = createPlatformClient({ org: "frmwrkd", apiToken: "api-token", group: "default", dbPrefix: "driveos-dev", fetch: turso.fetch });
+  await assert.rejects(client.createDatabase("driveos-prod-k17abc0000000000"), /outside the configured prefix/);
+  await assert.rejects(client.mintToken("other-db", { authorization: "full-access", expirationMinutes: 60 }), /outside the configured prefix/);
+  const created = await client.createDatabase("driveos-dev-k17abc0000000000");
+  assert.equal(created.existed, false);
+  assert.deepEqual(await client.createDatabase("driveos-dev-k17abc0000000000"), { hostname: created.hostname, existed: true });
+  const source = fs.readFileSync(path.join(root, "packages/shared/src/filesStore/platform.ts"), "utf8");
+  assert.equal(/"DELETE"|'DELETE'|db:delete/.test(source), false);
+  assert.equal(Object.keys(client).some(key => /delete|destroy|remove/i.test(key)), false);
+  assert.equal(/api\.turso\.tech/.test(source) && !/process\.env/.test(source), true, "the API base URL has no env override");
+  const index = fs.readFileSync(path.join(root, "packages/shared/src/filesStore/index.ts"), "utf8") + fs.readFileSync(path.join(root, "packages/shared/src/index.ts"), "utf8");
+  assert.equal(/from\s+["'][^"']*platform["']/.test(index), false, "platform.ts must never be re-exported to the agent");
+});

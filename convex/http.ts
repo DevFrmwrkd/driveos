@@ -4,6 +4,7 @@ import { internal } from "./_generated/api";
 import { auth } from "./auth";
 import { hashToken } from "./agentAuth";
 import { MAX_CATALOG_RECEIPTS } from "./catalogObservations";
+import { filesMirrorProtocol, filesMirrorStatus, filesStoreCredentials } from "./filesStoreHttp";
 
 const http = httpRouter();
 
@@ -143,10 +144,14 @@ post("requestScanAnalysis", async (ctx, body, machine) => {
   return { success: true, ...result };
 });
 
-post("uploadBatch", async (ctx, body, machine) => {
+post("uploadBatch", async (ctx, body, machine, request) => {
   if (!Array.isArray(body?.files) || body.files.length < 1 || body.files.length > 100) {
     return json({ error: "uploadBatch requires between 1 and 100 files." }, 400);
   }
+  // Agents that write accepted rows to Turso send this capability header;
+  // older backends ignore it and older agents never send it.
+  const mirror = filesMirrorProtocol(request);
+  if (mirror.error) return mirror.error;
 
   // Hard daily budget per tenant, consumed per file. A 429 here tells the
   // agent to abort the scan pass — the general per-call limit above can't
@@ -166,7 +171,8 @@ post("uploadBatch", async (ctx, body, machine) => {
       { status: 429, headers: { "Content-Type": "application/json", "Retry-After": String(Math.ceil((budget.retryAfter || 60_000) / 1000)) } }
     );
   }
-  return await ctx.runMutation(internal.files.uploadBatch, { ...scoped(body, machine), machineId: machine.machineId });
+  return await ctx.runMutation(internal.files.uploadBatch, { ...scoped(body, machine), machineId: machine.machineId,
+    ...(mirror.protocol ? { filesMirrorProtocol: mirror.protocol } : {}) });
 });
 
 post("getCatalogReceipts", async (ctx, body, machine) => {
@@ -175,11 +181,21 @@ post("getCatalogReceipts", async (ctx, body, machine) => {
   return await ctx.runQuery(internal.files.getCatalogReceipts, { ...scoped(body, machine), machineId: machine.machineId });
 });
 
-post("reportMissingFiles", async (ctx, body, machine) => {
+post("reportMissingFiles", async (ctx, body, machine, request) => {
   if (!Array.isArray(body?.files) || body.files.length < 1 || body.files.length > MAX_CATALOG_RECEIPTS)
     return json({ error: "reportMissingFiles requires between 1 and 100 files." }, 400);
-  return await ctx.runMutation(internal.files.reportMissingFiles, { ...scoped(body, machine), machineId: machine.machineId });
+  const mirror = filesMirrorProtocol(request);
+  if (mirror.error) return mirror.error;
+  return await ctx.runMutation(internal.files.reportMissingFiles, { ...scoped(body, machine), machineId: machine.machineId,
+    ...(mirror.protocol ? { filesMirrorProtocol: mirror.protocol } : {}) });
 });
+
+// Short-lived credentials for this machine's own workspace database (Turso).
+// Returns mode "convex" unless FILES_BACKEND is dual and the database is ready.
+post("filesStoreCredentials", (ctx, _body, machine, request) => filesStoreCredentials(ctx, machine, request));
+
+// The agent could not write accepted rows to Turso; mark the workspace for reconcile.
+post("filesMirrorStatus", (ctx, body, machine) => filesMirrorStatus(ctx, body, machine));
 
 post("createManifest", async (ctx, body, machine) => {
   const manifestId = await ctx.runMutation(internal.archive.createManifest, scoped(body, machine));
