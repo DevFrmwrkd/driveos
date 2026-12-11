@@ -257,3 +257,15 @@ test("the cooldown, the file limit and the 'any files?' check behave as before f
   assert.equal(JSON.stringify(s.store.rows("duplicateClusters")), before, "no partial results");
   void TURSO_MODE_ENV;
 });
+
+test("the Convex engine's entry points refuse a Turso workspace (its Convex rows are frozen)", async t => {
+  const s = await sqlEngine(t);
+  const tenantId = s.tenantId("alpha");
+  await assert.rejects(s.m("analysisWorkspace").startWorkspace.handler(s.ctx, { tenantId, purpose: "duplicates" }), /runs on the SQL engine/);
+  await assert.rejects(s.m("files").pageForAnalysis.handler(s.ctx, { tenantId, cursor: null, numItems: 10 }), /runs on the SQL engine/);
+  await assert.rejects(s.m("duplicates").runDuplicateDetection.handler(s.ctx, { tenantId }), /runs on the SQL engine/);
+  await assert.rejects(s.m("recommendations").generateRecommendations.handler(s.ctx, { tenantId }), /runs on the SQL engine/);
+  // Another workspace (dual) still starts a Convex-engine workspace.
+  const work = await s.m("analysisWorkspace").startWorkspace.handler(s.ctx, { tenantId: s.tenantId("beta"), purpose: "duplicates" });
+  assert.equal(work.tenantId, s.tenantId("beta"));
+});

@@ -2,6 +2,7 @@ import { ConvexError, getConvexSize, v } from "convex/values";
 import { internalMutation } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { analysisStateForTenant, catalogGeneration, ownsAnalysisRun } from "./catalogAnalysis";
+import { tenantFilesMode } from "./filesBackend";
 
 export const ANALYSIS_PAGE_ROWS = 64;
 export const ANALYSIS_PAGE_BYTES = 256 * 1024;
@@ -83,6 +84,11 @@ export const startWorkspace = internalMutation({
   args: { tenantId: v.string(), purpose: v.string(), maxFiles: v.optional(v.number()), analysisRunId: v.optional(v.number()), generation: v.optional(v.number()), checkpointToken: v.optional(v.string()) },
   handler: async (ctx, args): Promise<any> => {
     if (!args.tenantId || !["duplicates", "recommendations"].includes(args.purpose)) throw new ConvexError("Invalid analysis workspace scope.");
+    // The Convex engine (and the standalone runDuplicateDetection /
+    // generateRecommendations entry points) read Convex file rows, which a
+    // workspace on Turso no longer keeps current. analysisSql.ts analyses it.
+    if (await tenantFilesMode(ctx, args.tenantId) === "turso")
+      throw new ConvexError("This workspace's file rows live in Turso; its analysis runs on the SQL engine.");
     let state = await analysisStateForTenant(ctx, args.tenantId);
     if (state?.analysisCheckpoint && state.analysisCheckpoint.token !== args.checkpointToken)
       throw new ConvexError("A durable analysis owner is already active.");

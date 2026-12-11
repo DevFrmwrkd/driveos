@@ -394,6 +394,8 @@ export const reportMissingFiles = internalMutation({
 export const pageForAnalysis = internalQuery({
   args: { tenantId: v.string(), cursor: v.union(v.string(), v.null()), numItems: v.number() },
   handler: async (ctx, args) => {
+    if (await tenantFilesMode(ctx, args.tenantId) === "turso")
+      throw new ConvexError("This workspace's file rows live in Turso; its analysis runs on the SQL engine.");
     const page = await ctx.db
       .query("files")
       .withIndex("by_tenant_active", (q) => q.eq("tenantId", args.tenantId).eq("deletedAt", undefined))
