@@ -185,6 +185,7 @@ test("actual shared Drives card, table and detail shortcuts preserve the selecte
     if (name === "convex/react") return { useQuery: () => [] };
     if (name === "@/convexApi") return { api: { files: { list: "files.list" } } };
     if (name === "@/catalog") return { groupCatalogFiles: () => [] };
+    if (name === "@/lib/catalog") return { useCatalogFiles: () => [] };
     if (name === "@/lib/download") return { formatBytes: String };
     if (name === "@/components") return components;
     throw new Error(`Unexpected Drives dependency: ${name}`);

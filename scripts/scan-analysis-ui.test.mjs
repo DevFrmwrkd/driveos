@@ -45,6 +45,18 @@ function runtime(queries = {}) {
           },
         };
         if (name === "@/convexApi") return { api };
+        if (name === "@/lib/catalog") {
+          const mutation = ref => async args => {
+            calls.push({ name: String(ref), args: JSON.parse(JSON.stringify(args)) });
+            return { queued: args.fileIds?.length || 1, jobIds: ["job"] };
+          };
+          return {
+            useCatalogFiles: args => args === "skip" ? undefined : queries[String(api.files.list)],
+            useCatalogPreview: ids => ids === "skip" ? undefined : queries[String(api.cleanup.previewFiles)],
+            useQueueQuarantine: () => mutation(api.cleanup.queueQuarantine),
+            useQueueRecommendations: () => mutation(api.cleanup.queueRecommendations),
+          };
+        }
         if (name === "@/data") return { DB: db };
         if (name === "@/lib/download") return { formatBytes: bytes => bytes + " bytes", downloadText() { throw Error("Unexpected download."); } };
         if (name === "@/lib/scan-analysis") return load("lib/scan-analysis.ts").exports;

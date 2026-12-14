@@ -2,6 +2,7 @@ import { ConvexError, v } from "convex/values";
 import { internalMutation } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { analysisStateForTenant, catalogGeneration, ownsAnalysisRun } from "./catalogAnalysis";
+import { tenantFilesMode } from "./filesBackend";
 
 // One transaction advances one already bounded analysis page. The successor is
 // scheduled in the same commit as its checkpoint; no action accumulates the
@@ -25,6 +26,15 @@ export const begin = internalMutation({
       ...(args.claimedDirtyCount === undefined ? {} : { claimedDirtyCount: args.claimedDirtyCount }),
       ...(args.scanSessionId === undefined ? {} : { scanSessionId: args.scanSessionId }),
       ...(args.machineId === undefined ? {} : { machineId: args.machineId }) };
+    // A workspace on Turso: the SQL engine (analysisSql.ts) reads its rows; the
+    // temporary analysis tables are never used for it.
+    if (await tenantFilesMode(ctx, args.tenantId) === "turso") {
+      const sqlCheckpoint = { ...checkpoint, engine: "sql" as const, phase: "count", cursor: null, runToken: crypto.randomUUID() };
+      const analysisFunctionId = await ctx.scheduler.runAfter(0, (internal as any).analysisSql.step,
+        { tenantId: args.tenantId, analysisRunId, token: sqlCheckpoint.token });
+      await ctx.db.patch(state._id, { analysisRunId, analysisFunctionId, analysisCheckpoint: sqlCheckpoint });
+      return { started: true, engine: "sql" };
+    }
     const analysisFunctionId = await ctx.scheduler.runAfter(0, runner().advance,
       { tenantId: args.tenantId, analysisRunId, token: checkpoint.token });
     await ctx.db.patch(state._id, { analysisRunId, analysisFunctionId, analysisCheckpoint: checkpoint });

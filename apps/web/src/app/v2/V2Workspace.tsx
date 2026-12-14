@@ -5,6 +5,7 @@ import dynamic from "next/dynamic";
 import { useMutation, useQuery } from "convex/react";
 import { useAuthActions } from "@convex-dev/auth/react";
 import { api } from "@/convexApi";
+import { useCatalogFiles } from "@/lib/catalog";
 import { DB } from "@/data";
 import { useToast } from "@/components/components";
 import { ScanTrackerScreen } from "@/components/scan-tracker";
@@ -412,7 +413,7 @@ function RouteData({
     api.recommendations.list,
     needs.recommendations ? {} : "skip",
   );
-  const files = useQuery(api.files.list, needs.files ? { limit: 200 } : "skip");
+  const files = useCatalogFiles(needs.files ? { limit: 200 } : "skip");
   const cloud = useQuery(api.cloud.listConnections, needs.cloud ? {} : "skip");
   // A newly keyed route starts with empty optional collections, never the last screen's rows.
   replaceLegacyData(

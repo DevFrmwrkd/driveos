@@ -148,6 +148,7 @@ for (const namespace of [false, true]) test(`compiled CLI scan protects media an
     fs.unlinkSync(file);
     await observed(`[Watcher File Removed] Queued catalog reconciliation: ${file}`);
     assert.doesNotMatch(output, /Watcher Error|EISDIR/);
-    assert.deepEqual(operations.slice(watchStart), ["registerMachine", "registerDrive"]);
+    // Watch sessions ask for Turso file-store credentials once after registering the machine.
+    assert.deepEqual(operations.slice(watchStart), ["registerMachine", "filesStoreCredentials", "registerDrive"]);
     assert.equal(fs.readFileSync(final)[0], 66);
   });

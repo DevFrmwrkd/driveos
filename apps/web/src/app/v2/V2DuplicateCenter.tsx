@@ -3,6 +3,7 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { useMutation } from "convex/react";
 import { api } from "@/convexApi";
+import { useQueueQuarantine } from "@/lib/catalog";
 import { DB } from "@/data";
 import { Icon } from "@/components/icons";
 import { formatBytes } from "@/lib/download";
@@ -362,7 +363,7 @@ function DuplicateCard({
   toast: V2DuplicateCenterProps["toast"];
   onQueued: (operation: Operation) => void;
 }) {
-  const queueQuarantine = useMutation(api.cleanup.queueQuarantine);
+  const queueQuarantine = useQueueQuarantine();
   const updateStatus = useMutation(api.duplicates.updateStatus);
   const [expanded, setExpanded] = useState(false);
   const [selection, setSelection] = useState<Record<string, boolean>>({});

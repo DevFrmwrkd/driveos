@@ -1,6 +1,10 @@
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import { mutation, query } from "./_generated/server";
-import { requireMember, inTenant } from "./access";
+import { requireMember, requireRole, inTenant } from "./access";
+import { EDITORS } from "./cleanup";
+import { markFilesMirrorDirty, tenantFilesMode } from "./filesBackend";
+import { CATALOG_PAUSED_MESSAGE, catalogFrozen, enqueueCatalogChange } from "./catalogOutboxQueue";
+import { newCatalogId } from "../packages/shared/src/filesStore/catalog";
 
 export const listConnections = query({
   args: {},
@@ -17,6 +21,8 @@ export const listFiles = query({
   args: { projectId: v.optional(v.string()) },
   handler: async (ctx, args) => {
     const { tenantId } = await requireMember(ctx);
+    // A workspace on Turso: never stale rows (filesRead.cloudFiles replaces this).
+    if (await tenantFilesMode(ctx, tenantId) === "turso") return [];
     if (args.projectId) {
       return await ctx.db
         .query("cloudFiles")
@@ -39,7 +45,8 @@ export const addConnection = mutation({
     status: v.string(), // "connected" | "disconnected" | "demo"
   },
   handler: async (ctx, args) => {
-    const { tenantId } = await requireMember(ctx);
+    // Viewers read cloud data but never write it (same roles as cleanup).
+    const { tenantId } = await requireRole(ctx, EDITORS);
     const timestamp = Date.now();
     const existing = await ctx.db
       .query("cloudConnections")
@@ -100,15 +107,37 @@ export const uploadCloudFileBatch = mutation({
     ),
   },
   handler: async (ctx, args) => {
-    const { tenantId } = await requireMember(ctx);
+    const { tenantId } = await requireRole(ctx, EDITORS);
     const connectionIdObj = ctx.db.normalizeId("cloudConnections", args.connectionId);
     if (!connectionIdObj) return { success: false };
     const connection = inTenant(await ctx.db.get(connectionIdObj), tenantId);
     if (!connection) return { success: false };
 
-    const timestamp = Date.now();
+    // A caller-supplied project is an ownership key (as in files.uploadBatch).
+    // Reject the whole batch on a foreign, malformed or deleted project before
+    // any Convex write or Turso outbox entry.
+    for (const projectId of new Set(args.files.flatMap(f => f.projectId === undefined ? [] : [f.projectId]))) {
+      const id = ctx.db.normalizeId("projects", projectId);
+      const project = id ? await ctx.db.get(id) : null;
+      if (!project || project.tenantId !== tenantId) throw new ConvexError("Unknown catalog project.");
+    }
 
-    for (const f of args.files) {
+    const timestamp = Date.now();
+    const turso = await tenantFilesMode(ctx, tenantId) === "turso";
+    if (turso && await catalogFrozen(ctx, tenantId)) throw new ConvexError(CATALOG_PAUSED_MESSAGE);
+
+    // A workspace on Turso: the outbox upserts by (provider, providerFileId),
+    // updating the same fields the Convex patch below updates. The id is used
+    // only for a new row.
+    if (turso) for (let i = 0; i < args.files.length; i += 200) {
+      await enqueueCatalogChange(ctx, tenantId, "cloudUpsert", { rows: args.files.slice(i, i + 200).map(f => ({
+        id: newCatalogId(), provider: "google_drive", providerFileId: f.providerFileId, cloudConnectionId: args.connectionId,
+        name: f.name, path: f.path, parentId: f.parentId, sizeBytes: f.sizeBytes, mimeType: f.mimeType, md5Checksum: f.md5Checksum ?? null,
+        modifiedTime: f.modifiedTime, trashed: false, projectId: f.projectId ?? null, classification: f.classification, metadata: null, syncedAt: timestamp,
+      })) });
+    }
+
+    for (const f of turso ? [] : args.files) {
       const existing = await ctx.db
         .query("cloudFiles")
         .withIndex("by_tenant", (q) => q.eq("tenantId", tenantId))
@@ -150,6 +179,7 @@ export const uploadCloudFileBatch = mutation({
     await ctx.db.patch(connectionIdObj, {
       lastSyncAt: timestamp,
     });
+    if (args.files.length && !turso) await markFilesMirrorDirty(ctx, tenantId, "cloud_upload");
 
     await ctx.db.insert("auditLogs", {
       tenantId,

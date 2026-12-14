@@ -2,6 +2,7 @@ import { ConvexError, getConvexSize, v } from "convex/values";
 import { internalMutation } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { analysisStateForTenant, catalogGeneration, ownsAnalysisRun } from "./catalogAnalysis";
+import { tenantFilesMode } from "./filesBackend";
 
 export const ANALYSIS_PAGE_ROWS = 64;
 export const ANALYSIS_PAGE_BYTES = 256 * 1024;
@@ -83,6 +84,11 @@ export const startWorkspace = internalMutation({
   args: { tenantId: v.string(), purpose: v.string(), maxFiles: v.optional(v.number()), analysisRunId: v.optional(v.number()), generation: v.optional(v.number()), checkpointToken: v.optional(v.string()) },
   handler: async (ctx, args): Promise<any> => {
     if (!args.tenantId || !["duplicates", "recommendations"].includes(args.purpose)) throw new ConvexError("Invalid analysis workspace scope.");
+    // The Convex engine (and the standalone runDuplicateDetection /
+    // generateRecommendations entry points) read Convex file rows, which a
+    // workspace on Turso no longer keeps current. analysisSql.ts analyses it.
+    if (await tenantFilesMode(ctx, args.tenantId) === "turso")
+      throw new ConvexError("This workspace's file rows live in Turso; its analysis runs on the SQL engine.");
     let state = await analysisStateForTenant(ctx, args.tenantId);
     if (state?.analysisCheckpoint && state.analysisCheckpoint.token !== args.checkpointToken)
       throw new ConvexError("A durable analysis owner is already active.");
@@ -156,5 +162,33 @@ export const discardWorkspace = internalMutation({
     }
     await ctx.db.delete(work._id);
     return { done: true };
+  },
+});
+
+// PR B: a workspace on Turso never uses these scratch tables (analysisSql.ts).
+// Before PR C drops them, this empties one workspace's leftovers. It deletes
+// only workspaces that are no longer active or whose deadline has passed;
+// call until done is true. Each call discards at most one workspace's page.
+export const drainTenant = internalMutation({
+  args: { tenantId: v.string() },
+  handler: async (ctx, args) => {
+    const now = Date.now();
+    let remaining = 0;
+    for (const purpose of ["duplicates", "recommendations"]) {
+      for (const status of ["active", "discarding", "completed", "failed"]) {
+        const rows = await ctx.db.query("analysisWorkspaces").withIndex("by_tenant_purpose_status", q =>
+          q.eq("tenantId", args.tenantId).eq("purpose", purpose).eq("status", status)).take(50);
+        for (const work of rows) {
+          if (work.status === "active" && work.deadline > now && work.expiresAt > now) { remaining++; continue; }
+          const page = await ctx.db.query("analysisEntries").withIndex("by_workspace_kind_key", q => q.eq("workspaceId", String(work._id)))
+            .paginate({ cursor: null, numItems: ANALYSIS_PAGE_ROWS, maximumBytesRead: ANALYSIS_PAGE_BYTES });
+          for (const row of page.page) await ctx.db.delete(row._id);
+          if (page.isDone) await ctx.db.delete(work._id);
+          else if (work.status !== "discarding") await ctx.db.patch(work._id, { status: "discarding" });
+          return { done: false, activeKept: remaining };
+        }
+      }
+    }
+    return { done: true, activeKept: remaining };
   },
 });

@@ -1,6 +1,7 @@
 import { v } from "convex/values";
 import { internalAction, internalMutation } from "./_generated/server";
 import { internal } from "./_generated/api";
+import { tursoWorkspaceIds } from "./filesBackend";
 
 // One-shot storage compaction for the `files` table. The ingest side already
 // refuses new sub-1MB generic rows and stopped writing the legacy denormalized
@@ -33,7 +34,21 @@ export const compactBatch = internalMutation({
 
     let deleted = 0;
     let compacted = 0;
+    let skippedTurso = 0;
+    // Workspaces on Turso keep their Convex rows exactly as they were at the
+    // switch (the reverse run and PR C's backup check rely on that).
+    const onTurso = await tursoWorkspaceIds(ctx);
+    const driveTenant = new Map<string, string | null>();
     for (const f of page.page) {
+      let tenantId = f.tenantId ?? null;
+      if (!tenantId && f.driveId && onTurso.size) {
+        if (!driveTenant.has(f.driveId)) {
+          const driveId = ctx.db.normalizeId("drives", f.driveId);
+          driveTenant.set(f.driveId, driveId ? (await ctx.db.get(driveId))?.tenantId ?? null : null);
+        }
+        tenantId = driveTenant.get(f.driveId) ?? null;
+      }
+      if (tenantId && onTurso.has(tenantId)) { skippedTurso++; continue; }
       // Rows the current ingest policy would never have created: cache crumbs,
       // sidecars, thumbnails. Project files stay regardless of size.
       if (f.sizeBytes < MIN_GENERIC_CATALOG_FILE_SIZE_BYTES && !f.isProjectFile) {
@@ -63,6 +78,7 @@ export const compactBatch = internalMutation({
       continueCursor: page.continueCursor,
       deleted,
       compacted,
+      skippedTurso,
       scanned: page.page.length,
     };
   },

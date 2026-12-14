@@ -173,6 +173,8 @@ test("real one-shot CLI commands exit naturally and reject unfinished redirect r
         }
         return json(200, { claimed: true, leaseExpiresAt: Date.now() + 120_000 });
       }
+      // A backend in its default convex mode: the agent mirrors nothing.
+      if (endpoint === "/api/filesStoreCredentials") return json(200, { success: true, mode: "convex", reason: "backend_convex" });
       failures.push(`Unexpected fixture endpoint ${endpoint}`);
       return json(404, { error: "Unexpected fixture endpoint" });
     } catch (error) {

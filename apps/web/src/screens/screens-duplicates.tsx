@@ -1,6 +1,7 @@
 import React from "react";
 import { useMutation } from "convex/react";
 import { api } from "@/convexApi";
+import { useQueueQuarantine } from "@/lib/catalog";
 import { DB } from "@/data";
 import { Icon, Badge, PageHead, Seg } from "@/components";
 import { formatBytes } from "@/lib/download";
@@ -11,7 +12,7 @@ type ScreenProps = Record<string, any>;
 const KIND_LABEL: Record<string, string> = { exact: "Exact match", likely: "Likely duplicate", same_name: "Same name", stock_reuse: "Stock reuse" };
 
 function ClusterCard({ cluster, go, toast }: ScreenProps) {
-  const queueQuarantine = useMutation(api.cleanup.queueQuarantine);
+  const queueQuarantine = useQueueQuarantine();
   const updateStatus = useMutation(api.duplicates.updateStatus);
   const [selection, setSelection] = React.useState<Record<string, boolean>>({});
   const [busy, setBusy] = React.useState(false);

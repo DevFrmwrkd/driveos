@@ -563,3 +563,13 @@ export function calculateProjectHealth(
 
   return Math.max(0, Math.min(100, Math.round(score)));
 }
+
+// ---- Turso file store (agent-safe parts; platform.ts is Convex-only) ----
+// Named re-exports only: the agent's ESM imports this package's CommonJS build.
+export {
+  createPipelineClient, FilesStoreError, FileRowError, validateFileRow, validateCloudFileRow,
+  upsertFileRowsStatements, upsertCloudFileRowsStatements, isTursoDatabaseUrl, isTursoHostname,
+  canonicalFileRow, canonicalCloudFileRow, duplicateKey, duplicateGroupsOf, DUPLICATE_GROUPS_SQL,
+  fileRowFromSql, cloudFileRowFromSql, differingFields, applyMigrations, LATEST_SCHEMA_VERSION, FILES_MIRROR_PROTOCOL,
+} from "./filesStore/index";
+export type { FileRow, CloudFileRow, PipelineClient, Stmt, StmtResult, SqlValue, FetchLike, DuplicateGroup } from "./filesStore/index";

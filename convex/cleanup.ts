@@ -10,8 +10,18 @@ import { CLEANUP_RESOLUTION, cleanupMayResolve, resolvedByCleanup, unmarkedUserD
 import { requestRestoreAnalysis } from "./scans";
 import { analysisStateForTenant, publicationInProgress } from "./catalogAnalysis";
 import { makeActivityFailureSnapshot } from "./activityFailure";
+import { markFilesMirrorDirty, tenantFilesMode } from "./filesBackend";
+import { convexFileSource, fileSnapshotValidator, snapshotFromEntries, snapshotMissId, type FileSource } from "./fileCatalog";
+import { CATALOG_PAUSED_MESSAGE, catalogFrozen, enqueueCatalogChange, OUTBOX_PENDING_MESSAGE, outboxPending } from "./catalogOutboxQueue";
+import { MAX_STORED_MEMBERS, storedMember } from "./duplicateMembers";
 
-const EDITORS = ["admin", "producer", "editor", "assistant_editor"];
+export const EDITORS = ["admin", "producer", "editor", "assistant_editor"];
+export const REFRESH_FOR_TURSO = "This workspace's file catalog moved. Refresh the page and try again.";
+
+// "turso" mode reads file rows from a snapshot an action took from Turso
+// (decision D4); "convex" and "dual" read Convex rows exactly as before.
+export interface CatalogAccess { source: FileSource; turso: boolean }
+export const convexAccess = (ctx: any): CatalogAccess => ({ source: convexFileSource(ctx), turso: false });
 const ACTIVE_QUARANTINE = new Set(["quarantined", "pending_restore", "pending_purge"]);
 
 // Quick and full hash strings may coincide. Only the one exact cluster can
@@ -39,6 +49,8 @@ export const listQuarantine = query({ args: {}, handler: async ctx => {
 export const previewFiles = query({ args: { fileIds: v.array(v.string()) }, handler: async (ctx, args) => {
   const { tenantId } = await requireMember(ctx);
   if (args.fileIds.length > 4000) throw new ConvexError("Preview supports up to 4,000 files.");
+  // A workspace on Turso: old tabs show nothing rather than stale rows (filesRead.preview replaces this).
+  if (await tenantFilesMode(ctx, tenantId) === "turso") return [];
   const files = [];
   for (const fileId of new Set(args.fileIds)) {
     const id = ctx.db.normalizeId("files", fileId);
@@ -60,7 +72,7 @@ export const purgeableCount = query({ args: { refreshAt: v.optional(v.number()) 
 // Validate current catalog records, not caller-supplied byte counts or risk labels.
 // A non-regenerable file is eligible only when an exact full-hash duplicate has
 // a distinct, live keep copy. RAW/final/project/admin files remain protected.
-async function validatedFiles(ctx: any, tenantId: string, ids: string[]) {
+export async function validatedFiles(ctx: any, tenantId: string, ids: string[], source: FileSource = convexFileSource(ctx)) {
   if (!ids.length) throw new ConvexError("No files were selected for quarantine.");
   if (ids.length > 4000) throw new ConvexError("Select at most 4,000 files per cleanup request.");
   const settings = await workspaceSettings(ctx, tenantId);
@@ -96,8 +108,7 @@ async function validatedFiles(ctx: any, tenantId: string, ids: string[]) {
       ["approved", "queued", "running"].includes(job.status) && job.affectedFileIds.includes(String(file._id)));
   };
   for (const fileId of selected) {
-    const id = ctx.db.normalizeId("files", fileId);
-    const file = id ? await ctx.db.get(id) : null;
+    const file = await source.get(fileId);
     if (!file || file.tenantId !== tenantId || file.deletedAt || file.source !== "local") {
       throw new ConvexError("A selected file is no longer available. Refresh the cleanup list.");
     }
@@ -131,8 +142,7 @@ async function validatedFiles(ctx: any, tenantId: string, ids: string[]) {
         .filter((keepId: string | undefined): keepId is string => Boolean(keepId) && keepId !== String(file._id) && !selected.has(keepId!)) : [];
       let keep: any = null;
       for (const keepId of new Set(keepIds)) {
-        const candidateId = ctx.db.normalizeId("files", keepId);
-        const candidate = candidateId ? await ctx.db.get(candidateId) : null;
+        const candidate = await source.get(keepId);
         if (candidate?.tenantId === tenantId && candidate.source === "local" && !candidate.deletedAt &&
           candidate.fullHash === file.fullHash && candidate.sizeBytes === file.sizeBytes &&
           cleanupPathIdentity(candidate.path) !== cleanupPathIdentity(file.path) && !(await reserved(candidate))) {
@@ -159,13 +169,19 @@ async function validatedFiles(ctx: any, tenantId: string, ids: string[]) {
 }
 
 async function queueFiles(ctx: any, member: any, ids: string[], purgeAfter = false, recommendationId?: string,
-  selectedRecommendationIds: string[] = recommendationId ? [recommendationId] : []) {
+  selectedRecommendationIds: string[] = recommendationId ? [recommendationId] : [], access: CatalogAccess = convexAccess(ctx)) {
   if (purgeAfter && member.role !== "admin") throw new ConvexError("Only admins can permanently delete files.");
+  if (access.turso) {
+    // The snapshot is a few seconds old; pending outbox changes (a quarantine
+    // or restore not yet in Turso) could make it disagree with Convex state.
+    if (await outboxPending(ctx, member.tenantId)) throw new ConvexError(OUTBOX_PENDING_MESSAGE);
+    if (await catalogFrozen(ctx, member.tenantId)) throw new ConvexError(CATALOG_PAUSED_MESSAGE);
+  }
   // A stopped build leaves its fence (partial results stay hidden) but no longer
   // blocks approval; validatedFiles rechecks every file and keep copy below.
   if (await publicationInProgress(ctx, await analysisStateForTenant(ctx, member.tenantId)))
     throw new ConvexError("Analysis results are being rebuilt. Wait for analysis to finish before approving cleanup.");
-  const files = await validatedFiles(ctx, member.tenantId, ids);
+  const files = await validatedFiles(ctx, member.tenantId, ids, access.source);
   const groups = new Map<string, any[]>();
   for (const file of files) groups.set(file.machineId, [...(groups.get(file.machineId) ?? []), file]);
   const { retentionDays } = await workspaceSettings(ctx, member.tenantId);
@@ -191,7 +207,8 @@ async function queueFiles(ctx: any, member: any, ids: string[], purgeAfter = fal
     });
     jobIds.push(jobId);
     jobProofs.set(String(jobId), group.flatMap(file => file.keepCopyProof ? [file.keepCopyProof] : []));
-    for (const file of group) await ctx.db.patch(file._id, { pendingCleanupJobId: String(jobId) });
+    // D6: in "turso" mode the active job itself is the reservation; no file is patched.
+    if (!access.turso) for (const file of group) await ctx.db.patch(file._id, { pendingCleanupJobId: String(jobId) });
   }
   // The same file can appear in a cache recommendation and in Duplicate
   // Center. Remove reserved IDs from other open cleanup cards in this same
@@ -223,10 +240,21 @@ async function queueFiles(ctx: any, member: any, ids: string[], purgeAfter = fal
   return { jobIds, queued: files.length, bytes: files.reduce((s, f) => s + f.sizeBytes, 0) };
 }
 
+async function refuseTurso(ctx: any, tenantId: string) {
+  if (await tenantFilesMode(ctx, tenantId) === "turso") throw new ConvexError(REFRESH_FOR_TURSO);
+}
+
+export const queueQuarantineArgs = { fileIds: v.array(v.string()), purgeAfter: v.optional(v.boolean()), clusterId: v.optional(v.string()) };
 export const queueQuarantine = mutation({
-  args: { fileIds: v.array(v.string()), purgeAfter: v.optional(v.boolean()), clusterId: v.optional(v.string()) },
+  args: queueQuarantineArgs,
   handler: async (ctx, args) => {
     const member = await requireRole(ctx, EDITORS);
+    await refuseTurso(ctx, member.tenantId);
+    return await queueQuarantineFor(ctx, member, args, convexAccess(ctx));
+  },
+});
+
+export async function queueQuarantineFor(ctx: any, member: any, args: { fileIds: string[]; purgeAfter?: boolean; clusterId?: string }, access: CatalogAccess) {
     let cluster: any = null;
     if (args.clusterId) {
       const cid = ctx.db.normalizeId("duplicateClusters", args.clusterId);
@@ -234,7 +262,7 @@ export const queueQuarantine = mutation({
       if (!cluster || cluster.type !== "exact" || cluster.status !== "open" || args.fileIds.some(id => !cluster.fileIds.includes(id)))
         throw new ConvexError("The selected files are not part of an available exact duplicate cluster.");
     }
-    const queued = await queueFiles(ctx, member, args.fileIds, args.purgeAfter);
+    const queued = await queueFiles(ctx, member, args.fileIds, args.purgeAfter, undefined, [], access);
     if (cluster) {
       for (const jobId of queued.jobIds) {
         const id = ctx.db.normalizeId("cleanupJobs", jobId)!;
@@ -244,13 +272,34 @@ export const queueQuarantine = mutation({
       await ctx.db.patch(cluster._id, { status: "queued", updatedAt: Date.now() });
     }
     return queued;
+}
+
+export const queueRecommendationsArgs = { recommendationIds: v.array(v.string()), purgeAfter: v.optional(v.boolean()) };
+export const queueRecommendations = mutation({
+  args: queueRecommendationsArgs,
+  handler: async (ctx, args) => {
+    const member = await requireRole(ctx, EDITORS);
+    await refuseTurso(ctx, member.tenantId);
+    return await queueRecommendationsFor(ctx, member, args, convexAccess(ctx));
   },
 });
 
-export const queueRecommendations = mutation({
-  args: { recommendationIds: v.array(v.string()), purgeAfter: v.optional(v.boolean()) },
-  handler: async (ctx, args) => {
-    const member = await requireRole(ctx, EDITORS);
+/** The recommendations' file ids, after the same checks queueRecommendationsFor makes. */
+export async function recommendationFileIds(ctx: any, tenantId: string, recommendationIds: string[]) {
+  if (!recommendationIds.length || recommendationIds.length > 100) throw new ConvexError("Choose 1 to 100 recommendations.");
+  const records = [];
+  for (const recId of new Set(recommendationIds)) {
+    const id = ctx.db.normalizeId("recommendations", recId);
+    const rec = id ? inTenant(await ctx.db.get(id), tenantId) : null;
+    if (!rec || rec.status !== "open" || !CLEANUP_RECOMMENDATION_TYPES.has(rec.type)) {
+      throw new ConvexError("This recommendation cannot be used for file cleanup. Refresh the list.");
+    }
+    records.push(rec);
+  }
+  return { records, ids: Array.from(new Set(records.flatMap((r: any) => r.affectedFileIds as string[]))) };
+}
+
+export async function queueRecommendationsFor(ctx: any, member: any, args: { recommendationIds: string[]; purgeAfter?: boolean }, access: CatalogAccess) {
     if (!args.recommendationIds.length || args.recommendationIds.length > 100) throw new ConvexError("Choose 1 to 100 recommendations.");
     const records = [];
     for (const recId of new Set(args.recommendationIds)) {
@@ -263,7 +312,7 @@ export const queueRecommendations = mutation({
     }
     const ids = Array.from(new Set(records.flatMap(r => r.affectedFileIds)));
     const result = await queueFiles(ctx, member, ids, args.purgeAfter, records.length === 1 ? String(records[0]._id) : undefined,
-      records.map(rec => String(rec._id)));
+      records.map(rec => String(rec._id)), access);
     // Store all related recommendations on every grouped job so final state can
     // be recomputed across machines instead of completing on the first agent.
     for (const jobId of result.jobIds) {
@@ -275,16 +324,22 @@ export const queueRecommendations = mutation({
     }
     for (const rec of records) await ctx.db.patch(rec._id, { status: "approved", updatedAt: Date.now() });
     return result;
+}
+
+// Backwards-compatible entry point for existing duplicate-center clients.
+export const createJobArgs = { recommendationId: v.optional(v.string()), machineId: v.optional(v.string()), requestedBy: v.string(),
+  action: v.string(), affectedFileIds: v.array(v.string()), affectedBytes: v.number(),
+  purgeAfter: v.optional(v.boolean()), result: v.optional(v.any()) };
+export const createJob = mutation({
+  args: createJobArgs,
+  handler: async (ctx, args) => {
+    const member = await requireRole(ctx, EDITORS);
+    await refuseTurso(ctx, member.tenantId);
+    return await createJobFor(ctx, member, args, convexAccess(ctx));
   },
 });
 
-// Backwards-compatible entry point for existing duplicate-center clients.
-export const createJob = mutation({
-  args: { recommendationId: v.optional(v.string()), machineId: v.optional(v.string()), requestedBy: v.string(),
-    action: v.string(), affectedFileIds: v.array(v.string()), affectedBytes: v.number(),
-    purgeAfter: v.optional(v.boolean()), result: v.optional(v.any()) },
-  handler: async (ctx, args) => {
-    const member = await requireRole(ctx, EDITORS);
+export async function createJobFor(ctx: any, member: any, args: { recommendationId?: string; action: string; affectedFileIds: string[]; purgeAfter?: boolean }, access: CatalogAccess) {
     if (args.action !== "quarantine") throw new ConvexError("Use the dedicated scan, restore, or project action.");
     if (args.recommendationId) {
       const rid = ctx.db.normalizeId("recommendations", args.recommendationId);
@@ -292,13 +347,18 @@ export const createJob = mutation({
       if (!rec || !CLEANUP_RECOMMENDATION_TYPES.has(rec.type) || args.affectedFileIds.some(id => !rec.affectedFileIds.includes(id)))
         throw new ConvexError("The recommendation does not authorize these files.");
     }
-    const queued = await queueFiles(ctx, member, args.affectedFileIds, args.purgeAfter, args.recommendationId);
+    const queued = await queueFiles(ctx, member, args.affectedFileIds, args.purgeAfter, args.recommendationId, undefined, access);
     return queued.jobIds[0];
-  },
-});
+}
 
-export const approveJob = mutation({ args: { jobId: v.string(), approvedBy: v.string() }, handler: async (ctx, args) => {
+export const approveJobArgs = { jobId: v.string(), approvedBy: v.string() };
+export const approveJob = mutation({ args: approveJobArgs, handler: async (ctx, args) => {
   const member = await requireRole(ctx, EDITORS);
+  await refuseTurso(ctx, member.tenantId);
+  return await approveJobFor(ctx, member, args, convexAccess(ctx));
+}});
+
+export async function approveJobFor(ctx: any, member: any, args: { jobId: string }, access: CatalogAccess) {
   const id = ctx.db.normalizeId("cleanupJobs", args.jobId);
   const job = id ? inTenant(await ctx.db.get(id), member.tenantId) : null;
   if (!job) throw new ConvexError("Unknown job.");
@@ -306,13 +366,14 @@ export const approveJob = mutation({ args: { jobId: v.string(), approvedBy: v.st
   if (job.status !== "pending_approval" || !job.machineId) throw new ConvexError("This job cannot be approved. Create a new machine-targeted request.");
   let result = job.result;
   if (job.action === "quarantine") {
-    const files = await validatedFiles(ctx, member.tenantId, job.affectedFileIds);
+    if (access.turso && await outboxPending(ctx, member.tenantId)) throw new ConvexError(OUTBOX_PENDING_MESSAGE);
+    const files = await validatedFiles(ctx, member.tenantId, job.affectedFileIds, access.source);
     if (files.some(file => file.machineId !== job.machineId)) throw new ConvexError("Create a separate cleanup request for each machine.");
     const proofs = files.flatMap(file => file.keepCopyProof ? [file.keepCopyProof] : []);
     result = { ...result, keepCopyProtocol: KEEP_COPY_PROTOCOL, keepCopyRequired: Boolean(proofs.length), keepCopyProofs: proofs };
   }
   await ctx.db.patch(job._id, { status: "approved", approvedBy: member.email, leaseRequired: true, result, updatedAt: Date.now() });
-}});
+}
 
 async function queuePurge(ctx: any, member: any, items: any[]) {
   const groups = new Map<string, any[]>();
@@ -365,6 +426,8 @@ async function queueRestoreJob(ctx: any, item: any, tenantId: string, machineId:
     throw new ConvexError("A restoration is pending but its job is unavailable. Contact your workspace administrator.");
   }
   if (item.status !== "quarantined") throw new ConvexError("This item is not available for restoration.");
+  // A restore would queue a catalog change; none may start during a write freeze.
+  if (await tenantFilesMode(ctx, tenantId) === "turso" && await catalogFrozen(ctx, tenantId)) throw new ConvexError(CATALOG_PAUSED_MESSAGE);
   const jobId = await insertApprovedJob(ctx, {
     tenantId, machineId, requestedBy, action: "restore",
     fileIds: [item.fileId], bytes: item.sizeBytes,
@@ -392,15 +455,14 @@ export const requestRestoreAgent = internalMutation({ args: { quarantineId: v.st
 
 // Older purge jobs only stored a quarantine id/path. Hydrate their effective
 // authorization from the persisted item, never from the requesting agent.
-async function jobKeepSafety(ctx: any, job: any, tenantId: string) {
+export async function jobKeepSafety(ctx: any, job: any, tenantId: string, source: FileSource = convexFileSource(ctx)) {
   const files = [];
   let needed = false;
   let missing = false;
   let result = job.result;
   if (job.action === "quarantine") {
     for (const fid of job.affectedFileIds) {
-      const id = ctx.db.normalizeId("files", fid);
-      const file = id ? inTenant(await ctx.db.get(id), tenantId) : null;
+      const file = inTenant(await source.get(fid), tenantId);
       if (!file) { needed = true; missing = true; continue; }
       files.push(file);
       if (!requiresKeepCopy(file)) continue;
@@ -435,19 +497,29 @@ async function jobKeepSafety(ctx: any, job: any, tenantId: string) {
     result = { ...result, keepCopyProtocol: KEEP_COPY_PROTOCOL, keepCopyRequired: needed, purgeItems: items };
   } else {
     for (const fid of job.affectedFileIds) {
-      const id = ctx.db.normalizeId("files", fid);
-      const file = id ? inTenant(await ctx.db.get(id), tenantId) : null;
+      const file = inTenant(await source.get(fid), tenantId);
       if (file) files.push(file);
     }
   }
   return { files, result, needed, missing };
 }
 
-export const getJob = internalQuery({ args: { jobId: v.string(), tenantId: v.optional(v.string()), machineId: v.optional(v.string()), keepCopyProtocol: v.optional(v.number()) }, handler: async (ctx, args) => {
+// Purge and quarantine-item jobs read no file rows; every other job reads its affected files.
+const jobReadsFiles = (job: any) => job.action !== "purge";
+
+export const getJob = internalQuery({ args: { jobId: v.string(), tenantId: v.optional(v.string()), machineId: v.optional(v.string()), keepCopyProtocol: v.optional(v.number()),
+  fileSnapshot: v.optional(fileSnapshotValidator) }, handler: async (ctx, args): Promise<any> => {
   const id = ctx.db.normalizeId("cleanupJobs", args.jobId);
   const job = id ? inTenant(await ctx.db.get(id), args.tenantId || "") : null;
   if (!job || (args.machineId && job.machineId !== args.machineId)) return null;
-  const safety = await jobKeepSafety(ctx, job, args.tenantId || "");
+  let source: FileSource = convexFileSource(ctx);
+  // A snapshot is used only for a workspace on Turso; any other workspace's
+  // file rows are the Convex ones, whatever the caller passed.
+  if (jobReadsFiles(job) && job.affectedFileIds.length && await tenantFilesMode(ctx, args.tenantId || "") === "turso") {
+    if (!args.fileSnapshot) return { needFiles: [...new Set<string>(job.affectedFileIds)] };
+    source = snapshotFromEntries(args.fileSnapshot as any);
+  }
+  const safety = await jobKeepSafety(ctx, job, args.tenantId || "", source);
   if (safety.needed && args.keepCopyProtocol !== KEEP_COPY_PROTOCOL) return null;
   if (safety.missing && ["approved", "queued", "pending_approval", "draft"].includes(job.status)) return null;
   return { ...withoutClaimToken(job), result: safety.result, files: safety.files };
@@ -537,9 +609,24 @@ async function pollCandidates(ctx: any, tenantId: string, machineId: string, lea
   return jobs;
 }
 
-export const pollPendingJobs = internalMutation({ args: { machineId: v.string(), tenantId: v.optional(v.string()), leaseProtocol: v.optional(v.number()), keepCopyProtocol: v.optional(v.number()) }, handler: async (ctx, args) => {
+export const pollPendingJobs = internalMutation({ args: { machineId: v.string(), tenantId: v.optional(v.string()), leaseProtocol: v.optional(v.number()), keepCopyProtocol: v.optional(v.number()),
+  fileSnapshot: v.optional(fileSnapshotValidator) }, handler: async (ctx, args): Promise<any> => {
   const tenantId = args.tenantId || "";
   const now = Date.now();
+  // A snapshot is used only for a workspace on Turso (see getJob).
+  const turso = await tenantFilesMode(ctx, tenantId) === "turso";
+  const snapshot = turso && args.fileSnapshot ? snapshotFromEntries(args.fileSnapshot as any) : null;
+  if (turso && !snapshot) {
+    // "turso" mode: name the files the candidate jobs need, before any write.
+    // The HTTP action reads them from Turso and polls again with that copy;
+    // a job queued in between is skipped for that poll.
+    const candidates = await pollCandidates(ctx, tenantId, args.machineId, args.leaseProtocol, args.keepCopyProtocol, now);
+    const needFiles = new Set<string>();
+    for (const job of candidates.filter(j => jobAvailableToAgent(j, now, args.leaseProtocol) && jobReadsFiles(j) && jobFileCount(j) <= MAX_JOB_FILES))
+      for (const fileId of job.affectedFileIds) if (needFiles.size < MAX_JOB_FILES) needFiles.add(fileId);
+    return { needFiles: [...needFiles] };
+  }
+  const source: FileSource = snapshot ?? convexFileSource(ctx);
   let repairAttempted = false;
   // Bound repair writes to one parent per poll. Marking other oversized rows
   // lets indexed candidates progress while their repair waits for later polls.
@@ -576,7 +663,9 @@ export const pollPendingJobs = internalMutation({ args: { machineId: v.string(),
   for (const job of jobs.filter(j => jobAvailableToAgent(j, now, args.leaseProtocol))) {
     if (result.length >= 4) break;
     if (hydratedFiles + jobFileCount(job) > MAX_JOB_FILES) continue;
-    const safety = await jobKeepSafety(ctx, job, tenantId);
+    let safety: Awaited<ReturnType<typeof jobKeepSafety>>;
+    try { safety = await jobKeepSafety(ctx, job, tenantId, source); }
+    catch (error) { if (snapshot && snapshotMissId(error)) continue; throw error; }
     hydratedFiles += job.affectedFileIds.length;
     if (safety.missing && job.status !== "running") {
       await blockOversizedJob(ctx, job, KEEP_COPY_REVIEW);
@@ -592,31 +681,39 @@ export const pollPendingJobs = internalMutation({ args: { machineId: v.string(),
 // Duplicate Center shows every copy with matching totals, and reopen a cluster
 // that cleanup (not a user) resolved. A cluster that analysis already dropped
 // is recreated by the analysis this restore queues.
-async function rejoinDuplicateCluster(ctx: any, file: any, tenantId: string, now: number) {
+async function rejoinDuplicateCluster(ctx: any, file: any, tenantId: string, now: number, turso = false) {
   if (!file.fullHash) return;
   const cluster = await exactClusterForHash(ctx, tenantId, file.fullHash);
   if (!cluster) return;
   const fileId = String(file._id);
   const fileIds: string[] = cluster.fileIds.includes(fileId) ? cluster.fileIds : [...cluster.fileIds, fileId];
   const reopen = resolvedByCleanup(cluster) && fileIds.length >= 2;
+  // Stored copy details (Duplicate Center for a workspace on Turso).
+  const members = cluster.members ?? [];
+  const storedMembers = turso && members.length < MAX_STORED_MEMBERS && !members.some((m: any) => m.id === fileId)
+    ? { members: [...members, storedMember({ ...file, deletedAt: undefined })] } : {};
   await ctx.db.patch(cluster._id, {
     fileIds, fileCount: fileIds.length,
     totalBytes: file.sizeBytes * fileIds.length, wastedBytes: file.sizeBytes * Math.max(0, fileIds.length - 1),
     projectIds: file.projectId && !cluster.projectIds.includes(file.projectId) ? [...cluster.projectIds, file.projectId] : cluster.projectIds,
     recommendedKeepFileId: fileIds.includes(cluster.recommendedKeepFileId ?? "") ? cluster.recommendedKeepFileId : fileIds[0],
+    ...storedMembers,
     ...(reopen ? { status: "open", resolution: undefined } : {}), updatedAt: now,
   });
 }
 
-async function finishRestore(ctx: any, item: any, tenantId: string) {
+async function finishRestore(ctx: any, item: any, tenantId: string, access: CatalogAccess) {
   if (!ACTIVE_QUARANTINE.has(item.status) || item.status === "pending_purge") throw new ConvexError("The quarantine item is not restorable.");
   const now = Date.now();
   await ctx.db.patch(item._id, { status: "restored", restoredAt: now });
-  const fid = ctx.db.normalizeId("files", item.fileId);
-  const file = fid ? inTenant(await ctx.db.get(fid), tenantId) : null;
+  const file = inTenant(await access.source.get(item.fileId), tenantId);
   if (file) {
-    await ctx.db.patch(file._id, { deletedAt: undefined, lastSeenAt: now, observationRevision: (file.observationRevision ?? 0) + 1 });
-    await rejoinDuplicateCluster(ctx, file, tenantId, now);
+    if (access.turso) await enqueueCatalogChange(ctx, tenantId, "restored", { fileId: String(file._id), lastSeenAt: now });
+    else {
+      await ctx.db.patch(file._id, { deletedAt: undefined, lastSeenAt: now, observationRevision: (file.observationRevision ?? 0) + 1 });
+      await markFilesMirrorDirty(ctx, tenantId, "restore");
+    }
+    await rejoinDuplicateCluster(ctx, file, tenantId, now, access.turso);
     // Readers hide cached groups until this tenant's queued analysis validates
     // the restored catalog, so the group returns without another scan.
     await requestRestoreAnalysis(ctx, tenantId);
@@ -636,21 +733,40 @@ export const updateJobStatus = internalMutation({ args: {
   claimToken: v.optional(v.string()),
   keepCopyProtocol: v.optional(v.number()),
   quarantineFiles: v.optional(v.array(v.object({ fileId: v.string(), originalPath: v.string(), quarantinePath: v.string(), sizeBytes: v.number() }))),
-}, handler: async (ctx, args) => {
+  // "turso" mode: the rows this call reads, taken by the HTTP action.
+  fileSnapshot: v.optional(fileSnapshotValidator),
+}, handler: async (ctx, args): Promise<any> => {
   const tenantId = args.tenantId || "";
   const id = ctx.db.normalizeId("cleanupJobs", args.jobId);
   const job = id ? inTenant(await ctx.db.get(id), tenantId) : null;
   if (!job || !job.machineId || (args.machineId && job.machineId !== args.machineId)) throw new ConvexError("Unknown machine job.");
   if (!["running", "completed", "failed"].includes(args.status)) throw new ConvexError("Invalid job status.");
+  const upgradedOwner = args.keepCopyProtocol === KEEP_COPY_PROTOCOL && job.status === "running" &&
+    Boolean(job.claimToken) && job.claimToken === args.claimToken;
+  const checksSafety = args.status === "running" && !["completed", "failed", "cancelled"].includes(job.status) && ["quarantine", "purge"].includes(job.action);
+  const terminalStatus = args.status === "completed" || args.status === "failed";
+  let access: CatalogAccess = convexAccess(ctx);
+  // A snapshot is used only for a workspace on Turso (see getJob).
+  if (await tenantFilesMode(ctx, tenantId) === "turso") {
+    if (args.fileSnapshot) access = { source: snapshotFromEntries(args.fileSnapshot as any), turso: true };
+    else {
+      // Name every file row this call will read, before anything is written;
+      // the HTTP action reads them from Turso and calls again.
+      const needed = new Set<string>();
+      if (checksSafety && !upgradedOwner && job.action === "quarantine") for (const fileId of job.affectedFileIds) needed.add(fileId);
+      if (job.action === "quarantine" && terminalStatus) for (const qf of args.quarantineFiles ?? []) needed.add(qf.fileId);
+      if (job.action === "restore" && args.status === "completed") for (const fileId of job.affectedFileIds) needed.add(fileId);
+      if (needed.size && !["completed", "failed", "cancelled"].includes(job.status)) return { needFiles: [...needed] };
+      access = { source: snapshotFromEntries([]), turso: true };
+    }
+  }
   let safety: Awaited<ReturnType<typeof jobKeepSafety>> | undefined;
-  if (args.status === "running" && !["completed", "failed", "cancelled"].includes(job.status) && ["quarantine", "purge"].includes(job.action)) {
+  if (checksSafety) {
     // New agents may recover already executed journal receipts from a running
     // legacy attempt. Their physical-operation guard still refuses fresh work
     // without proof. Unstarted legacy jobs require explicit human review.
-    const upgradedOwner = args.keepCopyProtocol === KEEP_COPY_PROTOCOL && job.status === "running" &&
-      Boolean(job.claimToken) && job.claimToken === args.claimToken;
     if (!upgradedOwner) {
-      safety = await jobKeepSafety(ctx, job, tenantId);
+      safety = await jobKeepSafety(ctx, job, tenantId, access.source);
       if (safety.needed && args.keepCopyProtocol !== KEEP_COPY_PROTOCOL)
         return { claimed: false, reason: "keep_copy_agent_upgrade_required", status: job.status };
       if (safety.missing && job.status !== "running")
@@ -677,10 +793,10 @@ export const updateJobStatus = internalMutation({ args: {
   const terminal = args.status === "completed" || args.status === "failed";
   if (job.action === "quarantine" && terminal && args.quarantineFiles?.length) {
     const createdItems = [];
+    const quarantinedIds: string[] = [];
     for (const qf of args.quarantineFiles) {
       if (!job.affectedFileIds.includes(qf.fileId)) throw new ConvexError("Unexpected quarantine file.");
-      const fid = ctx.db.normalizeId("files", qf.fileId);
-      const file = fid ? inTenant(await ctx.db.get(fid), tenantId) : null;
+      const file = inTenant(await access.source.get(qf.fileId), tenantId);
       if (!file || protectedFile(file) || file.path !== qf.originalPath || await fileMachine(ctx, file, tenantId) !== job.machineId)
         throw new ConvexError("Quarantine confirmation does not match the requested file.");
       if (file.deletedAt) continue;
@@ -696,7 +812,8 @@ export const updateJobStatus = internalMutation({ args: {
       };
       const qid = await ctx.db.insert("quarantineItems", itemData);
       createdItems.push(purgeItemMetadata({ ...itemData, _id: qid }));
-      await ctx.db.patch(file._id, { deletedAt: now, pendingCleanupJobId: undefined });
+      if (access.turso) quarantinedIds.push(String(file._id));
+      else await ctx.db.patch(file._id, { deletedAt: now, pendingCleanupJobId: undefined });
       if (file.fullHash) {
         const cluster = await exactClusterForHash(ctx, tenantId, file.fullHash);
         if (cluster?.fileIds.includes(qf.fileId)) {
@@ -710,10 +827,13 @@ export const updateJobStatus = internalMutation({ args: {
           await ctx.db.patch(cluster._id, { fileIds: remaining, fileCount: remaining.length,
             totalBytes: perFileBytes * remaining.length, wastedBytes: perFileBytes * Math.max(0, remaining.length - 1),
             recommendedKeepFileId: remaining.includes(cluster.recommendedKeepFileId ?? "") ? cluster.recommendedKeepFileId : remaining[0],
+            ...(cluster.members ? { members: cluster.members.filter((m: any) => m.id !== qf.fileId) } : {}),
             ...decision, updatedAt: now });
         }
       }
     }
+    if (quarantinedIds.length) await enqueueCatalogChange(ctx, tenantId, "quarantined", { fileIds: quarantinedIds, deletedAt: now });
+    else if (createdItems.length) await markFilesMirrorDirty(ctx, tenantId, "quarantine");
     if (job.purgeAfter && createdItems.length) {
       if (createdItems.some(item => item.requiresKeepCopy && !validKeepCopyProof(item.keepCopyProof, item, job.machineId!))) {
         result.purgeBlockedReason = KEEP_COPY_REVIEW;
@@ -725,9 +845,10 @@ export const updateJobStatus = internalMutation({ args: {
       }
     }
   }
-  if (job.action === "quarantine" && terminal) {
+  if (job.action === "quarantine" && terminal && !access.turso) {
     // Confirmed moves above are soft-deleted. Remaining rows were not moved by
     // this finished attempt and may be selected again after an explicit retry.
+    // ("turso" mode has no per-file markers: a finished job reserves nothing.)
     for (const fileId of job.affectedFileIds) {
       const fid = ctx.db.normalizeId("files", fileId);
       const file = fid ? inTenant(await ctx.db.get(fid), tenantId) : null;
@@ -740,7 +861,7 @@ export const updateJobStatus = internalMutation({ args: {
     const item = qid ? inTenant(await ctx.db.get(qid), tenantId) : null;
     if (args.status === "completed") {
       if (!item || !(args.result?.restoredQuarantineIds ?? []).includes(String(item._id))) throw new ConvexError("The agent did not confirm the restore.");
-      await finishRestore(ctx, item, tenantId);
+      await finishRestore(ctx, item, tenantId, access);
     } else if (item?.status === "pending_restore") await ctx.db.patch(item._id, { status: "quarantined" });
   }
   if (job.action === "purge" && terminal) {
@@ -793,3 +914,36 @@ export const updateJobStatus = internalMutation({ args: {
     message: `Agent ${job.action} job ${args.status}.`, ...(failure ? { failure } : {}), createdAt: now });
   return { claimed: true, claimToken: lease.patch.claimToken ?? job.claimToken, leaseExpiresAt: lease.patch.leaseExpiresAt };
 }});
+
+// One-off repair before switching a workspace to Turso (switch check 6):
+// active quarantine items must name their machine, because Turso-mode
+// restores never read the Convex file row to find it. Run in dual mode, page
+// by page, until isDone. Items whose machine cannot be found are listed.
+export const backfillQuarantineMachines = internalMutation({
+  args: { tenantId: v.string(), cursor: v.optional(v.union(v.string(), v.null())) },
+  handler: async (ctx, args) => {
+    if (await tenantFilesMode(ctx, args.tenantId) === "turso")
+      throw new ConvexError("Run cleanup:backfillQuarantineMachines before the switch: it reads Convex file rows.");
+    const page = await ctx.db.query("quarantineItems").withIndex("by_tenant", q => q.eq("tenantId", args.tenantId))
+      .paginate({ cursor: args.cursor ?? null, numItems: 200 });
+    let patched = 0;
+    const unresolved: string[] = [];
+    for (const item of page.page) {
+      if (!ACTIVE_QUARANTINE.has(item.status) || item.machineId) continue;
+      let machineId: string | null = null;
+      const jobId = ctx.db.normalizeId("cleanupJobs", item.cleanupJobId);
+      const job = jobId ? await ctx.db.get(jobId) : null;
+      if (job?.tenantId === args.tenantId && job.machineId) {
+        const id = ctx.db.normalizeId("machines", job.machineId);
+        const machine = id ? await ctx.db.get(id) : null;
+        if (machine?.tenantId === args.tenantId) machineId = String(machine._id);
+      }
+      if (!machineId) {
+        try { machineId = await quarantineMachine(ctx, item, args.tenantId); } catch { machineId = null; }
+      }
+      if (machineId) { await ctx.db.patch(item._id, { machineId }); patched++; }
+      else if (unresolved.length < 100) unresolved.push(String(item._id));
+    }
+    return { patched, unresolved, isDone: page.isDone, continueCursor: page.continueCursor };
+  },
+});

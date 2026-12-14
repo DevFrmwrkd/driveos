@@ -373,7 +373,8 @@ test("duplicate locations expose scoped reveal metadata without extra catalogue 
   assert.deepEqual(result[0].locations.map(({ fileId, tenantId, machineId, source, path: filePath }) => ({ fileId, tenantId, machineId, source, path: filePath })), [
     { fileId: f.live._id, tenantId: f.ctx.tenantId, machineId: "machines:owner", source: "local", path: "/review/live.mov" },
   ]);
-  assert.deepEqual(f.reads, ["analysisState", "duplicateClusters"]);
+  // PR C (fail closed): one indexed registry read decides the workspace's file mode in every mode.
+  assert.deepEqual(f.reads, ["analysisState", "duplicateClusters", "filesStoreDatabases"]);
   assert.deepEqual([...f.documents.values()], before);
   assert.doesNotMatch(JSON.stringify(result), /foreign.mov|authToken|tokenHash/);
 });

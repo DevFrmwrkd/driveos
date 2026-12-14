@@ -6,6 +6,34 @@ import { protectedFile } from "./jobUtils";
 import { cachedDuplicatesAreCurrent } from "./catalogAnalysis";
 import { resolvedByCleanup, unmarkedUserDecision, USER_RESOLUTION } from "./duplicateResolution";
 import { ANALYSIS_PAGE_ROWS, ANALYSIS_PAGE_BYTES, requireWorkspace, findEntry, putEntry, beginPublication, finishPublication } from "./analysisWorkspace";
+import { tenantFilesMode } from "./filesBackend";
+
+import { MAX_STORED_MEMBERS, type StoredMember } from "./duplicateMembers";
+export { MAX_STORED_MEMBERS, storedMember, type StoredMember } from "./duplicateMembers";
+
+// Duplicate Center for a workspace on Turso: the same locations, built from
+// the stored copy details instead of file rows (no Turso call, still live).
+async function storedLocations(ctx: any, cluster: any, tenantId: string, machineNames: Map<string, string>) {
+  const locations = [];
+  for (const member of (cluster.members ?? []).slice(0, MAX_STORED_MEMBERS) as StoredMember[]) {
+    if (!cluster.fileIds.includes(member.id)) continue;
+    let drive = member.driveId || "";
+    if (!drive && member.machineId) {
+      if (!machineNames.has(member.machineId)) {
+        const machineId = ctx.db.normalizeId("machines", member.machineId);
+        const machine = machineId ? await ctx.db.get(machineId) : null;
+        machineNames.set(member.machineId, machine?.name || "Local machine");
+      }
+      drive = machineNames.get(member.machineId)!;
+    }
+    if (!drive) drive = member.source === "cloud" ? "Cloud" : "Local";
+    const isKeep = member.id === cluster.recommendedKeepFileId;
+    const role = isKeep ? "keep" : member.protected || cluster.type !== "exact" ? "review" : "quarantine";
+    locations.push({ fileId: member.id, path: member.path, tenantId, machineId: member.machineId, source: member.source, drive, role,
+      tag: isKeep ? "Recommended keep" : member.protected ? "Protected " + member.classification : member.classification, sizeBytes: member.sizeBytes });
+  }
+  return locations;
+}
 
 // Mirrors the agent-side protection list: these classifications are never auto-quarantined.
 const PROTECTED_CLASSIFICATIONS = new Set(["RAW", "EXPORT_FINAL", "PROJECT_FILE", "ADMIN", "ARCHIVE_MANIFEST"]);
@@ -24,6 +52,11 @@ export const list = query({
       .order("desc")
       .take(100);
     const machineNames = new Map<string, string>();
+    if (await tenantFilesMode(ctx, tenantId) === "turso") {
+      const stored = [];
+      for (const cluster of clusters) stored.push({ ...cluster, locations: await storedLocations(ctx, cluster, tenantId, machineNames) });
+      return stored;
+    }
 
     const enriched = [];
     for (const cluster of clusters) {
@@ -79,6 +112,10 @@ export const getCluster = query({
     if (!id) return null;
     const cluster = inTenant(await ctx.db.get(id), tenantId);
     if (!cluster) return null;
+    if (await tenantFilesMode(ctx, tenantId) === "turso")
+      return { ...cluster, files: (cluster.members ?? []).filter((m: StoredMember) => cluster.fileIds.includes(m.id))
+        .map((m: StoredMember) => ({ _id: m.id, tenantId, path: m.path, machineId: m.machineId, driveId: m.driveId, source: m.source,
+          classification: m.classification, sizeBytes: m.sizeBytes, protected: m.protected })) };
 
     const resolvedFiles = [];
     for (const fId of cluster.fileIds) {
@@ -183,7 +220,7 @@ export const collectDuplicatePage = internalMutation({
   },
 });
 
-async function writeCluster(ctx: any, tenantId: string, cluster: any, timestamp: number, workspaceId?: string) {
+export async function writeCluster(ctx: any, tenantId: string, cluster: any, timestamp: number, workspaceId?: string) {
   const bucket = await ctx.db.query("duplicateClusters").withIndex("by_tenant_hashKey", (q: any) =>
     q.eq("tenantId", tenantId).eq("hashKey", cluster.hashKey)).take(3);
   const matching = bucket.filter((row: any) => row.type === cluster.type);
@@ -194,6 +231,8 @@ async function writeCluster(ctx: any, tenantId: string, cluster: any, timestamp:
     await ctx.db.patch(existing._id, { fileIds: cluster.fileIds, projectIds: cluster.projectIds,
       totalBytes: cluster.totalBytes, wastedBytes: cluster.wastedBytes, fileCount: cluster.fileCount,
       recommendedKeepFileId: cluster.recommendedKeepFileId, explanation: cluster.explanation,
+      // The SQL engine stores copy details; the Convex engine leaves them as they are.
+      ...(cluster.members ? { members: cluster.members.slice(0, MAX_STORED_MEMBERS) } : {}),
       ...(workspaceId ? { seenWorkspaceId: workspaceId } : {}),
       ...(reopen ? { status: "open", resolution: undefined } : {}), updatedAt: timestamp });
   } else await ctx.db.insert("duplicateClusters", { ...cluster, tenantId, status: "open", createdAt: timestamp, updatedAt: timestamp,

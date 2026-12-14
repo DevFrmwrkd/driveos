@@ -5,6 +5,9 @@ export const seed = internalMutation({
   args: {},
   handler: async (ctx) => {
     requireLocalDemoSeed(process.env);
+    // Import-free on purpose (scripts/demo-seed.test.mjs loads this file alone).
+    if ((await ctx.db.query("filesStoreDatabases").collect()).some(row => row.primary === "turso"))
+      throw new Error("seed refuses to run while any workspace's file rows live in Turso.");
     const timestamp = Date.now();
 
     // 1) Clear any existing data in tables to ensure clean state

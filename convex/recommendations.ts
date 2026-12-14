@@ -60,15 +60,15 @@ const MAX_PROJECT_LOOKUPS_PER_STEP = 8;
 const PROJECT_PAGE_ROWS = 8;
 const DUPLICATE_LOOKUP_ROWS = 32;
 const MAX_LOOKUP_FILE_BYTES = 64 * 1024;
-const MAX_PROJECT_BYTES = 16 * 1024;
-const MAX_OPEN_CLUSTER_ROWS = 1000;
+export const MAX_PROJECT_BYTES = 16 * 1024;
+export const MAX_OPEN_CLUSTER_ROWS = 1000;
 const PUBLICATION_HEADROOM_BYTES = 128 * 1024;
 const OVERSIZED = Symbol("oversized"); // A project or file above its metadata limit.
 const recRefs = () => (internal as any).recommendations;
 const workspaceRefs = () => (internal as any).analysisWorkspace;
 const stepArgs = { workspaceId: v.string(), sequence: v.number() };
 
-type Aggregate = { count: number; totalBytes: number; selectedCount: number; selectedBytes: number };
+export type Aggregate = { count: number; totalBytes: number; selectedCount: number; selectedBytes: number };
 type AggregateEdit = { key: string; value: Aggregate; chunks: Map<number, string[]> };
 const emptyAggregate = (): Aggregate => ({ count: 0, totalBytes: 0, selectedCount: 0, selectedBytes: 0 });
 const aggregateKey = (kind: string, projectId: string) => `${kind}:${projectId}`;
@@ -152,6 +152,46 @@ async function stageOutput(ctx: any, work: any, control: any, value: any) {
 function selectionNote(aggregate: Aggregate) {
   return aggregate.count > aggregate.selectedCount
     ? ` This suggestion lists ${aggregate.selectedCount.toLocaleString()} files; remaining files can be reviewed after the next analysis.` : "";
+}
+
+// The suggestion texts, shared with the SQL engine (analysisSql.ts) so both
+// engines publish identical recommendations.
+export type Selection = { aggregate: Aggregate; affectedFileIds: string[]; affectedBytes: number };
+export const cacheRecommendation = (selection: Selection) => ({
+  type: "delete_cache", title: "Premiere & DaVinci cache",
+  explanation: `Regenerable cache and peak files from video editing. Selected files total ${(selection.affectedBytes / (1024 ** 3)).toFixed(1)} GB and will rebuild when the active projects reopen.${selectionNote(selection.aggregate)}`,
+  affectedFileIds: selection.affectedFileIds, affectedBytes: selection.affectedBytes, riskLevel: "green", confidence: 1.0,
+});
+export const proxyRecommendation = (selection: Selection) => ({
+  type: "delete_proxies", title: "Proxies of delivered projects",
+  explanation: `Generated proxy files for delivered projects. Verify that originals remain available before removing proxies; no archive or cloud backup is implied. Selected catalog files total ${(selection.affectedBytes / (1024 ** 3)).toFixed(1)} GB.${selectionNote(selection.aggregate)}`,
+  affectedFileIds: selection.affectedFileIds, affectedBytes: selection.affectedBytes, riskLevel: "green", confidence: 0.95,
+});
+export const moveToWarmRecommendation = (project: any, projectId: string, selection: Selection) => ({
+  type: "move_to_warm", title: `Staging: Move completed "${project.name}" to Warm`, projectId,
+  explanation: `Project "${project.name}" was marked as completed/delivered, but is currently sitting on your fast, active editing SSDs. Moving it to nearline storage preserves it while freeing up local workspace.${selectionNote(selection.aggregate)}`,
+  affectedFileIds: selection.affectedFileIds, affectedBytes: selection.affectedBytes, riskLevel: "green", confidence: 0.9,
+});
+export const archiveRecommendation = (project: any, projectId: string, selection: Selection) => ({
+  type: "archive_project", title: `Archive: Cold archive "${project.name}"`, projectId,
+  explanation: `Project "${project.name}" is fully delivered and has a storage health score of ${project.storageHealthScore}%. It is ready to be written to cold offline archive drives and marked complete.${selectionNote(selection.aggregate)}`,
+  affectedFileIds: selection.affectedFileIds, affectedBytes: selection.affectedBytes, riskLevel: "yellow", confidence: 0.85,
+});
+export const cloudBackupRecommendation = (project: any, projectId: string, selection: Selection) => ({
+  type: "copy_to_cloud", title: `Backup final exports of "${project.name}" to Cloud`, projectId,
+  explanation: `Project "${project.name}" final exports do not exist on Google Drive. Uploading these masters ensures safe collaborative reviews and client handoffs.${selectionNote(selection.aggregate)}`,
+  affectedFileIds: selection.affectedFileIds, affectedBytes: selection.affectedBytes, riskLevel: "yellow", confidence: 0.9,
+});
+export const duplicateRecommendation = (selection: Selection) => ({
+  type: "remove_duplicate", title: "Remove exact duplicate media files",
+  explanation: `Selected non-protected files match separate catalog copies by full checksum. Keep the reference copies available; this does not verify an archive or cloud backup. Selected files total ${(selection.affectedBytes / (1024 ** 4)).toFixed(2)} TB.`,
+  affectedFileIds: selection.affectedFileIds, affectedBytes: selection.affectedBytes, riskLevel: "green", confidence: 0.98,
+});
+export function projectLimitNotes(control: { projectsOverLimit?: boolean; oversizedProjects?: number }) {
+  return [
+    ...(control.projectsOverLimit ? [`Project suggestions (move, archive and cloud backup) cover the first ${MAX_REC_PROJECTS.toLocaleString()} projects; later projects get none from this analysis.`] : []),
+    ...(control.oversizedProjects ? [`${control.oversizedProjects.toLocaleString()} project(s) with oversized metadata were skipped.`] : []),
+  ];
 }
 
 async function aggregateRecommendation(ctx: any, work: any, key: string) {
@@ -240,15 +280,7 @@ export const stageRecommendationProjects = internalMutation({
     if (!control.globalsStaged) {
       for (const key of ["cache", "proxies"]) {
         const selection = await aggregateRecommendation(ctx, work, key);
-        if (selection.aggregate.count > 0) await stageOutput(ctx, work, control, key === "cache" ? {
-          type: "delete_cache", title: "Premiere & DaVinci cache",
-          explanation: `Regenerable cache and peak files from video editing. Selected files total ${(selection.affectedBytes / (1024 ** 3)).toFixed(1)} GB and will rebuild when the active projects reopen.${selectionNote(selection.aggregate)}`,
-          affectedFileIds: selection.affectedFileIds, affectedBytes: selection.affectedBytes, riskLevel: "green", confidence: 1.0,
-        } : {
-          type: "delete_proxies", title: "Proxies of delivered projects",
-          explanation: `Generated proxy files for delivered projects. Verify that originals remain available before removing proxies; no archive or cloud backup is implied. Selected catalog files total ${(selection.affectedBytes / (1024 ** 3)).toFixed(1)} GB.${selectionNote(selection.aggregate)}`,
-          affectedFileIds: selection.affectedFileIds, affectedBytes: selection.affectedBytes, riskLevel: "green", confidence: 0.95,
-        });
+        if (selection.aggregate.count > 0) await stageOutput(ctx, work, control, key === "cache" ? cacheRecommendation(selection) : proxyRecommendation(selection));
       }
       control.globalsStaged = true;
     }
@@ -261,27 +293,15 @@ export const stageRecommendationProjects = internalMutation({
       const projectId = String(project._id);
       if (project.status === "delivered" && (project.tier === "hot" || project.storageHealthScore >= 80)) {
         const selection = await aggregateRecommendation(ctx, work, aggregateKey("project", projectId));
-        if (project.tier === "hot") await stageOutput(ctx, work, control, {
-          type: "move_to_warm", title: `Staging: Move completed "${project.name}" to Warm`, projectId,
-          explanation: `Project "${project.name}" was marked as completed/delivered, but is currently sitting on your fast, active editing SSDs. Moving it to nearline storage preserves it while freeing up local workspace.${selectionNote(selection.aggregate)}`,
-          affectedFileIds: selection.affectedFileIds, affectedBytes: selection.affectedBytes, riskLevel: "green", confidence: 0.9,
-        });
-        if (project.storageHealthScore >= 80) await stageOutput(ctx, work, control, {
-          type: "archive_project", title: `Archive: Cold archive "${project.name}"`, projectId,
-          explanation: `Project "${project.name}" is fully delivered and has a storage health score of ${project.storageHealthScore}%. It is ready to be written to cold offline archive drives and marked complete.${selectionNote(selection.aggregate)}`,
-          affectedFileIds: selection.affectedFileIds, affectedBytes: selection.affectedBytes, riskLevel: "yellow", confidence: 0.85,
-        });
+        if (project.tier === "hot") await stageOutput(ctx, work, control, moveToWarmRecommendation(project, projectId, selection));
+        if (project.storageHealthScore >= 80) await stageOutput(ctx, work, control, archiveRecommendation(project, projectId, selection));
       }
       if (project.status === "active" || project.status === "review") {
         const local = await readAggregate(ctx, work, aggregateKey("local-finals", projectId));
         const cloud = await readAggregate(ctx, work, aggregateKey("cloud-finals", projectId));
         if (local.count > 0 && cloud.count === 0) {
           const selection = await aggregateRecommendation(ctx, work, aggregateKey("local-finals", projectId));
-          await stageOutput(ctx, work, control, {
-            type: "copy_to_cloud", title: `Backup final exports of "${project.name}" to Cloud`, projectId,
-            explanation: `Project "${project.name}" final exports do not exist on Google Drive. Uploading these masters ensures safe collaborative reviews and client handoffs.${selectionNote(selection.aggregate)}`,
-            affectedFileIds: selection.affectedFileIds, affectedBytes: selection.affectedBytes, riskLevel: "yellow", confidence: 0.9,
-          });
+          await stageOutput(ctx, work, control, cloudBackupRecommendation(project, projectId, selection));
         }
       }
     }
@@ -289,10 +309,7 @@ export const stageRecommendationProjects = internalMutation({
     control.projectCursor = page.continueCursor;
     if (page.isDone || control.projectsOverLimit) {
       work.phase = "duplicates";
-      const notes = [
-        ...(control.projectsOverLimit ? [`Project suggestions (move, archive and cloud backup) cover the first ${MAX_REC_PROJECTS.toLocaleString()} projects; later projects get none from this analysis.`] : []),
-        ...(control.oversizedProjects ? [`${control.oversizedProjects.toLocaleString()} project(s) with oversized metadata were skipped.`] : []),
-      ];
+      const notes = projectLimitNotes(control);
       // Checkpointed in this transaction, so a replayed step cannot log twice.
       if (notes.length) await ctx.db.insert("auditLogs", { tenantId: work.tenantId, action: "analysis_limited",
         entityType: "analysis", message: notes.join(" "), createdAt: Date.now() });
@@ -364,11 +381,7 @@ export const collectDuplicateRecommendationPage = internalMutation({
     }
     if (work.phase === "ready") {
       const selection = await aggregateRecommendation(ctx, work, "duplicates");
-      if (selection.aggregate.selectedCount > 0) await stageOutput(ctx, work, control, {
-        type: "remove_duplicate", title: "Remove exact duplicate media files",
-        explanation: `Selected non-protected files match separate catalog copies by full checksum. Keep the reference copies available; this does not verify an archive or cloud backup. Selected files total ${(selection.affectedBytes / (1024 ** 4)).toFixed(2)} TB.`,
-        affectedFileIds: selection.affectedFileIds, affectedBytes: selection.affectedBytes, riskLevel: "green", confidence: 0.98,
-      });
+      if (selection.aggregate.selectedCount > 0) await stageOutput(ctx, work, control, duplicateRecommendation(selection));
     }
     return checkpoint(ctx, work, control);
   },

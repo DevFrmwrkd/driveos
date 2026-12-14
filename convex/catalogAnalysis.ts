@@ -93,6 +93,11 @@ export async function publicationInProgress(ctx: any, state: CatalogAnalysisStat
     const owner = state.analysisFunctionId ? await ctx.db.system.get(state.analysisFunctionId) : null;
     if (state.analysisCheckpoint.deadline <= Date.now() || !owner || !["pending", "inProgress"].includes(owner.state?.kind)) return false;
   }
+  // The SQL engine (workspaces on Turso) fences with "sql:<runToken>": in
+  // progress while its checkpoint exists, before its deadline, and its owning
+  // function is pending or running (checked above).
+  if (state.resultBuildRunId.startsWith("sql:"))
+    return Boolean(state.analysisCheckpoint && (state.analysisCheckpoint as any).runToken === state.resultBuildRunId.slice(4));
   const id = ctx.db.normalizeId("analysisWorkspaces", state.resultBuildRunId);
   const work = id ? await ctx.db.get(id) : null;
   if (work?.status !== "active" || work.deadline <= Date.now()) return false;
