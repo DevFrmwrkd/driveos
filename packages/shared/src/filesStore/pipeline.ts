@@ -48,6 +48,28 @@ type HranaValue =
   | { type: "text"; value: string }
   | { type: "blob"; base64: string };
 
+/**
+ * The files-mirror protocol (X-DriveOS-Files-Mirror-Protocol) that agents and
+ * the backend share. Version 2 agents send non-integer numbers as text
+ * (encodeSqlValue). Version 1 agents sent them as Hrana floats, which Turso can
+ * store as a different double, so the backend copies their rows itself.
+ */
+export const FILES_MIRROR_PROTOCOL = 2;
+
+/**
+ * Turso parses a Hrana `float` argument lossily. It reads the JSON number's
+ * digits as a u64, rounds that to a double, then multiplies or divides by a
+ * power of ten. The double rounding can store a 17-digit value as the
+ * neighbouring double. Most Windows file times have 17 digits
+ * (1797221013210.6707 is stored as 1797221013210.671). On dev, 115 of 2,180
+ * such values changed.
+ *
+ * A non-integer number is therefore sent as its shortest round-trip decimal
+ * text. SQLite converts it to a double when it applies REAL affinity, that is
+ * when the value is stored in a REAL column or compared with one; on dev that
+ * gave back the original double for all 3,000 file times probed. Bind
+ * non-integer numbers only in those places: anywhere else the value stays text.
+ */
 export function encodeSqlValue(value: SqlValue): HranaValue {
   if (value === null) return { type: "null" };
   if (typeof value === "string") return { type: "text", value };
@@ -55,7 +77,7 @@ export function encodeSqlValue(value: SqlValue): HranaValue {
   if (typeof value === "number") {
     if (!Number.isFinite(value)) throw new FilesStoreError("invalid_response", "A SQL argument is not a finite number.");
     if (Number.isSafeInteger(value)) return { type: "integer", value: String(value) };
-    return { type: "float", value };
+    return { type: "text", value: String(value) };
   }
   throw new FilesStoreError("invalid_response", "Unsupported SQL argument type.");
 }

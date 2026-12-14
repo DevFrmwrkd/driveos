@@ -4,7 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import { createFakeTurso } from "./lib/fake-turso.mjs";
+import { createFakeTurso, tursoFloatArg } from "./lib/fake-turso.mjs";
 import { generatedFile, generatedSource, readMigrations } from "./files-store-embed-migrations.mjs";
 
 // SQL-level checks for the Turso file store: migrations, upsert fences,
@@ -35,6 +35,30 @@ async function migrated() {
   return { turso, db, client };
 }
 const rowsOf = async (client, sql, args = []) => (await client.execute([{ sql, args }]))[0].rows;
+
+// Exact file times and the doubles Turso stored for them when they were sent
+// as Hrana floats (dev, PR 85: B's two purge-pair rows, then four probe values).
+const DEV_LOSSY_TIMES = [[1797221013210.6707, 1797221013210.671], [1797221294227.3901, 1797221294227.39],
+  [1600689327717.4045, 1600689327717.4043], [1642522817850.1445, 1642522817850.1443], [1712831115722.8975, 1712831115722.8977],
+  [1640772914887.1157, 1640772914887.1155]];
+
+/** Windows-style file times: milliseconds with a 100 ns fraction, 2020 to 2027. */
+function windowsFileTimes(count, seed = 42) {
+  let x = seed;
+  const random = () => { x = (x * 1103515245 + 12345) % 2147483648; return x / 2147483648; };
+  return Array.from({ length: count }, () => (Math.floor((1.6e12 + random() * 2.5e11) * 1e4) + Math.floor(random() * 1e4)) / 1e4);
+}
+
+/** A statement sent the way protocol 1 agents and earlier backends sent it: non-integer numbers as Hrana floats. */
+async function executeAsProtocol1(turso, db, stmt) {
+  const args = (stmt.args ?? []).map(value => typeof value === "number" && !Number.isSafeInteger(value) ? { type: "float", value } : encodeSqlValue(value));
+  const response = await turso.fetch(`${db.url}/v2/pipeline`, { method: "POST", redirect: "manual",
+    headers: { Authorization: `Bearer ${db.token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ requests: [{ type: "execute", stmt: { sql: stmt.sql, args } }, { type: "close" }] }) });
+  const [result] = JSON.parse(await response.text()).results;
+  assert.equal(result.type, "ok", JSON.stringify(result));
+  return result.response.result;
+}
 
 test("migrations apply twice, keep the same schema and create the required indexes", async () => {
   const turso = createFakeTurso();
@@ -166,6 +190,45 @@ test("fractional times round-trip exactly; NaN, unsafe integers and bad metadata
   // The CHECK constraint is the last line of defence for direct SQL writes.
   await assert.rejects(client.execute([{ sql: "UPDATE files SET metadata = ?", args: ["{bad"] }]), /CHECK constraint failed/);
   assert.deepEqual(Object.keys(validateFileRow({ ...fileRow(), extra: 1 })).includes("extra"), false, "unknown fields are dropped");
+});
+
+test("17-digit file times round-trip exactly: non-integer numbers go to Turso as text, not as floats it parses lossily", async () => {
+  // The fake parses float arguments the way Turso does.
+  for (const [exact, stored] of DEV_LOSSY_TIMES) assert.equal(tursoFloatArg(exact), stored, String(exact));
+  assert.deepEqual(encodeSqlValue(1797221013210.6707), { type: "text", value: "1797221013210.6707" });
+  assert.deepEqual(encodeSqlValue(-0.5), { type: "text", value: "-0.5" });
+  assert.deepEqual(encodeSqlValue(1_797_221_013_210), { type: "integer", value: "1797221013210" });
+  assert.deepEqual(encodeSqlValue(false), { type: "integer", value: "0" });
+  const { client } = await migrated();
+  const times = [...DEV_LOSSY_TIMES.map(([exact]) => exact), ...windowsFileTimes(2000)];
+  assert.ok(times.filter(time => tursoFloatArg(time) !== time).length >= 50, "the sweep holds values a float argument would change");
+  const rows = times.map((time, i) => fileRow({ id: `t${i}`, path: `/times/${i}.mov`, createdAtFile: time, modifiedAtFile: times[(i + 1) % times.length] }));
+  await client.execute(upsertFileRowsStatements(rows));
+  const back = new Map((await rowsOf(client, "SELECT * FROM files")).map(raw => [raw.id, fileRowFromSql(raw)]));
+  const changed = rows.filter(row => !Object.is(back.get(row.id)?.createdAtFile, row.createdAtFile) || !Object.is(back.get(row.id)?.modifiedAtFile, row.modifiedAtFile));
+  assert.deepEqual(changed.map(row => row.createdAtFile), [], "every time reads back as the same double");
+  assert.deepEqual(await rowsOf(client, "SELECT DISTINCT typeof(created_at_file) AS t, typeof(modified_at_file) AS m FROM files"), [{ t: "real", m: "real" }]);
+  // A deletion receipt compares its 17-digit modifiedAtFile with the stored REAL value.
+  const [first] = rows;
+  const fingerprint = { path: first.path, sizeBytes: first.sizeBytes, modifiedAtFile: first.modifiedAtFile, quickHash: first.quickHash, fullHash: first.fullHash };
+  assert.equal(fingerprint.modifiedAtFile, 1797221294227.3901);
+  const [deleted] = await client.execute([store.casDeleteFile({ id: first.id, expectedRevision: 1, fingerprint, deletedAt: 50, syncedAt: 60 })]);
+  assert.equal(deleted.affectedRowCount, 1);
+});
+
+test("a row Turso holds as the neighbouring double (a protocol 1 write) is rewritten by the next upsert, then left alone", async () => {
+  const { turso, db, client } = await migrated();
+  const row = fileRow({ createdAtFile: 1797221013210.6707, modifiedAtFile: 1797221294227.3901, syncedAt: 1000 });
+  await executeAsProtocol1(turso, db, upsertFileRowsStatements([row])[0]);
+  const stored = async () => { const back = fileRowFromSql((await rowsOf(client, "SELECT * FROM files"))[0]); return [back.createdAtFile, back.modifiedAtFile]; };
+  assert.deepEqual(await stored(), [1797221013210.671, 1797221294227.39], "what dev workspace B holds");
+  // Sent as floats again, the values parse to the stored doubles, so the upsert sees no change.
+  assert.equal((await executeAsProtocol1(turso, db, upsertFileRowsStatements([{ ...row, syncedAt: 2000 }])[0])).affected_row_count, 0);
+  const [healed] = await client.execute(upsertFileRowsStatements([{ ...row, syncedAt: 3000 }]));
+  assert.equal(healed.affectedRowCount, 1);
+  assert.deepEqual(await stored(), [row.createdAtFile, row.modifiedAtFile]);
+  const [again] = await client.execute(upsertFileRowsStatements([{ ...row, syncedAt: 4000 }]));
+  assert.equal(again.affectedRowCount, 0, "an exact row is unchanged");
 });
 
 test("the duplicate SQL matches duplicateKey on a randomized catalog", async () => {

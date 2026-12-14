@@ -27,11 +27,30 @@ function toHrana(value) {
   if (value instanceof Uint8Array) return { type: "blob", base64: Buffer.from(value).toString("base64") };
   throw new Error(`Unsupported SQLite value ${typeof value}`);
 }
+/**
+ * Turso's parse of a Hrana float argument, which is lossy: the JSON number's
+ * digits are read as a u64 and rounded to a double, then multiplied or divided
+ * by the double nearest 10^k. Some 17-digit values become the neighbouring
+ * double (1797221013210.6707 is stored as 1797221013210.671). This model
+ * predicted Turso's result for all 3,009 values probed on dev (PR 85).
+ */
+export function tursoFloatArg(value) {
+  const match = /^(-?)(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/i.exec(JSON.stringify(value));
+  if (!match) return value;
+  const [, sign, whole, fraction = "", exponentText = "0"] = match;
+  const digits = BigInt(whole + fraction);
+  if (digits > 18446744073709551615n) return value; // beyond u64 Turso takes another path, not modelled
+  const exponent = Number(exponentText) - fraction.length;
+  if (Math.abs(exponent) > 308) return value;
+  const significand = Number(digits);
+  const parsed = exponent >= 0 ? significand * Number(`1e${exponent}`) : significand / Number(`1e${-exponent}`);
+  return sign ? -parsed : parsed;
+}
 function fromHrana(value) {
   switch (value?.type) {
     case "null": return null;
     case "integer": { const n = BigInt(value.value); return n >= BigInt(Number.MIN_SAFE_INTEGER) && n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : n; }
-    case "float": return value.value;
+    case "float": return tursoFloatArg(value.value);
     case "text": return value.value;
     default: throw new Error(`Unsupported Hrana value ${value?.type}`);
   }

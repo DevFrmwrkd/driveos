@@ -7,6 +7,7 @@ import { filesBackend, markFilesMirrorDirty, tenantFilesMode } from "./filesBack
 import { admitCatalogFile, assertCatalogOwner, decideCatalogFile, guessProjectId, MIN_GENERIC_CATALOG_FILE_SIZE_BYTES } from "./catalogPlanner";
 import { toFileRow } from "./filesStoreRows";
 import type { FileRow } from "../packages/shared/src/filesStore/rows";
+import { FILES_MIRROR_PROTOCOL } from "../packages/shared/src/filesStore/pipeline";
 
 const MAX_LEGACY_PATH_CANDIDATES = 100;
 const MAX_LEGACY_BATCH_LOOKUP_ROWS = 1000;
@@ -37,9 +38,11 @@ export async function dirtyCatalog(ctx: any, tenantId: string, changed: number) 
 }
 
 // Dual mode with an agent that writes rows to Turso: collect every row this
-// call inserted or patched (last write per id wins). Otherwise null.
+// call inserted or patched (last write per id wins). Otherwise null, and the
+// backend copies the rows. Protocol 1 agents sent file times as Hrana floats,
+// which Turso can store as a different double, so they get no rows to write.
 function mirrorCollector(protocol: number | undefined) {
-  return filesBackend().effective === "dual" && protocol === 1 ? new Map<string, FileRow>() : null;
+  return filesBackend().effective === "dual" && protocol === FILES_MIRROR_PROTOCOL ? new Map<string, FileRow>() : null;
 }
 
 // Legacy approved jobs can lack a file reservation marker. Check bounded active

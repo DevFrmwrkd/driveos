@@ -112,6 +112,14 @@ generation). It is transactional. On prod, apply it **before any copy**, while
 
 - `convex` → `dual`: `npx convex env set FILES_BACKEND dual` (agents mirror
   accepted rows; Convex keeps every rule). Unchanged from PR A.
+- Agents mirror only with files-mirror protocol 2: the header
+  `X-DriveOS-Files-Mirror-Protocol: 2`, which `/api/filesStoreCredentials`
+  names as `mirrorProtocol`. Protocol 2 sends non-integer numbers (file times)
+  to Turso as text, because Turso stores some 17-digit float arguments as the
+  neighbouring double (most Windows file times have 17 digits). Uploads with
+  protocol 1 (agent builds from before this change; no released agent sent it)
+  or without the header get no rows to write. The workspace is marked for a
+  backfill instead, which copies those rows.
 - `FILES_BACKEND=turso` behaves as `dual` for every workspace and allows the
   switch command for single workspaces.
 - A switched workspace stays on Turso whatever `FILES_BACKEND` or the Turso
@@ -200,6 +208,10 @@ Per workspace a run provisions the database, copies legacy rows without a
 `tenantId` (routed through their drive), copies the workspace's `files` and
 `cloudFiles` in pages of 500, then sweeps Turso rows Convex no longer has.
 Idempotent, resumable, 4-minute slices. Re-run until `needsBackfill: false`.
+
+A backfill also rewrites rows whose file times Turso holds as the neighbouring
+double (written as floats before protocol 2). They count as `upserted`, not
+`unchanged`, and verify then passes.
 
 A dry run reads every Convex file row once, makes no Platform API call,
 creates no registry row and writes only its own run record.
@@ -397,7 +409,10 @@ reverse's analysis has published if verify skipped the group check. Each run
 first adds its own duplicate pair to B while B is still `dual` and leaves one
 copy of it quarantined, so runs can repeat. If Duplicate Center does not group
 that pair, the run stops before switching B. `purge-pair` runs only that
-first part, to check the fixture without switching anything.
+first part, to check the fixture without switching anything. The e2e scans
+with the built agent (`apps/agent/dist`), so after pulling run
+`npm run build --workspace=packages/shared` and then
+`npm run build --workspace=apps/agent`.
 
 Delete `driveos-dev-<tenantId>` test databases in the Turso dashboard if you no
 longer need them. The dev-run state lives in the OS temp folder

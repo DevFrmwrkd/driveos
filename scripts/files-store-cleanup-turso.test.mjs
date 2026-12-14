@@ -224,7 +224,7 @@ test("scopedAgentArgs drops server-only arguments and stamps the machine's works
   const s = setup();
   t.after(s.done);
   const forged = [{ id: "x", doc: null }];
-  const args = agentArgs(s, "alpha", { jobId: "j", fileSnapshot: forged, filesMirrorProtocol: 1, tenantId: s.tenantId("beta"), machineId: "other" });
+  const args = agentArgs(s, "alpha", { jobId: "j", fileSnapshot: forged, filesMirrorProtocol: 2, tenantId: s.tenantId("beta"), machineId: "other" });
   assert.deepEqual(args, { jobId: "j", tenantId: s.tenantId("alpha"), machineId: s.catalog.alpha.machine._id });
   assert.deepEqual(s.m("agentArgs").scopedAgentArgs(null, { tenantId: "t" }), { tenantId: "t" });
   const http = fs.readFileSync(new URL("../convex/http.ts", import.meta.url), "utf8");
@@ -318,7 +318,7 @@ test("filesMirrorProtocol in the upload body is ignored; only the header turns m
   t.after(s.done);
   const sessionId = openSession(s, "alpha");
   const result = await agent(s, "uploadBatch", "alpha", { scanSessionId: sessionId, driveId: s.catalog.alpha.drive._id, catalogReceiptProtocol: 1,
-    files: [media(1)], filesMirrorProtocol: 1 });
+    files: [media(1)], filesMirrorProtocol: 2 }); // 2 is the protocol that would get rows (1 gets none anyway)
   assert.equal(result.status, 200, JSON.stringify(result.body));
   assert.equal(result.body.newFiles, 1);
   assert.equal("mirror" in result.body, false, "the body cannot claim the agent mirrors to Turso");

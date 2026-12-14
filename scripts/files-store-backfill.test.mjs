@@ -236,6 +236,32 @@ test("verify passes on equal copies and names ids and fields for each kind of mi
   assert.deepEqual(alphaReport().sampleIssues, [{ id: dupe._id, fields: ["quickHash"] }]);
 });
 
+test("a backfill rewrites file times Turso holds as the neighbouring double (protocol 1 writes), and verify then passes", async t => {
+  const s = setup();
+  t.after(s.done);
+  const [first, second] = s.catalog.alpha.files;
+  await s.store.db.patch(first._id, { createdAtFile: 1797221013210.6707 });
+  await s.store.db.patch(second._id, { modifiedAtFile: 1797221294227.3901 });
+  assert.equal((await s.run("backfill")).status, "completed");
+  s.same("alpha");
+  // What dev workspace B holds after protocol 1 writes (an old sync time, so
+  // verify does not put the difference down to activity).
+  const db = s.dbName("alpha");
+  s.turso.run(db, "UPDATE files SET created_at_file = ?, synced_at = 1 WHERE id = ?", 1797221013210.671, first._id);
+  s.turso.run(db, "UPDATE files SET modified_at_file = ?, synced_at = 1 WHERE id = ?", 1797221294227.39, second._id);
+  let verify = await s.run("verify");
+  const alpha = () => verify.report.tenants[s.catalog.alpha.tenant._id];
+  assert.equal(verify.report.verdict, "FAIL");
+  assert.deepEqual([...alpha().sampleIssues].sort((a, b) => a.id < b.id ? -1 : 1),
+    [{ id: first._id, fields: ["createdAtFile"] }, { id: second._id, fields: ["modifiedAtFile"] }].sort((a, b) => a.id < b.id ? -1 : 1));
+  const backfill = await s.run("backfill");
+  assert.equal(backfill.status, "completed");
+  assert.equal(backfill.totals.tenants[s.catalog.alpha.tenant._id].upserted, 2, "both rows are rewritten, nothing else");
+  s.same("alpha");
+  verify = await s.run("verify");
+  assert.equal(verify.report.verdict, "PASS", JSON.stringify(verify.report));
+});
+
 test("verify is INCONCLUSIVE when the mismatched drive had activity after verify started", async t => {
   const s = setup();
   t.after(s.done);

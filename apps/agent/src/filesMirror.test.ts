@@ -56,8 +56,9 @@ function backend(credentials: () => { status: number; body: any }) {
   };
   return { post, calls, count: (endpoint: string) => calls.filter(call => call.endpoint === endpoint).length };
 }
-const dual = (url: string, token = SENTINEL, expiresAt = Date.now() + 3_600_000) =>
-  ({ status: 200, body: { success: true, mode: "dual", database: { url, token, expiresAt, schemaVersion: 1 } } });
+/** mirrorProtocol null: a backend that does not name one. */
+const dual = (url: string, token = SENTINEL, expiresAt = Date.now() + 3_600_000, mirrorProtocol: unknown = 2) =>
+  ({ status: 200, body: { success: true, mode: "dual", ...(mirrorProtocol === null ? {} : { mirrorProtocol }), database: { url, token, expiresAt, schemaVersion: 1 } } });
 const quiet = () => { /* swallow the one-line stop notice */ };
 
 test("the protocol header is active only while credentials are held", async t => {
@@ -90,6 +91,9 @@ test("accepted rows are written in one multi-row statement with the database tok
   assert.equal(request.body.requests.length, 2);
   assert.match(request.body.requests[0].stmt.sql, /^INSERT INTO files \(id,drive_id,/);
   assert.equal(request.body.requests[0].stmt.args.length, 75);
+  // created_at_file, modified_at_file, last_seen_at: non-integer times go as text (Turso parses float arguments lossily).
+  assert.deepEqual(request.body.requests[0].stmt.args.slice(9, 12),
+    [{ type: "text", value: "1700000000000.5" }, { type: "text", value: "1700000000123.25" }, { type: "integer", value: "1700000000000" }]);
   assert.deepEqual(request.body.requests[1], { type: "close" });
   await mirror.write({ rows: [] });
   await mirror.write(undefined);
@@ -137,6 +141,23 @@ test("a failed write never throws, stops the pass and sends one status report", 
   assert.equal(logs.join("\n").includes(turso.url), false);
   mirror.beginPass();
   assert.equal(mirror.active, true, "the next pass mirrors again");
+});
+
+test("a backend that does not name mirror protocol 2 gets no mirroring (it would refuse or not answer the header)", async t => {
+  const turso = await fakeTurso(t);
+  for (const mirrorProtocol of [null, 1, 3, "2"]) {
+    let now = 1_000_000;
+    const api = backend(() => dual(turso.url, SENTINEL, now + 3_600_000, mirrorProtocol));
+    const mirror = new FilesMirror({ post: api.post, allowLoopbackForTests: true, now: () => now, log: quiet });
+    await mirror.prepare();
+    assert.equal(mirror.active, false, String(mirrorProtocol));
+    await mirror.prepare();
+    assert.equal(api.count("filesStoreCredentials"), 1, "asks again only after the retry window");
+    now += 10 * 60_000 + 1;
+    await mirror.prepare();
+    assert.equal(api.count("filesStoreCredentials"), 2);
+  }
+  assert.equal(turso.requests.length, 0);
 });
 
 test("an older backend's 404 means no mirroring, and asks again only after the retry window", async () => {
@@ -214,7 +235,7 @@ test("real CLI scans mirror rows without ever writing or printing the database t
   const machineToken = "synthetic-files-mirror-machine-token";
   let tursoMode: "ok" | "fail" = "ok";
   const turso = await fakeTurso(t, () => tursoMode === "fail" ? { status: 500, body: { error: "synthetic" } } : null);
-  let credentialsMode: "dual" | "missing" = "dual";
+  let credentialsMode: "dual" | "missing" | "protocol1" = "dual";
   const uploads: { header?: string }[] = [];
   const statusReports: unknown[] = [];
   let fileSeq = 0;
@@ -231,14 +252,15 @@ test("real CLI scans mirror rows without ever writing or printing the database t
       case "/api/startScan": return json(200, { success: true, sessionId: `scan-${Date.now()}` });
       case "/api/filesStoreCredentials":
         return credentialsMode === "missing" ? json(404, { error: "No matching routes found" })
-          : json(200, { success: true, mode: "dual", database: { url: "https://driveos-dev-tenant-frmwrkd.aws-eu-central-1.turso.io", token: SENTINEL, expiresAt: Date.now() + 3_600_000, schemaVersion: 1 } });
+          : json(200, { success: true, mode: "dual", ...(credentialsMode === "dual" ? { mirrorProtocol: 2 } : {}),
+            database: { url: "https://driveos-dev-tenant-frmwrkd.aws-eu-central-1.turso.io", token: SENTINEL, expiresAt: Date.now() + 3_600_000, schemaVersion: 1 } });
       case "/api/filesMirrorStatus": statusReports.push(payload); return json(200, { success: true });
       case "/api/uploadBatch": {
         const header = request.headers["x-driveos-files-mirror-protocol"] as string | undefined;
         uploads.push({ header });
         const receipts = payload.files.map((file: any) => ({ path: file.path, fileId: `file-${++fileSeq}`, catalogVersion: 1, driveId: "drive-1", machineId: "machine-1",
           sizeBytes: file.sizeBytes, modifiedAtFile: file.modifiedAtFile, ...(file.quickHash ? { quickHash: file.quickHash } : {}), ...(file.fullHash ? { fullHash: file.fullHash } : {}) }));
-        const mirror = header === "1" ? { mirror: { rows: payload.files.map((file: any, i: number) => ({ ...fileRow(fileSeq - payload.files.length + i + 1), path: file.path,
+        const mirror = header === "2" ? { mirror: { rows: payload.files.map((file: any, i: number) => ({ ...fileRow(fileSeq - payload.files.length + i + 1), path: file.path,
           name: file.name, sizeBytes: file.sizeBytes, modifiedAtFile: file.modifiedAtFile, createdAtFile: file.createdAtFile, quickHash: file.quickHash ?? null })) } } : {};
         return json(200, { success: true, uploaded: payload.files.length, newFiles: payload.files.length, changedFiles: 0, ignoredSmallFiles: 0, receipts, ...mirror });
       }
@@ -283,7 +305,7 @@ globalThis.fetch = (input, init) => {
 
   const ok = await scan("ok");
   assert.equal(ok.code, 0, ok.output);
-  assert.ok(uploads.length >= 1 && uploads.every(upload => upload.header === "1"), "uploads carry the protocol header while credentials are held");
+  assert.ok(uploads.length >= 1 && uploads.every(upload => upload.header === "2"), "uploads carry the protocol header while credentials are held");
   const written = turso.requests.filter(r => r.body.requests?.[0]?.stmt);
   assert.ok(written.length >= 1);
   assert.ok(written.every(r => r.authorization === `Bearer ${SENTINEL}`));
@@ -303,4 +325,12 @@ globalThis.fetch = (input, init) => {
   assert.equal(turso.requests.length, before);
   const offline = path.join(legacy.home, "driveos-agent-offline-log.txt");
   assert.equal(fs.existsSync(offline) && fs.readFileSync(offline, "utf8").includes("filesStoreCredentials"), false, "an older backend's 404 is not an offline sync failure");
+
+  // A backend from before protocol 2 hands out credentials but would reject header "2".
+  credentialsMode = "protocol1"; uploads.length = 0;
+  const older = await scan("protocol1");
+  assert.equal(older.code, 0, older.output);
+  assert.ok(uploads.length >= 1 && uploads.every(upload => upload.header === undefined), "no header for a backend that does not name protocol 2");
+  assert.equal(turso.requests.length, before);
+  assert.deepEqual(statusReports, []);
 });

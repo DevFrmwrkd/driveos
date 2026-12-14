@@ -8,7 +8,7 @@ import { setImmediate as yieldToIO } from "node:timers/promises";
 import { Command } from "commander";
 import chokidar from "chokidar";
 import dotenv from "dotenv";
-import { classifyFile, calculateFileRisk } from "@driveos/shared";
+import { classifyFile, calculateFileRisk, FILES_MIRROR_PROTOCOL } from "@driveos/shared";
 import { isProtectedSourceFile, quarantineDestination, QUARANTINE_FOLDER_NAME } from "./fileOperations.js";
 import { walkManifestFiles } from "./manifestFiles.js";
 import { createProcessLock } from "./scanLock.js";
@@ -384,7 +384,7 @@ async function syncToConvex(endpoint: string, payload: any) {
   try {
     ({ response, text } = await postBackendJson(url, payload, config.authToken,
       endpoint === "registerDrive" ? { catalogRootProtocol: 1 }
-        : (endpoint === "uploadBatch" || endpoint === "reportMissingFiles") && filesMirror.active ? { filesMirrorProtocol: 1 } : {}));
+        : (endpoint === "uploadBatch" || endpoint === "reportMissingFiles") && filesMirror.active ? { filesMirrorProtocol: FILES_MIRROR_PROTOCOL } : {}));
   } catch (err: any) {
     const message = err?.message || "Network request failed";
     console.warn(`[Convex Sync Stopped] ${endpoint} failed: ${message}`);

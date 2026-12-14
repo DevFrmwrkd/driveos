@@ -1,6 +1,6 @@
 // Agent-safe parts of the Turso file store. platform.ts (the org API client)
 // is intentionally not exported here; only Convex imports it directly.
-export { createPipelineClient, decodeSqlValue, encodeSqlValue, FilesStoreError } from "./pipeline";
+export { createPipelineClient, decodeSqlValue, encodeSqlValue, FILES_MIRROR_PROTOCOL, FilesStoreError } from "./pipeline";
 export type { FetchLike, FetchResponseLike, FilesStoreErrorKind, PipelineClient, SqlValue, Stmt, StmtResult } from "./pipeline";
 export {
   CLOUD_FILE_COLUMNS, CLOUD_FILE_FIELDS, DUPLICATE_GROUPS_SQL, FILE_COLUMNS, FILE_FIELDS, FileRowError, MAX_DUPLICATE_HASH_LENGTH,

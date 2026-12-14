@@ -1,5 +1,5 @@
 import {
-  createPipelineClient, FilesStoreError, isTursoDatabaseUrl, upsertFileRowsStatements, validateFileRow,
+  createPipelineClient, FILES_MIRROR_PROTOCOL, FilesStoreError, isTursoDatabaseUrl, upsertFileRowsStatements, validateFileRow,
   type FetchLike, type FileRow,
 } from "@driveos/shared";
 
@@ -56,7 +56,7 @@ export class FilesMirror {
     this.log = options.log ?? (message => console.warn(message));
   }
 
-  /** While true, upload calls send X-DriveOS-Files-Mirror-Protocol: 1. */
+  /** While true, upload calls send X-DriveOS-Files-Mirror-Protocol: FILES_MIRROR_PROTOCOL. */
   get active(): boolean {
     return this.credentials !== null && this.failed === null && this.credentials.expiresAt > this.now();
   }
@@ -87,14 +87,16 @@ export class FilesMirror {
     try {
       const { status, body } = await this.options.post("filesStoreCredentials", {});
       const db = body?.database;
-      if (status === 200 && body?.mode === "dual" && db && this.validUrl(db.url) &&
+      // A backend that does not name this protocol would not return rows for
+      // it (an older backend rejects the header): mirror nothing.
+      if (status === 200 && body?.mode === "dual" && body?.mirrorProtocol === FILES_MIRROR_PROTOCOL && db && this.validUrl(db.url) &&
         typeof db.token === "string" && db.token.length >= 16 && db.token.length <= 8192 && !/\s/.test(db.token) &&
         typeof db.expiresAt === "number" && Number.isFinite(db.expiresAt) && db.expiresAt > this.now()) {
         this.credentials = { url: db.url, token: db.token, expiresAt: db.expiresAt };
         return "dual";
       }
-      // An older backend (404), convex mode, or a database that is not ready
-      // yet: mirror nothing and ask again later.
+      // An older backend (404 or no mirrorProtocol), convex mode, or a database
+      // that is not ready yet: mirror nothing and ask again later.
       const seconds = Number(body?.retryAfterSeconds);
       this.retryAfter = this.now() + (Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds * 1000, NOT_DUAL_RETRY_MS) : NOT_DUAL_RETRY_MS);
       return status === 200 && body?.mode === "convex" && body?.reason === "backend_convex" ? "convex" : "unavailable";

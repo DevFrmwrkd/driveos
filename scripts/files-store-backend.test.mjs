@@ -15,7 +15,7 @@ const rateLimitsStub = {
   checkAgentRateLimit: { handler: async () => ({ ok: true }) },
 };
 // The schema version the code under test migrates to (2 since PR B).
-const { LATEST_SCHEMA_VERSION: LATEST } = createRequire(import.meta.url)(path.join(root, "packages/shared/dist/filesStore/index.js"));
+const { LATEST_SCHEMA_VERSION: LATEST, FILES_MIRROR_PROTOCOL } = createRequire(import.meta.url)(path.join(root, "packages/shared/dist/filesStore/index.js"));
 const BASE_COMMIT = "d97144c"; // origin/main when PR A branched
 const SENTINEL = "fake.sentinel-jwt-SHOULD-NEVER-BE-STORED-0123456789.fake-signature";
 
@@ -103,7 +103,8 @@ test("dual mode with the protocol header returns the stored rows, including the 
   t.after(s.done);
   const project = s.store.add("projects", { tenantId: s.catalog.alpha.tenant._id, name: "Project Nova", client: "Client", slug: "nova", ownerId: "o", status: "active", tier: "hot" });
   const files = s.m("files"), rows = s.m("filesStoreRows");
-  const [first, second, forced, deleted] = await scanSequence(s, files, { filesMirrorProtocol: 1 });
+  assert.equal(FILES_MIRROR_PROTOCOL, 2);
+  const [first, second, forced, deleted] = await scanSequence(s, files, { filesMirrorProtocol: FILES_MIRROR_PROTOCOL });
   const stored = id => rows.toFileRow(s.store.raw(id), Date.now());
   assert.equal(first.newFiles, 2);
   assert.equal(first.ignoredSmallFiles, 1);
@@ -141,6 +142,32 @@ test("dual mode without the header marks the workspace dirty once; turso acts as
       assert.equal(marked.mirrorDirtyReason, "legacy_agent_upload");
       assert.equal(s.store.log.filter(entry => entry[0] === "patch" && entry[2] === row._id).length, 1, "one write, however many batches");
     } finally { s.done(); }
+  }
+});
+
+test("a protocol 1 agent (file times sent as lossy floats) gets no rows to write; the backend copies them instead", async t => {
+  frozenNow(t);
+  const s = setup();
+  t.after(s.done);
+  const { tenant } = s.catalog.alpha;
+  const row = s.store.add("filesStoreDatabases", { tenantId: tenant._id, dbName: `driveos-test-${tenant._id}`, group: "default", status: "ready", schemaVersion: LATEST, createdAt: 1, updatedAt: 1 });
+  const results = await scanSequence(s, s.m("files"), { filesMirrorProtocol: 1 });
+  assert.equal(results[0].newFiles, 2, "the upload itself is accepted");
+  assert.ok(results.every(result => !("mirror" in result)), "no rows for a protocol 1 agent to write");
+  assert.equal(s.store.raw(row._id).mirrorDirtyReason, "legacy_agent_upload", "the next backfill copies them");
+});
+
+test("the mirror header: absent and 1 mean the backend copies rows, 2 is the current protocol, anything else is refused", async () => {
+  const { filesMirrorProtocol } = createLoader({ stubs: { "./rateLimits": rateLimitsStub } }).module("filesStoreHttp");
+  const request = value => new Request("https://example.test/api/uploadBatch", { method: "POST", headers: value === undefined ? {} : { "X-DriveOS-Files-Mirror-Protocol": value } });
+  assert.deepEqual(filesMirrorProtocol(request(undefined)), {});
+  assert.deepEqual(filesMirrorProtocol(request("1")), { protocol: 1 });
+  assert.deepEqual(filesMirrorProtocol(request("2")), { protocol: FILES_MIRROR_PROTOCOL });
+  for (const value of ["3", "0", "02", "2.0", "", "1,2", "two"]) {
+    const { protocol, error } = filesMirrorProtocol(request(value));
+    assert.equal(protocol, undefined, value);
+    assert.equal(error?.status, 400, value);
+    assert.match(JSON.parse(await error.text()).error, /Unsupported files mirror protocol/);
   }
 });
 
@@ -212,6 +239,7 @@ test("the credentials route mints a 60-minute token for the caller's own databas
   const { status, body } = await credentials(s, token);
   assert.equal(status, 200);
   assert.equal(body.mode, "dual");
+  assert.equal(body.mirrorProtocol, FILES_MIRROR_PROTOCOL, "agents mirror only when the backend names their protocol");
   assert.equal(body.database.url, `https://${alphaDb.hostname}`);
   assert.equal(body.database.schemaVersion, LATEST);
   assert.ok(body.database.expiresAt >= before + 59 * 60_000 - 1000 && body.database.expiresAt <= Date.now() + 59 * 60_000);

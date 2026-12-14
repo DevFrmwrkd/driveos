@@ -5,7 +5,7 @@ import { internal } from "./_generated/api";
 import { hashToken } from "./agentAuth";
 import { filesStoreConfig } from "./filesStoreConfig";
 import { createPlatformClient } from "../packages/shared/src/filesStore/platform";
-import type { FetchLike } from "../packages/shared/src/filesStore/pipeline";
+import { FILES_MIRROR_PROTOCOL, type FetchLike } from "../packages/shared/src/filesStore/pipeline";
 
 export const FILES_MIRROR_HEADER = "X-DriveOS-Files-Mirror-Protocol";
 const RETRY_SECONDS = 300;
@@ -17,12 +17,17 @@ function json(data: unknown, status = 200, headers: Record<string, string> = {})
 const unauthorized = () => json({ error: "Unauthorized: this machine token is no longer valid." }, 401);
 const stayOnConvex = (reason: string) => ({ success: true, mode: "convex", reason, retryAfterSeconds: RETRY_SECONDS });
 
-/** Header present and not exactly "1" is an error; absent means an older agent. */
-export function filesMirrorProtocol(request: Request): { protocol?: 1; error?: Response } {
+/**
+ * Absent means an older agent. "1" is a pre-fix agent that sent file times as
+ * lossy Hrana floats: accepted, but files.ts treats it like an agent without
+ * the header, so the backend copies its rows. Any other value is an error.
+ */
+export function filesMirrorProtocol(request: Request): { protocol?: 1 | typeof FILES_MIRROR_PROTOCOL; error?: Response } {
   const header = request.headers.get(FILES_MIRROR_HEADER);
   if (header === null) return {};
-  if (header !== "1") return { error: json({ error: "Unsupported files mirror protocol. Update the DriveOS agent." }, 400) };
-  return { protocol: 1 };
+  if (header === "1") return { protocol: 1 };
+  if (header === String(FILES_MIRROR_PROTOCOL)) return { protocol: FILES_MIRROR_PROTOCOL };
+  return { error: json({ error: "Unsupported files mirror protocol. Update the DriveOS agent." }, 400) };
 }
 
 async function requestTokenHash(request: Request) {
@@ -63,8 +68,9 @@ export async function filesStoreCredentials(ctx: any, machine: { machineId: stri
   if (!recheck.ok) { token = ""; return unauthorized(); }
   if (recheck.mode !== "dual" || !recheck.ready || recheck.database?.hostname !== scope.database.hostname) { token = ""; return stayOnConvex("unavailable"); }
   const now = Date.now();
+  // mirrorProtocol: agents send rows to Turso only with this protocol's header.
   return {
-    success: true, mode: "dual",
+    success: true, mode: "dual", mirrorProtocol: FILES_MIRROR_PROTOCOL,
     database: { url: `https://${scope.database.hostname}`, token, expiresAt: now + minutes * 60_000 - 60_000, schemaVersion: scope.database.schemaVersion },
   };
 }
