@@ -1,6 +1,7 @@
 import { ConvexError, v } from "convex/values";
 import { mutation, query } from "./_generated/server";
-import { requireMember, inTenant } from "./access";
+import { requireMember, requireRole, inTenant } from "./access";
+import { EDITORS } from "./cleanup";
 import { markFilesMirrorDirty, tenantFilesMode } from "./filesBackend";
 import { CATALOG_PAUSED_MESSAGE, catalogFrozen, enqueueCatalogChange } from "./catalogOutboxQueue";
 import { newCatalogId } from "../packages/shared/src/filesStore/catalog";
@@ -44,7 +45,8 @@ export const addConnection = mutation({
     status: v.string(), // "connected" | "disconnected" | "demo"
   },
   handler: async (ctx, args) => {
-    const { tenantId } = await requireMember(ctx);
+    // Viewers read cloud data but never write it (same roles as cleanup).
+    const { tenantId } = await requireRole(ctx, EDITORS);
     const timestamp = Date.now();
     const existing = await ctx.db
       .query("cloudConnections")
@@ -105,11 +107,20 @@ export const uploadCloudFileBatch = mutation({
     ),
   },
   handler: async (ctx, args) => {
-    const { tenantId } = await requireMember(ctx);
+    const { tenantId } = await requireRole(ctx, EDITORS);
     const connectionIdObj = ctx.db.normalizeId("cloudConnections", args.connectionId);
     if (!connectionIdObj) return { success: false };
     const connection = inTenant(await ctx.db.get(connectionIdObj), tenantId);
     if (!connection) return { success: false };
+
+    // A caller-supplied project is an ownership key (as in files.uploadBatch).
+    // Reject the whole batch on a foreign, malformed or deleted project before
+    // any Convex write or Turso outbox entry.
+    for (const projectId of new Set(args.files.flatMap(f => f.projectId === undefined ? [] : [f.projectId]))) {
+      const id = ctx.db.normalizeId("projects", projectId);
+      const project = id ? await ctx.db.get(id) : null;
+      if (!project || project.tenantId !== tenantId) throw new ConvexError("Unknown catalog project.");
+    }
 
     const timestamp = Date.now();
     const turso = await tenantFilesMode(ctx, tenantId) === "turso";
