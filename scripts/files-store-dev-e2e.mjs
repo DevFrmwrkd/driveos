@@ -15,10 +15,15 @@
 //   node scripts/files-store-dev-e2e.mjs turso-e2e       PR B: switch B -> agent scan -> SQL analysis -> Duplicate Center ->
 //                                                        quarantine + restore -> reverse -> dual (needs FILES_BACKEND=turso
 //                                                        and FILES_STORE_TOKEN_KEY on dev, set by the owner)
-//   node scripts/files-store-dev-e2e.mjs turso-purge-e2e PR C: switch B -> scan + analysis -> quarantine a pre-switch copy ->
-//                                                        snapshots -> purge --dry-run, purge -> same snapshots, rescan ->
-//                                                        A and M untouched -> reverse (item remapped) -> backfill + verify
-//                                                        (also needs FILES_STORE_PURGE_MIN_DAYS=0 on dev; remove it after)
+//   node scripts/files-store-dev-e2e.mjs purge-pair      PR C: while B is dual, add a fresh duplicate pair to B's fixture,
+//                                                        scan it and check Duplicate Center groups it (turso-purge-e2e does
+//                                                        this first; on its own it checks the fixture without switching)
+//   node scripts/files-store-dev-e2e.mjs turso-purge-e2e PR C: fresh pre-switch pair -> switch B -> scan + analysis ->
+//                                                        quarantine a copy of that pair -> snapshots -> purge --dry-run,
+//                                                        purge -> same snapshots, rescan -> A and M untouched -> reverse
+//                                                        (item remapped) -> backfill + verify (also needs
+//                                                        FILES_STORE_PURGE_MIN_DAYS=0 on dev; remove it after). Each run
+//                                                        leaves one copy of its own pair quarantined, so runs repeat.
 //
 // Hard allowlist: the dev deployment's .convex.cloud/.convex.site URLs only.
 // State (synthetic logins and machine tokens) lives in the OS temp directory,
@@ -307,12 +312,15 @@ const prB = {
       const target = group.locations.find(l => l.role === "quarantine");
       step("queue quarantine (action)", await client.action(anyApi.cleanupActions.queueQuarantine, { fileIds: [target.fileId], clusterId: group._id }));
       agent(B, ["run-jobs"], urls);
+      // Restore the copy this run quarantined, never an older item left by
+      // another run (turso-purge-e2e keeps one of its own on purpose).
       const items = await client.query(anyApi.cleanup.listQuarantine, {});
-      step("quarantined", items.length);
-      if (items[0]) {
-        await client.mutation(anyApi.cleanup.requestRestore, { quarantineId: items[0]._id });
+      const item = items.find(row => row.fileId === target.fileId);
+      step("quarantined", { item: item ? String(item._id) : null, total: items.length });
+      if (item) {
+        await client.mutation(anyApi.cleanup.requestRestore, { quarantineId: item._id });
         agent(B, ["run-jobs"], urls);
-        step("restored", (await client.query(anyApi.cleanup.listQuarantine, {})).length === items.length - 1);
+        step("restored", !(await client.query(anyApi.cleanup.listQuarantine, {})).some(row => String(row._id) === String(item._id)));
       }
     }
     const reverse = convexRun("filesStore:startReverse", { tenantId: B.tenantId, confirm: `${identity.name}:${B.tenantId}`, dryRun: false });
@@ -341,8 +349,55 @@ async function waitRun(runId, minutes = 15) {
   }
   throw new Error(`Run ${runId} is still running after ${minutes} minutes.`);
 }
+const analysisDone = analysis => analysis?.status === "completed" && analysis.catalogCurrent === true;
+// Waits for an analysis that covers the current catalog. An explicit scan
+// queues one behind the tenant cooldown, so a refused manual request ("queued
+// or running", "run recently") is expected; a stale state asks again each minute.
+async function waitAnalysis(client, minutes = 15) {
+  let analysis = null, askedAt = 0;
+  for (let i = 0; i < minutes * 6; i++) {
+    analysis = await client.query(anyApi.scans.analysisStatus, {});
+    if (analysisDone(analysis) || analysis.status === "failed") return analysis;
+    if (!["queued", "running"].includes(analysis.status) && Date.now() - askedAt >= 60_000) {
+      askedAt = Date.now();
+      await client.mutation(anyApi.scans.requestAnalysis, {}).catch(() => { /* the next status read reports it */ });
+    }
+    await sleep(10_000);
+  }
+  return analysis;
+}
+const analysisLabel = analysis => analysisDone(analysis) ? "completed" : { status: analysis?.status ?? null, error: analysis?.error ?? null };
+
+// Every purge run leaves one copy of its pair quarantined (step 9 checks the
+// reverse remaps it), so a fixed fixture pair runs out. Each run adds its own
+// pair while B is still dual, so both copies get Convex ids (copies that
+// existed before the switch), and stops here, before any switch, unless
+// Duplicate Center groups them with a copy to quarantine.
+async function preparePurgePair(urls, B, step) {
+  if (convexRun("filesStore:status").databases.find(db => db.tenantId === B.tenantId)?.primary === "turso")
+    throw new Error("B is on Turso. A pre-switch pair needs B in dual: reverse B (RUNBOOK section 14) and run again.");
+  const tag = `purge-${Date.now()}`;
+  writeMedia(B.media, [[`dupes/${tag}/b-dup.mov`, tag, MB + 23], [`dupes/${tag}/again/b-dup.mov`, tag, MB + 23]]);
+  step("1 fresh pair scan (B dual)", scanCounts(agent(B, ["scan", "--path", B.media, "--full-hash"], urls)));
+  const client = await login(urls, B);
+  const analysis = await waitAnalysis(client);
+  step("1 fresh pair analysis", analysisLabel(analysis));
+  if (!analysisDone(analysis)) throw new Error("The fresh pair's analysis did not finish. B was not switched.");
+  const inPair = location => String(location.path ?? "").replace(/\\/g, "/").includes(`/dupes/${tag}/`);
+  const group = (await client.query(anyApi.duplicates.list, {}))
+    .find(g => g.type === "exact" && g.locations.some(l => inPair(l) && l.role === "quarantine"));
+  const fileIds = (group?.locations ?? []).filter(inPair).map(l => String(l.fileId));
+  step("1 fresh pair group", group ? { copies: group.fileCount, pairCopies: fileIds.length, preSwitchIds: !fileIds.some(isTursoId) } : "none");
+  if (!group || fileIds.some(isTursoId))
+    throw new Error("Duplicate Center has no group with a pre-switch copy of the fresh pair to quarantine. B was not switched.");
+  return new Set(fileIds);
+}
 
 const prC = {
+  async "purge-pair"(urls) {
+    const { workspaces: { B } } = loadState();
+    await preparePurgePair(urls, B, (label, value) => console.log(`${label}: ${typeof value === "string" ? value : JSON.stringify(value)}`));
+  },
   async "turso-purge-e2e"(urls) {
     const { workspaces: { A, B, M } } = loadState();
     const step = (label, value) => console.log(`${label}: ${typeof value === "string" ? value : JSON.stringify(value)}`);
@@ -364,8 +419,10 @@ const prC = {
       return Object.fromEntries(Object.entries(run?.report?.tenants ?? {}).map(([id, t]) => [id, { rows: t.rows, active: t.active, cloudFiles: t.cloudFiles }]));
     };
 
-    // 1. Backfill, verify (PASS), switch B to Turso.
+    // 1. A fresh pre-switch duplicate pair, then backfill, verify (PASS), switch B to Turso.
+    let pairIds = null;
     if (status.databases.find(db => db.tenantId === B.tenantId)?.primary !== "turso") {
+      pairIds = await preparePurgePair(urls, B, step);
       const backfill = await waitRun(convexRun("filesStore:startBackfill", { dryRun: false, tenants: [B.tenantId] }).runId);
       step("1 backfill", backfill?.status);
       const verify = await waitRun(convexRun("filesStore:startVerify", { tenants: [B.tenantId] }).runId);
@@ -392,18 +449,18 @@ const prC = {
     // 2. Agent scan, then analysis.
     step("2 agent scan", scanCounts(agent(B, ["scan", "--path", B.media, "--full-hash"], urls)));
     const client = await login(urls, B);
-    await client.mutation(anyApi.scans.requestAnalysis, {}).catch(error => step("2 requestAnalysis", String(error.message).slice(0, 120)));
-    for (let i = 0; i < 60; i++) {
-      await sleep(10_000);
-      const analysis = await client.query(anyApi.scans.analysisStatus, {});
-      if (!["queued", "running"].includes(analysis.status)) { step("2 analysis", analysis.status); break; }
-    }
+    // The switch queued an analysis on Turso; wait until one covers the catalog.
+    const analysis = await waitAnalysis(client);
+    step("2 analysis", analysisLabel(analysis));
+    if (!analysisDone(analysis)) throw new Error("The analysis after the switch did not finish.");
 
-    // 3. Quarantine one copy that existed before the switch, and keep it quarantined.
+    // 3. Quarantine one copy that existed before the switch (this run's pair), and keep it quarantined.
     const groups = await client.query(anyApi.duplicates.list, {});
-    const group = groups.find(g => g.type === "exact" && g.locations.some(l => l.role === "quarantine" && !isTursoId(l.fileId)));
-    if (!group) throw new Error("No duplicate group has a pre-switch copy to quarantine.");
-    const target = group.locations.find(l => l.role === "quarantine" && !isTursoId(l.fileId));
+    const preSwitch = l => l.role === "quarantine" && !isTursoId(l.fileId) && (!pairIds || pairIds.has(String(l.fileId)));
+    const group = groups.find(g => g.type === "exact" && g.locations.some(preSwitch));
+    if (!group) throw new Error(pairIds ? "No duplicate group holds a quarantine copy of this run's pre-switch pair."
+      : "No duplicate group has a pre-switch copy to quarantine. B was already on Turso when this run started: reverse B (RUNBOOK section 14) and run again, so the run adds its own pre-switch pair.");
+    const target = group.locations.find(preSwitch);
     const [targetRow] = convexRun("filesStore:fileRowsByIds", { ids: [target.fileId] });
     const pathBefore = targetRow?.row?.path; // kept in memory only
     step("3 queue quarantine", await client.action(anyApi.cleanupActions.queueQuarantine, { fileIds: [target.fileId], clusterId: group._id }));

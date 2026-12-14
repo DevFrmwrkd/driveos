@@ -393,7 +393,11 @@ The PR C e2e run (`node scripts/files-store-dev-e2e.mjs turso-purge-e2e`)
 needs `FILES_BACKEND=turso`, `FILES_STORE_TOKEN_KEY` and
 `npx convex env set FILES_STORE_PURGE_MIN_DAYS 0` on dev. It ends with
 workspace B reversed to `dual`; run backfill and verify again after the
-reverse's analysis has published if verify skipped the group check.
+reverse's analysis has published if verify skipped the group check. Each run
+first adds its own duplicate pair to B while B is still `dual` and leaves one
+copy of it quarantined, so runs can repeat. If Duplicate Center does not group
+that pair, the run stops before switching B. `purge-pair` runs only that
+first part, to check the fixture without switching anything.
 
 Delete `driveos-dev-<tenantId>` test databases in the Turso dashboard if you no
 longer need them. The dev-run state lives in the OS temp folder
